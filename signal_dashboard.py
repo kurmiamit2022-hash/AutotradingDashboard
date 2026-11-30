@@ -721,8 +721,6 @@ def delta_why(sym, tf):
             delta_load()
     if not use_dhan():
         return "Delta is built from the Dhan live feed, and this server is not using Dhan for market data (set the data source to Dhan under Account)."
-    if sym in CASH_SET:
-        return "Delta is collected for the F&O stocks the live feed follows; this cash-only stock is not one of them."
     if DHAN_STAT.get("last") and time.time() - DHAN_STAT["last"] > 180:
         return "The live feed is not sending right now (market closed or reconnecting), and nothing was collected for this stock yet."
     if not DELTA5:
@@ -791,6 +789,21 @@ def delta_scores():
             out[s_] = [round(b - sl), round((b - sl) / (b + sl) * 100, 1), part]
     DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out})
     return DSC_CACHE["v"]
+
+
+def delta_tick(sym, price, now, cum=None):
+    """Delta only, for the cash stocks whose candles are not built from the feed."""
+    with LIVE_LOCK:
+        first = sym not in LASTP
+        prev_v, prev_p = LASTV.get(sym), LASTP.get(sym)
+        if cum is not None:
+            try:
+                delta_add(sym, now, price, prev_p, prev_v, cum, first)
+            except Exception:
+                pass
+        LASTP[sym] = price
+        if cum is not None:
+            LASTV[sym] = cum
 
 
 def live_tick(sym, price, now, cum=None):
@@ -1593,8 +1606,8 @@ def dhan_on_packets(pkts, lookup, now_ts=None):
             continue
         LTP[sym] = {"p": float(price), "t": now_ts, "d": today}
         n += 1
-        if LIVE_CANDLES and sym not in CASH_SET:
-            live_tick(sym, float(price), now, p.get("vol") if (p.get("vol") or 0) > 0 else None)
+        if LIVE_CANDLES:
+            (delta_tick if sym in CASH_SET else live_tick)(sym, float(price), now, p.get("vol") if (p.get("vol") or 0) > 0 else None)
     if n:
         DHAN_STAT["frames"] += n
         DHAN_STAT["last"] = now_ts
@@ -2205,7 +2218,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30h"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
