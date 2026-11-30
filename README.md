@@ -113,7 +113,7 @@ With `DATA_BROKER=dhan`, live prices stream over Dhan's WebSocket and candles co
 
 ## Autopilots
 
-Six autopilots per user, shown as tabs on the Autopilot page and each with its own settings, state and limits: **F&O stocks** (options), **NIFTY** (options), **SENSEX** (options on the Sensex index, BSE option chains from your broker; it trades the same way as the NIFTY autopilot, on the Sensex candles, with the same limits and no trades on expiry day) **Futures swing** (futures on daily or 15 minute signals), **Intraday stocks** (shares on 5 or 15 minute signals) and **NIFTY spreads** (credit spreads, below).
+Six autopilots per user, shown as tabs on the Autopilot page and each with its own settings, state and limits: **F&O stocks** (options), **NIFTY** (options), **SENSEX** (options on the Sensex index, BSE option chains from your broker; it trades the same way as the NIFTY autopilot, on the Sensex candles, with the same limits and no trades on expiry day) **Futures swing** (futures on daily or 15 minute signals), **Intraday stocks** (shares on 5 or 15 minute signals) and **NIFTY spreads** (credit spreads, below). The three options autopilots can size by money: set "Fund per trade" (for example ₹16,000) and each trade buys the most lots whose cost, at the order price, fits in that amount, using the broker's lot size; if one lot costs more than the fund the trade is skipped. Leave it at 0 to use "Lots each" as before.
 
 **Options autopilots:** buy one at-the-money option, manage it on the stock or index price, and sell everything by 15:15. Settings: trade grade, trades a day, lots each, stop for the day at a rupee loss.
 

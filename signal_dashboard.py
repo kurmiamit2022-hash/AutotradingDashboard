@@ -2179,7 +2179,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3827,7 +3827,7 @@ OPTBOT = {}   # (user id, "scanner" or "nifty") -> settings. Two separate autopi
 OPTBOT_LOG = []
 BOT_DIAG = {}      # user id -> (time, text) of the last 'why nothing was bought' note
 OPTBOT_SKIP = {}   # (user id, symbol) -> time until which a stock that could not be traded is left alone
-OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any"}
+OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any"}
 
 
 BOT_KINDS = ("scanner", "nifty", "sensex")
@@ -4240,9 +4240,25 @@ def bot_buy(u, cfg, c, mode, strategy="scanner", skip_expiry_day=False, etype="f
         bot_log(u["id"], f"{c['symbol']}: no price for the {int(row['strike'])} {right}, skipped for 5 minutes.", bot=strategy)
         return "skip"
     limit = round(round(ltp * 1.01 / 0.05) * 0.05, 2)
-    payload = {"kind": "option", "symbol": c["symbol"], "side": "BUY", "qty": cfg["lots"], "order_type": "LIMIT", "price": limit,
+    fund, lots, cap = float(cfg.get("fund") or 0), cfg["lots"], u["caps"]["max_qty"]
+    if fund > 0:   # as many lots as the fund per trade pays for, at the limit price
+        lot_sz = bt_lot_for(c["symbol"]) or 0
+        lots = min(cap, max(1, int(fund // (limit * lot_sz)))) if lot_sz else 1
+    payload = {"kind": "option", "symbol": c["symbol"], "side": "BUY", "qty": lots, "order_type": "LIMIT", "price": limit,
                "product": "INTRADAY", "tf": c.get("tf", "5m"), "expiry": ch["expiry"], "strike": row["strike"], "right": right}
     order, err, _, _ = make_order(payload, u, force=mode)
+    sized = None
+    if fund > 0 and not err:
+        per_lot = order["qty"] / max(1, order.get("lots") or lots)   # the real lot size of this contract
+        fit = min(cap, int(fund // (limit * per_lot)))
+        if fit < 1:
+            OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 300
+            bot_log(u["id"], f"{c['symbol']} {right}: one lot costs about {inr(limit * per_lot)}, more than your fund of {inr(fund)} per trade (skipped for 5 minutes).", bot=strategy)
+            return "skip"
+        if fit != (order.get("lots") or lots):
+            payload["qty"] = fit
+            order, err, _, _ = make_order(payload, u, force=mode)
+        sized = f"Fund {inr(fund)}: {fit} lot{'s' if fit != 1 else ''} of {int(per_lot)} at about {limit:.2f} = {inr(fit * per_lot * limit)}."
     if err:
         OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 300
         bot_log(u["id"], f"{c['symbol']} {right}: {err} (skipped for 5 minutes)", bot=strategy)
@@ -4268,6 +4284,8 @@ def bot_buy(u, cfg, c, mode, strategy="scanner", skip_expiry_day=False, etype="f
                bot_t3=lv.get("tp3"), bot_t4=lv.get("tp4"), bot_step=0, bot_stop=lv["sl"], bot_tf=c.get("tf", "5m"), bot_sigkey=c.get("sigkey"), bot_entry_under=c["px"],
                bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_t_in=time.time())
     append_log(rec)
+    if sized:
+        bot_log(u["id"], sized, bot=strategy)
     bot_log(u["id"], f"{'LIVE' if mode == 'live' else 'Paper'} BUY {rec['label']} at about {limit:.2f}: {c['symbol']} {c['px']:.2f}. "
                      f"{c['symbol']} stop {lv['sl']:.2f}, T1 {lv['tp1']:.2f}, T2 {lv['tp2']:.2f}, T3 {lv['tp3']:.2f}, T4 {lv['tp4']:.2f}.", bot=strategy)
     ap_notify(u["id"], bot_kind(strategy), "entry", f"{ALERT_BOT_NAME.get(bot_kind(strategy), 'Options')} bought {rec['label']}",
@@ -4623,7 +4641,7 @@ def bot_persist():
     today = ist_now().strftime("%Y-%m-%d")
     for (uid, kind), cfg in list(OPTBOT.items()):
         try:
-            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "loss_limit", "armed_day", "entries", "min_grade")}
+            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade")}
             rec.update(day=today, live_pref=MODE_PREF.get(uid) == "live")
             txt = json.dumps(rec, sort_keys=True)
             if BOT_SAVED.get((uid, kind)) == txt:
@@ -4657,7 +4675,7 @@ def bot_restore():
             if rec["mode"] == "live" and not (rec.get("armed_day") == today and rec.get("live_pref") and not live_blocker(u)):
                 bot_log(uid, f"{kind.title()} autopilot was live before the restart but could not be resumed: arm it again with your PIN.", bot=kind)
                 continue
-            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "loss_limit", "armed_day", "entries", "min_grade") if rec.get(k) is not None})
+            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade") if rec.get(k) is not None})
             if rec["mode"] == "live":
                 MODE_PREF[uid] = "live"
             BOT_SAVED[(uid, kind)] = json.dumps(rec, sort_keys=True)
@@ -10373,7 +10391,7 @@ def bot_view(u, kind="scanner", old=False):
     trades = trades + bot_past_trades(u["id"], kind)
     why = live_blocker(u) or ("Switch your account to Live with the toggle at the top first." if user_mode(u)[0] != "live" else None)
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
+    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
             "armed": cfg["armed_day"] == today, "trades": trades, "pnl": pnl, "last_scan": cfg.get("last_scan"), "market_open": market_open_now(),
             "rules": bot_rules(kind), "old_rules": kind == "scanner" and (AUTO_OLD_RULES or not AUTO_MOM),
             "signals": [{**sg_, "reason": None, "note": ""} for sg_ in manual_signals(u, kind, old)],
@@ -11269,8 +11287,11 @@ def bot_apply(u, payload, mode, kind="scanner"):
     cfg = bot_cfg(u["id"], kind)
     try:
         mt, lots, ll = int(payload.get("max_trades", cfg["max_trades"])), int(payload.get("lots", cfg["lots"])), float(payload.get("loss_limit", cfg["loss_limit"]))
+        fund = float(payload.get("fund", cfg.get("fund") or 0) or 0)
     except (TypeError, ValueError):
-        return "Trades, lots and the loss limit must be numbers."
+        return "Trades, lots, the fund per trade and the loss limit must be numbers."
+    if not (0 <= fund <= 1e7) or fund != fund:
+        return "Use a fund per trade of 0 (use the lots instead) up to ₹1,00,00,000."
     if not (1 <= mt <= 10) or not (1 <= lots <= u["caps"]["max_qty"]) or ll < 0:
         return f"Use 1 to 10 trades, 1 to {u['caps']['max_qty']} lots, and a loss limit of 0 or more."
     if mode == "live" and (cfg["mode"] != "live" or cfg["armed_day"] != ist_now().strftime("%Y-%m-%d")):
@@ -11287,7 +11308,7 @@ def bot_apply(u, payload, mode, kind="scanner"):
     mg = payload.get("min_grade", cfg.get("min_grade", "any"))
     if mg not in GRADE_NEED:
         return "Choose any grade, B or better, or A only."
-    cfg.update(max_trades=mt, lots=lots, loss_limit=ll, entries=ent, min_grade=mg)
+    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg)
     return None
 
 
@@ -13542,6 +13563,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
   <label>Entries<select id="${p}Ent"><option value="both">Fresh + continuation</option><option value="fresh">Fresh 5/15 min signals only</option><option value="gap">Continuation only (yesterday's signal near its trend line)</option></select></label>
   <label>Trades a day<input id="${p}Max" type="number" min="1" max="10" step="1"></label>
   <label>Lots each<input id="${p}Lots" type="number" min="1" step="1"></label>
+  <label title="Buys as many lots as this amount pays for (at the order price). 0 uses Lots each.">Fund per trade ₹<input id="${p}Fund" type="number" min="0" step="1000"></label>
   <label>Stop for the day at a loss of ₹<input id="${p}Loss" type="number" min="0" step="500"></label>
   <button class="btn" id="${p}Save">Save settings</button>
  </div>
@@ -13563,7 +13585,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
 </div>`}
 async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
  for(const p in BOTS){try{const d=await (await api("/api/optbot?bot="+BOTS[p].kind+($(p+"Old")&&$(p+"Old").checked?"&old=1":""))).json();window.botD[p]=d;
-  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Max",p+"Lots",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Loss").value=d.loss_limit}
+  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
   $(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
   $(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${d.pnl>=0?"+":"-"}₹${Math.abs(d.pnl).toLocaleString("en-IN")}`;
   const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";const mm=$(p+"Msg");if(mm.textContent==="Running."&&d.state!=="running")mm.textContent="The autopilot is stopped (the server restarted or it was stopped elsewhere). Press Play to start it.";
@@ -13574,7 +13596,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
  FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();botTimer=setTimeout(botLoad,8000)}
-async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,loss_limit:+$(p+"Loss").value,...extra};
+async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
  const d=await post("/api/optbot/control",body);$(p+"Msg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:d.left?`Stopped, but ${d.left} position(s) could not be closed. Check your broker app.`:"Stopped. All positions closed.",save:"Saved."})[action];botLoad()}
