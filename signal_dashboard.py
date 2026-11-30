@@ -1293,17 +1293,20 @@ def dhan_post(path, body):
 def _dhan_post_once(path, body):
     """One Dhan data request, spaced to stay under the 5 a second limit that all threads share."""
     with _HTHROT["lock"]:
-        wait = 0.21 - (time.time() - _HTHROT["last"])
+        wait = 0.25 - (time.time() - _HTHROT["last"])
         if wait > 0:
             time.sleep(wait)
         _HTHROT["last"] = time.time()
     c = feed_account().c
-    for attempt in range(2):
+    for attempt in range(4):
         r = requests.post(DHAN_BASE + path, json=body, timeout=20,
                           headers={"access-token": c["access_token"], "client-id": str(c["client_id"]),
                                    "Content-Type": "application/json", "Accept": "application/json"})
-        if r.status_code == 429 and attempt == 0:
-            time.sleep(1.2)
+        if (r.status_code == 429 or "DH-904" in (r.text or "")[:400]) and attempt < 3:   # rate limit: every thread waits, then asks again
+            back = (1.5, 3.0, 6.0)[attempt]
+            with _HTHROT["lock"]:
+                _HTHROT["last"] = max(_HTHROT["last"], time.time() + back)
+            time.sleep(back)
             continue
         break
     try:
@@ -1481,6 +1484,8 @@ def dhan_frames(symbols, interval, days, progress=None):
         return out, ["Dhan's instrument list could not be loaded."]
     for i, s in enumerate(symbols):
         DHAN_STAT["step"] = f"asking Dhan for {s} ({interval})"
+        if s in INDEX_YF and s not in INDEX_FEED["dhan"]:
+            continue   # an index Dhan's candle list here has no id for: nothing to ask, not a problem
         try:
             d = dhan_candles(s, interval, days)
             if d is None or d.empty:
@@ -1498,6 +1503,19 @@ def dhan_frames(symbols, interval, days, progress=None):
             errs.append(f"{s}: {type(e).__name__}: {str(e)[:80]}")
         if progress:
             progress(i + 1, len(symbols))
+    limited = [s for s in symbols if s not in out and any(e.startswith(s + ": ") and "rate limit" in e for e in errs)]
+    if limited and not DHAN_STAT.get("hist_error"):   # the ones Dhan turned away for asking too fast get one more try after a pause
+        time.sleep(5)
+        for s in limited:
+            DHAN_STAT["step"] = f"asking Dhan again for {s} ({interval})"
+            try:
+                d = dhan_candles(s, interval, days)
+                if d is not None and not d.empty:
+                    out[s] = d
+                    errs[:] = [e for e in errs if not e.startswith(s + ": ")]
+                    DHAN_STAT.update(hist_ok=DHAN_STAT["hist_ok"] + 1, hist_at=time.time())
+            except Exception:
+                pass
     DHAN_STAT["step"] = None
     if out:
         DHAN_STAT["hist_error"] = None
@@ -2229,7 +2247,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30i"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30k"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -12801,6 +12819,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="sectors" id="sectors"></div>
 <div class="tally" id="tally"></div>
 <div class="bar"><select id="swUni" aria-label="Which stocks"><option value="all">All stocks</option><option value="fo">F&amp;O stocks</option><option value="cash">Cash stocks (not in F&amp;O)</option></select><input id="q" placeholder="Search symbol" aria-label="Search symbol"><label class="chk" title="Show only signals where most checks agree. Hover a grade badge to see why."><input type="checkbox" id="confOnly"> Grade A only</label></div>
+<div class="sub" id="sortBar" style="margin:6px 2px">Sorted by <span id="sbList"></span> · Shift-click a heading to add another column <label class="chk" style="display:inline-flex"><input type="checkbox" id="sbAdd"> Add columns by clicking</label> <button class="mini" id="sbReset">Reset</button></div>
 <div class="wrap"><table><thead><tr id="head"></tr></thead><tbody id="body"></tbody></table></div>
 <div class="note" id="note"></div>
 </section>
@@ -13148,14 +13167,26 @@ let csrf="",me=null;
 const api=async(u,o={})=>{o.credentials="same-origin";o.headers={...(o.headers||{}),"X-CSRF-Token":csrf};const r=await fetch(u,o);if(r.status===401){location.href="/login";throw new Error("signed out")}return r};
 const colsStocks=[["symbol","Symbol"],["signal","Signal"],["status","Status"],["signal_time","Signal candle"],["_t",""],["close","Close"],["chg","Day %"],["entry","Entry"],["sl","SL"],["tp1","T1"],["tp2","T2"],["tp3","T3"],["tp4","T4"]];
 const colsFut=[["symbol","Symbol"],["signal","Signal"],["status","Status"],["signal_time","Signal candle"],["_t",""],["close","Spot"],["chg","Day %"],["entry","Entry"],["sl","SL"],["tp1","T1"],["tp2","T2"],["tp3","T3"],["tp4","T4"],["lot","Lot"],["fexp","Expiry"]];
-let secDir={},secDirKey="",data=null,sector="ALL",filter="ALL",sortKey="signal",sortDir=1,q="",timer=null,tf=null,futInfo={},futLoaded=false;
+let secDir={},secDirKey="",data=null,sector="ALL",filter="ALL",q="",timer=null,tf=null,futInfo={},futLoaded=false;
 try{tf=localStorage.getItem("tf")}catch(e){}
 const tfName={"5m":"5 min","15m":"15 min","1d":"Daily","1w":"Weekly"};
 const rank={BUY:0,SELL:1,"Open BUY":2,"Open SELL":2,"–":3};
 const fmt=n=>n==null?"–":n.toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
 const curCols=()=>mode==="futures"?colsFut:colsStocks;
-function renderHead(){document.getElementById("head").innerHTML=curCols().map(c=>`<th data-k="${c[0]}">${c[1]}</th>`).join("")}
-document.getElementById("head").onclick=e=>{const k=e.target.dataset.k;if(!k||k==="_t")return;sortDir=sortKey===k?-sortDir:1;sortKey=k;render()};
+function renderHead(){document.getElementById("head").innerHTML=curCols().map(c=>`<th data-k="${c[0]}" data-lbl="${c[1]}">${c[1]}</th>`).join("");swMark()}
+/* several columns at once: click a heading to sort by it alone; Shift-click (or tick "Add columns") to add it as the next level, click an added one again to flip it, a third time to drop it */
+let sorts=[{k:"signal",d:1},{k:"signal_time",d:1}],swAdd=false;try{const x=JSON.parse(localStorage.getItem("swSorts")||"null");if(Array.isArray(x)&&x.length&&x.every(y=>y&&y.k))sorts=x}catch(e){}
+const swDefDir=k=>["dsc","chg"].includes(k)?-1:1,swName=k=>{const c=[...colsStocks,...colsFut,["dsc","Delta"]].find(c=>c[0]===k);return c?c[1]:k};
+function swSave(){try{localStorage.setItem("swSorts",JSON.stringify(sorts))}catch(e){}}
+function swMark(){document.querySelectorAll("#head th[data-k]").forEach(th=>{const k=th.dataset.k,i=sorts.findIndex(x=>x.k===k),lbl=th.dataset.lbl||th.textContent.replace(/[▲▼¹²³⁴⁵]/g,"").trim();th.dataset.lbl=lbl;
+  const t=lbl+(i>=0?" "+(sorts[i].d>0?"▲":"▼")+(sorts.length>1?"⁽"+(i+1)+"⁾":""):"");if(th.textContent!==t)th.textContent=t});
+ const b=document.getElementById("sortBar");if(b){const L=sorts.length?sorts.map((x,i)=>`<span class="tag">${i+1}. ${esc(swName(x.k))} ${x.d>0?"▲":"▼"}</span>`).join(" "):"none";if(b.querySelector("#sbList").innerHTML!==L)b.querySelector("#sbList").innerHTML=L;b.querySelector("#sbAdd").checked=swAdd}}
+document.getElementById("sbAdd").onchange=e=>{swAdd=e.target.checked};document.getElementById("sbReset").onclick=()=>{sorts=[{k:"signal",d:1},{k:"signal_time",d:1}];swSave();render()};
+document.getElementById("head").onclick=e=>{const k=e.target.dataset.k;if(!k||k==="_t")return;const i=sorts.findIndex(x=>x.k===k);
+ if(e.shiftKey||e.ctrlKey||e.metaKey||swAdd){if(i<0)sorts.push({k,d:swDefDir(k)});else if(sorts[i].d===swDefDir(k))sorts[i].d=-sorts[i].d;else sorts.splice(i,1)}
+ else if(sorts.length===1&&i===0)sorts[0].d=-sorts[0].d;
+ else sorts=k==="signal"?[{k,d:1},{k:"signal_time",d:1}]:[{k,d:swDefDir(k)}];
+ swSave();render()};
 let swUni="all",cash={rows:[],interval:null,updated:null,refreshing:false,errors:[]},cashT=null;try{swUni=localStorage.getItem("swUni")||"all"}catch(e){}
 document.getElementById("q").oninput=e=>{q=e.target.value.trim().toUpperCase();render()};
 document.getElementById("swUni").value=swUni;document.getElementById("swUni").onchange=e=>{swUni=e.target.value;try{localStorage.setItem("swUni",swUni)}catch(x){}render();loadCash()};
@@ -13229,9 +13260,9 @@ function render(){
  t.onclick=e=>{const b=e.target.closest("button");if(b){filter=b.dataset.f;render()}};
  document.getElementById("meta").innerHTML=`<span class="ai">✦ AI-Powered Trade Scanner</span> · `+(data.live&&data.live.on?`<b title="Candles are completed from the live feed the moment they close">Live candles${data.live.at?" "+esc(data.live.at):""}</b> · `:(data.updated?`Updated ${esc(data.updated)} · `:""))+`${tfName[data.interval]} candles`+(data.live?` · <span title="Where candles and prices come from">${data.live.source==="dhan"?(data.live.stream?"Dhan live stream":"Dhan"):"Yahoo"}</span>`:"")+feedBadge()+(data.refreshing?(data.progress?` · scanning ${data.progress[0]} of ${data.progress[1]}…`:" · scanning…"):"");
  let v=rows.filter(r=>(filter==="ALL"||(filter==="OPEN"?isOpen(r):r.signal===filter))&&(!q||r.symbol.includes(q))&&(!$("confOnly").checked||(r.conf&&r.conf.g==="A"))&&(sector==="ALL"||(r.sector||"Others")===sector));
- if(sortKey==="dsc")v.forEach(r=>{const d=DSC.scores[r.symbol];r.dsc=d?d[1]:null});
- v.sort((a,b)=>{let x=a[sortKey],y=b[sortKey];if(sortKey==="signal"){x=rank[x];y=rank[y];if(x===y){x=a.bars_ago??999;y=b.bars_ago??999}}
-  const nl=sortKey==="dsc"&&sortDir<0?-1e9:1e9;if(x==null)x=nl;if(y==null)y=nl;return (x>y?1:x<y?-1:0)*sortDir});
+ const sv=(r,k)=>k==="dsc"?(DSC.scores[r.symbol]||[])[1]:k==="signal"?rank[r.signal]:k==="signal_time"?r.bars_ago:r[k];
+ v.sort((a,b)=>{for(const {k,d} of sorts){let x=sv(a,k),y=sv(b,k);if(x==null&&y==null)continue;if(x==null)return 1;if(y==null)return -1;
+   const c=typeof x==="string"?x.localeCompare(y):x-y;if(c)return c*d}return 0});swMark();
  const cs=curCols();swView=v.map(r=>r.symbol);
  document.getElementById("body").innerHTML=v.length?v.map(r=>`<tr${rowCls(r)}>${cs.map(c=>cellFor(r,c[0])).join("")}</tr>`).join(""):`<tr><td colspan="${cs.length}" class="empty">${data.updated?"No symbols match this filter.":(swUni==="cash"&&cash.refreshing?"Scanning the cash stocks. This takes a minute the first time, then updates on its own.":"First scan is running. This page updates on its own.")}</td></tr>`;
  document.getElementById("note").textContent=(swUni!=="fo"&&mode==="stocks"?(cash.refreshing?(cash.progress?`Scanning cash stocks: ${cash.progress[0]} of ${cash.progress[1]}. `:"Scanning cash stocks. "):cash.n?`${cash.n} cash stocks (not in F&O) are included. `:""):"")+(data.errors.length?`${data.errors.length} symbol(s) skipped: ${data.errors.slice(0,3).join("; ")}${data.errors.length>3?"…":""}. `:"")+`BUY and SELL show for ${data.fresh_bars} candles after a signal. Open trades are older signals whose stop and T4 have not been reached. Entry, SL and targets come from the latest signal for each symbol.`+(fut?" Futures signals come from the same indicator on the stock's or index's own candles (spot prices). The lot size and expiry shown are for the nearest-month contract, from Angel One's instrument list.":"");
@@ -14531,12 +14562,12 @@ function dscDecorate(){document.querySelectorAll(DSC_SEL).forEach(t=>{if(!t.tHea
    if(th){th.classList.add("dsc");at=[...hr.cells].indexOf(th)-1}
    else{const hs=[...hr.cells].map(c=>c.textContent.trim().toLowerCase().replace(/[▲▼]/g,"").trim());at=-1;for(const k of DSC_AFTER){at=hs.indexOf(k);if(at>=0)break}
     th=document.createElement("th");th.className="dsc";th.textContent="Delta"+dscHead(t.id);hr.insertBefore(th,at>=0?hr.cells[at+1]||null:null);
-    const sortable=t.id==="scTable"?scSort:document.getElementById("head")&&t.contains(document.getElementById("head"))?{k:sortKey,d:sortDir}:null;
+    const sortable=t.id==="scTable"?scSort:document.getElementById("head")&&t.contains(document.getElementById("head"))?sorts[0]||{}:null;
     if(/^(fs|is)Sig$/.test(t.id)){th.dataset.fsd="1";th.style.cursor="pointer";const ds=(window.fsDs||{})[t.id.slice(0,-3)];if(ds)th.textContent="Delta"+dscHead(t.id)+(ds<0?" ▼":" ▲")}
     if(sortable){th.dataset.k="dsc";th.style.cursor="pointer";th.classList.add("srt");if(t.id==="scTable"&&sortable.k==="dsc")th.textContent="Delta"+(sortable.d>0?" ▲":" ▼")}}
    th.title=(dscRowKey(t.id,"")==="scores"?"Today's delta score":"Delta score of the latest candle of the timeframe traded here (5 minute for the options autopilots, 15 minute for futures swing, the chosen one for intraday stocks)")+": buying minus selling volume as a share of the traded volume (-100 to +100), from the live feed. Click to sort where the table allows it.";t.dataset.dscAt=at}
   const at=+t.dataset.dscAt;[...t.tBodies].forEach(tb=>[...tb.rows].forEach(tr=>{if(tr.querySelector("td.dsc")||tr.querySelector("td.empty")||tr.cells.length<2)return;const c=at>=0?tr.cells[at]:null;
-   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))))}))})}
+   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))))}));swMark()})}
 function dscRefreshCells(){document.querySelectorAll("td.dsc").forEach(td=>{const n=document.createElement("tbody");n.innerHTML=`<tr>${dscCell(td.dataset.dsym,td.dataset.dk)}</tr>`;td.replaceWith(n.rows[0].cells[0])})}
 let dscBusy=false,dscQ=0;new MutationObserver(()=>{if(dscQ)return;dscQ=requestAnimationFrame(()=>{dscQ=0;dscDecorate()})}).observe(document.body,{childList:true,subtree:true});
 async function dscLoad(){if(dscBusy||document.hidden||!document.querySelector(DSC_SEL))return;dscBusy=true;try{const d=await (await api("/api/delta/scores")).json();DSC.day=d.day;DSC.scores=d.scores||{};DSC.c5=d.c5||{};DSC.c15=d.c15||{};DSC.all=new Set(Object.keys(DSC.scores));dscRefreshCells()}catch(e){}dscBusy=false}
