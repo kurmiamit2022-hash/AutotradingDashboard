@@ -2179,7 +2179,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4731,8 +4731,8 @@ def optbot_once():
 
 # ── Futures swing autopilot: on a fresh daily signal it buys or sells the nearest-month future (stocks, optionally the indices), holds it with an exchange stop-loss,
 #    and closes it when the stop is hit, the daily signal turns the other way, or the contract is about to expire (then it rolls into the next month if the signal is still on). ──
-FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0}
-FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage")
+FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0, "hedge": True}
+FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage", "hedge")
 FUT = {}            # user id -> settings and state of the swing autopilot
 IDF = {}            # user id -> settings and state of the intraday autopilot (the same machinery, 5 or 15 minute signals, closed the same day)
 FUTK = ("swing", "intraday")
@@ -4922,6 +4922,144 @@ def fut_candidates(u, cfg):
     return out
 
 
+FUT_HEDGE_MIN = float(os.getenv("FUT_HEDGE_MIN", "1"))          # the counter option must cost at least this much per share (cheaper ones are usually not traded)
+FUT_HEDGE_WAIT = int(os.getenv("FUT_HEDGE_WAIT", "25"))         # seconds a live counter option is given to fill before the futures entry is dropped
+FUT_HEDGE_TRIES = 3
+
+
+def fut_hedge_pick(u, sym, side, expiry, spot):
+    """The far out-of-the-money counter option for a futures entry: a PUT under the price for a bought future, a CALL over it for a sold one.
+    Of the strikes that have a price of at least FUT_HEDGE_MIN (and some open interest when that is known) the cheapest one is taken. Returns (strike, right, ltp, error)."""
+    right = "PE" if side == "BUY" else "CE"
+    try:
+        ch = chain_for(sym, expiry, u)
+    except Exception as e:
+        return None, right, None, f"no option chain ({str(e)[:60]})"
+    rows = (ch or {}).get("rows") or []
+    if not rows:
+        return None, right, None, "no option chain for the futures expiry"
+    best = None
+    for r in rows:
+        k, leg = r.get("strike"), r.get(right.lower()) or {}
+        ltp = leg.get("ltp")
+        if not k or not ltp or ltp < FUT_HEDGE_MIN or (right == "PE" and k >= spot) or (right == "CE" and k <= spot):
+            continue
+        if leg.get("oi") is not None and leg.get("oi") <= 0:
+            continue
+        if best is None or ltp < best[2] or (ltp == best[2] and abs(k - spot) > abs(best[0] - spot)):
+            best = (k, right, ltp)
+    if not best:
+        return None, right, None, f"no out-of-the-money {right} priced at {FUT_HEDGE_MIN:g} or more"
+    return best[0], best[1], best[2], None
+
+
+def fut_hedge_order(u, mode, sym, side, qty, strike, right, expiry, price, closing=False):
+    p = {"kind": "option", "symbol": sym, "side": side, "qty": qty, "order_type": "LIMIT", "price": price, "product": "CARRYFORWARD", "tf": "1d",
+         "expiry": expiry, "strike": strike, "right": right}
+    return make_order(p, u, force=mode, closing=closing)
+
+
+def fut_hedge_buy(u, cfg, r, fut_order):
+    """Buy the counter option first. Returns (record, error). In live mode it waits for the fill; an option that does not fill is cancelled."""
+    uid, mode, sym, side = u["id"], cfg["mode"], r["symbol"], r["side"]
+    expiry, spot = fut_order["expiry"], float(fut_order["ref"])
+    k, right, ltp, err = fut_hedge_pick(u, sym, side, expiry, spot)
+    if err:
+        return None, err
+    limit = round(math.ceil(ltp * 1.03 / 0.05 - 1e-9) * 0.05, 2)
+    order, err, _, _ = fut_hedge_order(u, mode, sym, "BUY", cfg["lots"], k, right, expiry, limit)
+    if err:
+        return None, f"{int(k) if k == int(k) else k} {right}: {err}"
+    if order["mode"] != mode:
+        return None, "your trading mode changed"
+    rec, err = bot_place(u, order)
+    if err:
+        if err.startswith("UNSURE"):
+            cfg["mode"] = "off"
+        return None, err
+    rec.update(fhedge=True, fhedge_state="open", fhedge_kind=cfg.get("kind", "swing"), fhedge_for=sym, fhedge_side=side, fhedge_t_in=time.time(), fhedge_exit_px=None, fhedge_tries=0, fhedge_pos=None,
+               fhedge_strike=k, fhedge_right=right, fhedge_expiry=expiry)
+    append_log(rec)
+    if mode == "live":
+        t0 = time.time()
+        while rec["status"] != "complete" and rec["status"] not in FUT_TERMINAL and time.time() - t0 < FUT_HEDGE_WAIT:
+            time.sleep(2)
+            SYNC[uid] = 0
+            sync_status(u)
+        if rec["status"] != "complete":
+            if rec["status"] not in FUT_TERMINAL:
+                try:
+                    get_account(uid, rec["broker"]).cancel(rec)
+                    rec["status"] = "cancelled"
+                except Exception as e:
+                    notify_user(uid, f"{fname()}: counter option not filled", f"{rec['label']} was not filled in {FUT_HEDGE_WAIT} seconds and could not be cancelled ({str(e)[:100]}). Check your broker app. No futures order was sent.")
+            rec.update(fhedge_state="closed", fhedge_exit_px=rec.get("avg_price") or 0)
+            append_log(rec)
+            return None, f"{rec['label']} was not filled"
+    return rec, None
+
+
+def fut_hedge_sell(u, hrec, reason):
+    """Sell the counter option once its future is closed. Returns True when the sale is done or placed."""
+    uid = u["id"]
+    if not hrec or hrec.get("fhedge_state") != "open":
+        return True
+    if hrec["mode"] == "live" and hrec["status"] != "complete":
+        return False
+    ltp = None
+    try:
+        ch = chain_for(hrec["symbol"], hrec["fhedge_expiry"], u)
+        leg = next((x.get(hrec["fhedge_right"].lower()) for x in (ch or {}).get("rows", []) if x["strike"] == hrec["fhedge_strike"]), None)
+        ltp = (leg or {}).get("ltp")
+    except Exception:
+        pass
+    if not ltp:
+        if hrec["mode"] != "live":
+            ltp = hrec.get("avg_price") or hrec.get("ref")
+        else:
+            return False
+    limit = max(0.05, round(math.floor(ltp * 0.9 / 0.05) * 0.05, 2))
+    order, err, _, _ = fut_hedge_order(u, hrec["mode"], hrec["symbol"], "SELL", hrec.get("lots") or 1,
+                                       hrec["fhedge_strike"], hrec["fhedge_right"], hrec["fhedge_expiry"], limit, closing=True)
+    hrec["fhedge_tries"] = hrec.get("fhedge_tries", 0) + 1
+    if not err:
+        rec, err = bot_place(u, order, entry_rec=hrec, exit_px=ltp)
+    if err:
+        unsure = err.startswith("UNSURE")
+        if unsure or hrec["fhedge_tries"] >= FUT_HEDGE_TRIES:
+            hrec["fhedge_state"] = "unconfirmed"
+            notify_user(uid, f"{fname().upper()}: SELL THE COUNTER OPTION", f"{hrec['label']} could not be sold ({err[:120]}). The futures position is closed. Sell the option yourself in your broker app.")
+        append_log(hrec)
+        return False
+    rec.update(fhedge_exit=True)
+    append_log(rec)
+    hrec.update(fhedge_state="closed", fhedge_exit_px=rec.get("avg_price") or ltp, fhedge_exit_id=rec["id"], fhedge_reason=reason, fhedge_closed_date=ist_now().strftime("%Y-%m-%d"))
+    append_log(hrec)
+    fut_log(uid, f"Sold the counter option {hrec['label']} at about {ltp:.2f} ({reason}).")
+    return True
+
+
+def fut_hedge_of(pos):
+    return find_order(pos.get("fhedge_id"), pos["user"]) if pos.get("fhedge_id") else None
+
+
+def fut_hedge_pnl(h):
+    if h.get("fhedge_state") != "closed" or not h.get("avg_price") or h.get("fhedge_exit_px") is None:
+        return None
+    return round((h["fhedge_exit_px"] - h["avg_price"]) * h["qty"], 2)
+
+
+def fut_hedge_sweep(u):
+    """Counter options whose future is closed but that are still unsold (a sale that did not go through) get another try."""
+    with ORDER_LOCK:
+        left = [o for o in ORDERS if o.get("user") == u["id"] and o.get("fhedge") and o.get("fhedge_state") == "open" and o.get("fhedge_pos")]
+    for h in left:
+        pos = find_order(h["fhedge_pos"], u["id"])
+        if h["fhedge_pos"] == "none" or (pos and pos.get("fbot_state") == "closed"):
+            fut_hedge_sell(u, h, "the futures position is closed")
+
+
+
 def fut_enter(u, cfg, r, roll=None):
     """Send one futures entry (paper or live). Returns "skip", "done", "changed" or "stop"."""
     uid, mode, sym, side = u["id"], cfg["mode"], r["symbol"], r["side"]
@@ -4945,13 +5083,30 @@ def fut_enter(u, cfg, r, roll=None):
     if order["mode"] != mode:
         fut_log(uid, "Your trading mode changed, so no order was sent.")
         return "changed"
+    hedge = None
+    if cfg.get("hedge") and not intra:   # the counter option goes first, so the exchange sees the future as hedged
+        hedge, herr = fut_hedge_buy(u, cfg, r, order)
+        if herr:
+            if cfg["mode"] == "off":
+                return "stop"
+            FUT_SKIP[(uid, sym)] = time.time() + 1800
+            fut_log(uid, f"{sym}: no futures order, counter option: {herr} (skipped for 30 minutes)")
+            return "skip"
+        fut_log(uid, f"{'LIVE' if mode == 'live' else 'Paper'} counter option bought: {hedge['label']} at about {(hedge.get('avg_price') or hedge['ref']):.2f}.")
     rec, err = bot_place(u, order)
     if err:
         fut_log(uid, f"{sym}: {err}")
         notify_user(uid, f"{fname()} order failed: {sym}", err)
         if err.startswith("UNSURE"):
             cfg["mode"] = "off"
+        if hedge:
+            hedge["fhedge_pos"] = "none"
+            fut_hedge_sell(u, hedge, "the futures order failed")
         return "stop"
+    if hedge:
+        rec["fhedge_id"] = hedge["id"]
+        hedge["fhedge_pos"] = rec["id"]
+        append_log(hedge)
     tf = cfg.get("tf", "1d")
     key = f"{sym}|{r['signal_date']}|{side}" if tf == "1d" else f"{sym}|{r['signal_date']}|{r.get('signal_time') or ''}|{side}"
     rec.update(fbot_kind=cfg.get("kind", "swing"), fbot_tf=tf, fbot_sigtime=r.get("signal_time") or "", fbot=True, fbot_state="open", fbot_side=side, fbot_sigdate=r["signal_date"], fbot_sigkey=key, fbot_entry_sig=r["entry"], fbot_t_in=time.time(),
@@ -4974,6 +5129,12 @@ def fut_done(u, pos, px, reason, exit_rec=None, roll=False):
     append_log(pos)
     pnl = fut_pnl(pos)
     fut_log(u["id"], f"Closed {pos['label']} at about {px:.2f} ({reason})" + (f", profit/loss {pnl:+,.0f}." if pnl is not None else "."))
+    h = fut_hedge_of(pos)
+    if h and h.get("fhedge_state") == "open":
+        try:
+            fut_hedge_sell(u, h, "the futures position is closed")
+        except Exception as e:
+            fut_log(u["id"], f"Counter option sale error: {type(e).__name__}: {str(e)[:80]}")
     ap_notify(u["id"], pos.get("fbot_kind") or _FK.get(), "exit", f"{ALERT_BOT_NAME.get(pos.get('fbot_kind') or _FK.get(), fname())} closed {pos['symbol']}",
               f"{reason}.\nAbout {px:.2f}" + (f", profit/loss {pnl:+,.0f}." if pnl is not None else "."))
 
@@ -5089,6 +5250,8 @@ def _futbot_kind(kind, today, now_t):
             for pos in opened:
                 if pos.get("fbot_state") == "open":
                     fut_manage(u, pos, cfg)
+            if kind == "swing":
+                fut_hedge_sweep(u)
             if cfg["mode"] == "off" or cfg.get("paused") or not (first <= now_t <= last):
                 continue
             if cfg["mode"] == "live" and (cfg["armed_day"] != today or user_mode(u)[0] != "live"):
@@ -5153,6 +5316,7 @@ def fut_signals(u, cfg):
 def fut_view(u):
     uid, today = u["id"], ist_now().strftime("%Y-%m-%d")
     cfg = fut_cfg(uid)
+    intra_v = cfg.get("kind") == "intraday"
     with LOCK:
         by = {r["symbol"]: r for r in STATES[cfg.get("tf", "1d")]["rows"]}
     openp, closed = [], []
@@ -5170,7 +5334,7 @@ def fut_view(u):
     wins = [c for c in closed if (c["pnl"] or 0) > 0]
     n = len([c for c in closed if c["pnl"] is not None])
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"),
+    return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"), "hedge": bool(cfg.get("hedge")) and not intra_v,
             "indices": cfg["indices"], "armed": cfg["mode"] == "live" and cfg["armed_day"] == today, "last_scan": cfg.get("last_scan"), "open": openp, "closed": closed[:40],
             "stats": {"trades": n, "win_rate": round(len(wins) / n * 100, 1) if n else None, "pnl": round(sum(c["pnl"] or 0 for c in closed), 2), "today": round(fut_day_pnl(uid), 2)},
             "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "signals": fut_signals(u, cfg),
@@ -5206,7 +5370,7 @@ def fut_apply(u, payload, mode):
         return "Choose 5 min or 15 min." if cfg.get("kind") == "intraday" else "Choose 15 min or Daily."
     if tf != cfg.get("tf", "1d") and cfg["mode"] != "off":
         return "Stop the autopilot before changing the timeframe."
-    cfg.update(tf=tf, lots=lots, max_open=mo, loss_limit=ll, funds=funds, leverage=lev, sells=bool(payload.get("sells", cfg["sells"])), indices=False if intra else bool(payload.get("indices", cfg["indices"])))
+    cfg.update(tf=tf, lots=lots, max_open=mo, loss_limit=ll, funds=funds, leverage=lev, sells=bool(payload.get("sells", cfg["sells"])), indices=False if intra else bool(payload.get("indices", cfg["indices"])), hedge=False if intra else bool(payload.get("hedge", cfg.get("hedge", True))))
     return None
 
 
@@ -6794,6 +6958,12 @@ def api_history_autopilot(request: Request, days: int = 0, bot: str = ""):
             done = o.get("fbot_state") == "closed"
             rows.append({"date": o.get("date"), "time": o.get("time"), "label": f"{o['label']} ({'bought' if o['side'] == 'BUY' else 'sold'})", "mode": o["mode"], "entry": o.get("avg_price"),
                          "exit": fut_exit_price(o) if done else None, "pnl": fut_pnl(o), "reason": o.get("fbot_reason"), "state": "closed" if done else "open", "etype": "signal", "bot": kind})
+    with ORDER_LOCK:
+        hedges = [o for o in ORDERS if o.get("user") == u["id"] and o.get("fhedge")]
+    for h in hedges:
+        done = h.get("fhedge_state") == "closed"
+        rows.append({"date": h.get("date"), "time": h.get("time"), "label": f"{h['label']} (counter option)", "mode": h["mode"], "entry": h.get("avg_price"), "exit": h.get("fhedge_exit_px") if done else None,
+                     "pnl": fut_hedge_pnl(h), "reason": h.get("fhedge_reason"), "state": "closed" if done else "open", "etype": "signal", "bot": h.get("fhedge_kind") or "swing"})
     for m in spr_positions(u["id"], open_only=False):
         done = m.get("sp_state") == "closed"
         rows.append({"date": m.get("date"), "time": m.get("time"), "label": f"NIFTY {m.get('sp_kind') or 'spread'} {int(m.get('sp_short_k') or 0)}/{int(m.get('sp_hedge_k') or 0)} {m.get('sp_right') or ''}".strip(), "mode": m["mode"],
@@ -10157,6 +10327,15 @@ def journal_trades(recs):
     """Finished trades from order records. An autopilot trade is one record with its exit; other orders are matched buys against sells by instrument and day."""
     out, groups = [], {}
     for o in recs:
+        if o.get("fhedge_exit"):
+            continue
+        if o.get("fhedge"):   # the counter option of a futures trade: bought and sold on different days, so it is paired here
+            pnl = fut_hedge_pnl(o)
+            if pnl is not None and o.get("status") == "complete":
+                ent, ex = o["avg_price"], o["fhedge_exit_px"]
+                out.append({"id": "h:" + str(o["id"]), "user": o["user"], "day": o.get("fhedge_closed_date") or o["date"], "time": o.get("time", ""), "label": o["label"], "symbol": o.get("symbol"), "dir": "LONG", "qty": o["qty"],
+                            "entry": round(ent, 2), "exit": round(ex, 2), "pnl": pnl, "pnl_pct": round(pnl / (ent * o["qty"]) * 100, 2) if ent and o["qty"] else None, "mode": o["mode"], "source": "Futures counter option"})
+            continue
         if o.get("bot"):
             pnl = bot_pnl(o) if o.get("bot_state") == "closed" else None
             if pnl is None or o.get("bot_exit"):
@@ -13455,7 +13634,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
   <label>Open positions at most<input id="${p}Max" type="number" min="1" max="20" step="1"></label>
   <label>Stop for the day at a loss of ₹<input id="${p}Loss" type="number" min="0" step="1000"></label>
   <label class="chk"><input type="checkbox" id="${p}Sells"> Include sells</label>
-  ${k==="swing"?`<label class="chk"><input type="checkbox" id="${p}Idx"> Include index futures</label>`:""}
+  ${k==="swing"?`<label class="chk"><input type="checkbox" id="${p}Idx"> Include index futures</label><label class="chk" title="Before each futures entry a far out-of-the-money option on the other side (a put for a bought future, a call for a sold one) with the lowest price is bought, and sold when the future closes"><input type="checkbox" id="${p}Hedge"> Buy a far counter option first</label>`:""}
   <button class="btn" id="${p}Save">Save settings</button>
  </div>
  <div class="botctl">
@@ -13479,7 +13658,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
 window.fsD={};const FS_BOTS=[["fs","swing"],["is","intraday"]];
 async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).json();window.fsD=window.fsD||{};window.fsD[p]=d;
  const ae=document.activeElement&&document.activeElement.id;
- if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
+ if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx","Hedge"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices;$(p+"Hedge").checked=!!d.hedge}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
  const s=d.stats;$(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${s.today>=0?"+":"-"}₹${Math.abs(s.today).toLocaleString("en-IN")}`;
  const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";
  $(p+"Play").disabled=d.state==="running";$(p+"Pause").disabled=d.state!=="running";$(p+"Stop").disabled=d.state==="stopped";$(p+"Mode").disabled=$(p+"Tf").disabled=d.state!=="stopped";$(p+"CloseAll").disabled=!d.open.length;
@@ -13491,7 +13670,7 @@ async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).j
  {const sg=d.signals||[],hm=t=>t==null?"–":(+t).toFixed(2);$(p+"SigN").textContent=sg.length?`${sg.length} alive on ${d.tf==="1d"?"the daily":d.tf.slice(0,-1)+" minute"} chart${k==="intraday"?" (gainers and losers of the leading and lagging sectors)":""}. Green = still worth taking.`:"";
  $(p+"Sig").innerHTML=sg.length?`<thead><tr><th>${k==="swing"?"Futures":"Stock"}</th><th>Sector</th><th>Side</th><th>Signal</th><th>Entry</th><th>Stop</th><th>T1</th><th>T2</th><th>T3</th><th>T4</th><th>Price</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>`+sg.map(x=>`<tr class="${x.fresh?"":"past"}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td class="${x.side==="BUY"?"up":"dn"}">${x.side}</td><td>${esc(x.date.slice(5))} ${esc(x.time)}</td><td>${hm(x.entry)}</td><td>${hm(x.sl)}</td>${x.t.map(v=>`<td>${hm(v)}</td>`).join("")}<td>${hm(x.price)}</td><td>${esc(x.size)}</td><td>${x.fresh?'<span class="up">Take</span>':esc(x.status)}${x.status==="Taken by the autopilot"?" · autopilot":""}</td><td class="act"><button class="mini" data-fchart="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button></td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No live signals right now.</td></tr></tbody>'}
  $(p+"Log").innerHTML=(d.diag&&d.mode!=="off"?`<i>No new trades: ${esc(d.diag)}</i><br>`:"")+d.log.slice(0,6).map(l=>`${esc(l.t)} ${esc(l.text)}`).join("<br>")}catch(e){}}
-async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
+async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="close_all"&&!confirm(`Close ${D.open?D.open.length:0} open futures position(s) now?`))return;
  if(action==="stop"&&D.open&&D.open.length&&!confirm((k==="swing"?"Stop the swing autopilot? Open positions stay open with their stop-loss, but it will no longer close them on a signal.":"Stop the intraday autopilot? Open positions keep their stop-loss and are still closed at the end of the day, but it will no longer close them on a signal.")))return;
