@@ -103,7 +103,7 @@ With `DATA_BROKER=dhan`, live prices stream over Dhan's WebSocket and candles co
 | Sector charts | On the SWING tab, click a sector then "Chart" for an equal-weight index of its stocks, with direction, breadth, leaders and laggards |
 | Commodities | Nearest MCX futures (gold, silver, crude oil, natural gas, copper, zinc, aluminium, lead, nickel and the mini contracts) with the same signals, stop and targets, live price and a chart. View-only: no orders. Needs Dhan as the data source |
 | Autopilot | Six autopilots, one tab each (F&O stock options, NIFTY options, SENSEX options, futures swing, intraday stocks, NIFTY spreads): settings, Play/Pause/Stop, positions and trades, and a table of today's signals for manual trades. The futures swing autopilot also has Close all positions and a Backtest it button |
-| Performance › History | Past signals and results per stock, side, sector, hour; plus your Autopilot's own trades by entry type, by day and one by one |
+| Performance › History | Past signals and results per stock, side, sector, hour; plus the trades of all six autopilots (stock options, NIFTY, SENSEX, futures swing, intraday, spreads) by autopilot, by day and one by one, with an autopilot filter |
 | Performance › Backtest | Autopilot Replay with capital simulation, plus backtests for the NIFTY, stock and futures swing strategies and for signals |
 | Portfolio | Open positions with live P&L, today's orders, broker funds |
 | Account | Personal broker details, order PIN, alerts |

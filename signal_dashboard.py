@@ -2179,7 +2179,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30b"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -6764,13 +6764,26 @@ def api_history(tf: str = DEFAULT_INTERVAL, symbol: str = "", sector: str = "", 
 
 
 @app.get("/api/history/autopilot")
-def api_history_autopilot(request: Request, days: int = 0):
-    """The Autopilot's own trades (today's and earlier days), summed up by how they were entered, by day and one by one."""
+def api_history_autopilot(request: Request, days: int = 0, bot: str = ""):
+    """Every autopilot's own trades (today's and earlier days: the three options autopilots, futures swing, intraday and spreads), summed up by autopilot, by day and one by one."""
     u = request.state.user
     rows = []
     for kind in BOT_KINDS:
         for t in bot_view(u, kind).get("trades", []):
             rows.append({**{k: t.get(k) for k in ("date", "time", "label", "mode", "entry", "exit", "pnl", "reason", "state", "etype")}, "bot": kind})
+    for kind in FUTK:
+        for o in fut_positions(u["id"], open_only=False, kind=kind):
+            done = o.get("fbot_state") == "closed"
+            rows.append({"date": o.get("date"), "time": o.get("time"), "label": f"{o['label']} ({'bought' if o['side'] == 'BUY' else 'sold'})", "mode": o["mode"], "entry": o.get("avg_price"),
+                         "exit": fut_exit_price(o) if done else None, "pnl": fut_pnl(o), "reason": o.get("fbot_reason"), "state": "closed" if done else "open", "etype": "signal", "bot": kind})
+    for m in spr_positions(u["id"], open_only=False):
+        done = m.get("sp_state") == "closed"
+        rows.append({"date": m.get("date"), "time": m.get("time"), "label": f"NIFTY {m.get('sp_kind') or 'spread'} {int(m.get('sp_short_k') or 0)}/{int(m.get('sp_hedge_k') or 0)} {m.get('sp_right') or ''}".strip(), "mode": m["mode"],
+                     "entry": m.get("sp_credit"), "exit": m.get("sp_exit_debit") if done else None, "pnl": spr_pnl(m), "reason": m.get("sp_reason"), "state": "closed" if done else "open", "etype": "signal", "bot": "spread"})
+    if bot in ALERT_BOT_NAME:
+        rows = [r for r in rows if r["bot"] == bot]
+    for r in rows:
+        r["bot_name"] = ALERT_BOT_NAME.get(r["bot"], r["bot"])
     if days and days > 0:
         cut = (ist_now() - timedelta(days=days)).strftime("%Y-%m-%d")
         rows = [r for r in rows if (r["date"] or "") >= cut]
@@ -6786,7 +6799,7 @@ def api_history_autopilot(request: Request, days: int = 0):
             b["wins"] += 1 if r["pnl"] > 0 else 0
             b["pnl"] += r["pnl"]
         return [{"key": k, "n": v["n"], "win_rate": round(v["wins"] / v["n"] * 100), "pnl": round(v["pnl"], 2)} for k, v in g.items()]
-    return {"by_type": sorted(grp(lambda r: "Autopilot"), key=lambda r: -r["n"]),
+    return {"by_type": sorted(grp(lambda r: r["bot_name"]), key=lambda r: -r["n"]),
             "by_day": sorted(grp(lambda r: r["date"]), key=lambda r: r["key"], reverse=True), "trades": rows[:400], "total": len(rows)}
 
 
@@ -12601,7 +12614,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="card"><h3>Weakest symbols</h3><div class="wrap"><table id="hWorst"></table></div></div>
 </div>
 <div class="card"><h3>Every signal</h3><div class="wrap"><table id="hList"></table></div></div>
-<div class="card"><h3>Autopilot trades <span class="sub">(what your Autopilot actually bought, paper and live)</span></h3>
+<div class="card"><h3>Autopilot trades <span class="sub">(what your autopilots actually traded, paper and live: stock options, NIFTY, SENSEX, futures swing, intraday and spreads)</span> <select id="hApBot" aria-label="Autopilot" style="margin-left:8px"><option value="">All autopilots</option><option value="scanner">F&amp;O stock options</option><option value="nifty">NIFTY options</option><option value="sensex">SENSEX options</option><option value="swing">Futures swing</option><option value="intraday">Intraday stocks</option><option value="spread">NIFTY spreads</option></select></h3>
  <div class="hgrid even"><div class="wrap"><table id="hApType"></table></div><div class="wrap"><table id="hApDay"></table></div></div>
  <div class="wrap rpscroll"><table id="hApList"></table></div><div class="sub" id="hApMore"></div></div>
 <div class="note" id="hFoot">Each signal is followed from its candle's close and counted as a win for a target if price reached it before the stop. Slippage, brokerage and gaps are not included, and the history only goes as far back as the data provider's candles. Past results do not promise future ones.</div>
@@ -14183,19 +14196,19 @@ let hReq=0,hTimer=null,hDeb=null;
 const pct=n=>n==null?"–":n.toFixed(1)+"%";
 const rr=n=>n==null?"–":`<span class="${n>=0?"up":"dn"}">${n>0?"+":""}${n.toFixed(2)}R</span>`;
 async function loadHistAp(){
- try{const d=await (await api("/api/history/autopilot?days="+encodeURIComponent($("hDays").value||0))).json();if(d.error)return;
+ try{const d=await (await api("/api/history/autopilot?days="+encodeURIComponent($("hDays").value||0)+"&bot="+encodeURIComponent($("hApBot").value))).json();if(d.error)return;
   const m=v=>v==null?"–":`<span class="${v>=0?"up":"dn"}">${v>=0?"+":"-"}₹${Math.abs(Math.round(v)).toLocaleString("en-IN")}</span>`,t=(id,h,rows,f,empty)=>{$(id).className="gt";$(id).innerHTML=rows.length?`<thead><tr>${h.map(x=>`<th>${x}</th>`).join("")}</tr></thead><tbody>${rows.map(f).join("")}</tbody>`:`<tbody><tr><td class="empty" style="text-align:left">${empty}</td></tr></tbody>`};
-  t("hApType",["Entry type","Trades","Win rate","P&amp;L"],d.by_type,r=>`<tr><td><b>${esc(r.key)}</b></td><td>${r.n}</td><td>${r.win_rate}%</td><td>${m(r.pnl)}</td></tr>`,"No closed Autopilot trades yet.");
+  t("hApType",["Autopilot","Trades","Win rate","P&amp;L"],d.by_type,r=>`<tr><td><b>${esc(r.key)}</b></td><td>${r.n}</td><td>${r.win_rate}%</td><td>${m(r.pnl)}</td></tr>`,"No closed Autopilot trades yet.");
   t("hApDay",["Day","Trades","Win rate","P&amp;L"],d.by_day.slice(0,15),r=>`<tr><td>${esc(r.key)}</td><td>${r.n}</td><td>${r.win_rate}%</td><td>${m(r.pnl)}</td></tr>`,"Nothing to show yet.");
   const nm={momentum:"Early mover",fresh:"Fresh signal",continuation:"Continuation",signal:"Signal"};
-  t("hApList",["Day","Time","Option","Entry type","Mode","Bought","Sold","P&amp;L","How it ended"],d.trades,r=>`<tr><td>${esc(r.date||"")}</td><td>${esc(r.time||"")}</td><td><b>${esc(r.label||"")}</b></td><td>${esc(nm[r.etype]||r.etype||"Signal")}</td><td>${esc(r.mode||"")}</td><td>${r.entry==null?"–":(+r.entry).toFixed(2)}</td><td>${r.exit==null?"–":(+r.exit).toFixed(2)}</td><td>${m(r.pnl)}</td><td class="sub">${esc(r.state==="open"?"still open":(r.reason||r.state||""))}</td></tr>`,"No Autopilot trades yet.");
+  t("hApList",["Day","Time","Instrument","Autopilot","Mode","In","Out","P&amp;L","How it ended"],d.trades,r=>`<tr><td>${esc(r.date||"")}</td><td>${esc(r.time||"")}</td><td><b>${esc(r.label||"")}</b></td><td>${esc(r.bot_name||"")}${r.etype==="momentum"?' <span class="sub">early mover</span>':""}</td><td>${esc(r.mode||"")}</td><td>${r.entry==null?"–":(+r.entry).toFixed(2)}</td><td>${r.exit==null?"–":(+r.exit).toFixed(2)}</td><td>${m(r.pnl)}</td><td class="sub">${esc(r.state==="open"?"still open":(r.reason||r.state||""))}</td></tr>`,"No Autopilot trades yet.");
   $("hApMore").textContent=d.total>d.trades.length?`Showing the latest ${d.trades.length} of ${d.total}.`:""}catch(e){}}
 async function loadHistory(){clearTimeout(hTimer);const my=++hReq;loadHistAp();
  const p=new URLSearchParams({tf:tf||"",symbol:$("hSym").value.trim(),sector:$("hSec").value,side:$("hSide").value,days:$("hDays").value});
  try{const d=await (await api("/api/history?"+p)).json();if(my!==hReq)return;renderHistory(d);
   if(mode==="history"&&(!d.scanned||d.progress))hTimer=setTimeout(loadHistory,3000)}
  catch(e){$("hNote").textContent="Cannot reach the server."}}
-["hSec","hSide","hDays"].forEach(i=>$(i).onchange=loadHistory);$("hSym").oninput=()=>{clearTimeout(hDeb);hDeb=setTimeout(loadHistory,300)};
+["hSec","hSide","hDays"].forEach(i=>$(i).onchange=loadHistory);$("hApBot").onchange=loadHistAp;$("hSym").oninput=()=>{clearTimeout(hDeb);hDeb=setTimeout(loadHistory,300)};
 function grpTable(id,rows,label,fmt){const t=$(id);t.className="gt";
  if(!rows.length){t.innerHTML=`<tbody><tr><td class="empty" style="text-align:left">Nothing to show yet.</td></tr></tbody>`;return}
  t.innerHTML=`<thead><tr><th>${label}</th><th>Signals</th><th>T1</th><th>T2</th><th>T3</th><th>Stop first</th><th>R at T2</th></tr></thead><tbody>`+rows.map(r=>`<tr><td><b>${fmt?fmt(r.key):esc(r.key)}</b></td><td>${r.n}</td><td>${pct(r.t1)}</td><td>${pct(r.t2)}</td><td>${pct(r.t3)}</td><td>${pct(r.sl_rate)}</td><td>${rr(r.exp2)}</td></tr>`).join("")+"</tbody>"}
