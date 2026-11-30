@@ -33,6 +33,7 @@ import json
 import sqlite3
 import os
 import queue
+import random
 import re
 import secrets
 import struct
@@ -2178,7 +2179,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-25f"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2285,6 +2286,8 @@ ALERT_DDL = [
     "tfs TEXT NOT NULL DEFAULT '15m', sides TEXT NOT NULL DEFAULT 'BUY,SELL', sectors TEXT NOT NULL DEFAULT '', updated TEXT)",
     "CREATE TABLE IF NOT EXISTS alert_seen(k TEXT PRIMARY KEY, ts TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS alert_ap(user_id INTEGER PRIMARY KEY, trades TEXT, manual TEXT)",
+    "CREATE TABLE IF NOT EXISTS alert_log(user_id INTEGER NOT NULL, ts DOUBLE PRECISION NOT NULL, bot TEXT, kind TEXT, title TEXT, text TEXT, res TEXT)",
+    "CREATE INDEX IF NOT EXISTS alert_log_u ON alert_log(user_id, ts)",
     "CREATE TABLE IF NOT EXISTS copy_follow(user_id INTEGER PRIMARY KEY, mode TEXT NOT NULL, scale INTEGER NOT NULL, armed_day TEXT)",
     "CREATE TABLE IF NOT EXISTS delta5(sym TEXT NOT NULL, ts INTEGER NOT NULL, buy REAL NOT NULL, sell REAL NOT NULL, part INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(sym, ts))",
     "CREATE TABLE IF NOT EXISTS manual_sig(k TEXT PRIMARY KEY, day TEXT NOT NULL, data TEXT NOT NULL)",
@@ -6866,7 +6869,44 @@ def ap_save(uid, trades=None, manual=None):
     x("INSERT INTO alert_ap(user_id, trades, manual) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET trades=excluded.trades, manual=excluded.manual", (uid, ",".join(tr), ",".join(mn)))
 
 
-def deliver(uid, title, text, tag, force=False, kind=""):
+ALERT_KEEP_DAYS = 14
+ALERT_FEED_KINDS = ("entry", "exit", "manual", "problem", "copy")   # market signals and tests are not autopilot alerts
+ALERT_KIND_NAME = {"entry": "Trade opened", "exit": "Trade closed", "manual": "Manual signal", "problem": "Problem", "copy": "Copied trade"}
+ALERT_BOT_NAME["copy"] = "Copy trading"
+ALERT_BOT_NAME["general"] = "General"
+
+
+def infer_bot(title="", text=""):
+    """Which autopilot a message belongs to, worked out where it is raised (the futures bots set _FK for their own thread)."""
+    t = (title + " " + text).lower()
+    if "spread" in t:
+        return "spread"
+    try:
+        if _FK.get() and ("futures" in t or "intraday" in t or "swing" in t):
+            return _FK.get()
+    except Exception:
+        pass
+    if "intraday" in t:
+        return "intraday"
+    if "swing" in t:
+        return "swing"
+    if "sensex" in t:
+        return "sensex"
+    if "nifty" in t and "option" in t:
+        return "nifty"
+    return "general"
+
+
+def alert_store(uid, bot, kind, title, text, res):
+    try:
+        x("INSERT INTO alert_log(user_id, ts, bot, kind, title, text, res) VALUES(?,?,?,?,?,?,?)", (uid, time.time(), bot or "general", kind, title, text[:1500], res))
+        if random.random() < 0.02:
+            x("DELETE FROM alert_log WHERE ts<?", (time.time() - ALERT_KEEP_DAYS * 86400,))
+    except Exception as e:
+        print("alert log:", type(e).__name__, e, flush=True)
+
+
+def deliver(uid, title, text, tag, force=False, kind="", bot=""):
     """Send one message to every channel the person set up and keep it in the recent list. Returns {channel: result text}."""
     now = time.time()
     sent = [t for t in ALERT_STATE["sent"].get(uid, []) if now - t < 3600]
@@ -6875,6 +6915,7 @@ def deliver(uid, title, text, tag, force=False, kind=""):
     log = ALERT_LOG.setdefault(uid, collections.deque(maxlen=40))
     if len(sent) >= ALERT_HOURLY_CAP and not force:
         log.appendleft({"t": stamp, "kind": kind, "title": title, "text": text, "res": "not sent: hourly limit reached"})
+        alert_store(uid, bot, kind, title, text, "not sent: hourly limit reached")
         return {"limit": "hourly limit reached"}
     pr = alert_row(uid)
     out = {}
@@ -6886,8 +6927,10 @@ def deliver(uid, title, text, tag, force=False, kind=""):
         sent.append(now)
         bad = [v for v in out.values() if v != "sent"]
         ALERT_STATE["last"][uid] = (stamp + (" sent" if not bad else " problem: " + "; ".join(bad)))
-    log.appendleft({"t": stamp, "kind": kind, "title": title, "text": text,
-                    "res": ("sent" if all(v == "sent" for v in out.values()) else "problem: " + "; ".join(v for v in out.values() if v != "sent")) if out else "shown here only: no Telegram or ntfy set up"})
+    res = ("sent" if all(v == "sent" for v in out.values()) else "problem: " + "; ".join(v for v in out.values() if v != "sent")) if out else "shown here only: no Telegram or ntfy set up"
+    log.appendleft({"t": stamp, "kind": kind, "title": title, "text": text, "res": res})
+    if kind in ALERT_FEED_KINDS:
+        alert_store(uid, bot, kind, title, text, res)
     return out
 
 
@@ -6900,9 +6943,9 @@ def alert_worker():
             print("alert delivery failed:", e, flush=True)
 
 
-def notify_user(uid, title, text):
+def notify_user(uid, title, text, bot=""):
     """Important messages (a stop-loss that was not placed, an order that failed) bypass the hourly limit and the choices below."""
-    item = (uid, title, text, "warning", True, "problem")
+    item = (uid, title, text, "warning", True, "problem", bot or infer_bot(title, text))
     if ALERT_SYNC:
         deliver(*item)
     else:
@@ -6916,7 +6959,7 @@ def ap_notify(uid, bot, kind, title, text):
             return
     except Exception:
         return
-    item = (uid, title, text, "green_circle" if kind == "entry" else "checkered_flag", True, kind)
+    item = (uid, title, text, "green_circle" if kind == "entry" else "checkered_flag", True, kind, bot)
     if ALERT_SYNC:
         deliver(*item)
     else:
@@ -7051,12 +7094,12 @@ def alert_manual_tick():
                     x("INSERT INTO alert_seen(k, ts) VALUES(?,?) ON CONFLICT(k) DO NOTHING", (k, ist_now().isoformat()))
                     new.append((title, text))
             if len(new) > ALERT_MANUAL_DIGEST:
-                item = (uid, f"{ALERT_BOT_NAME[bot]}: {len(new)} new signals", "\n".join(t for t, _ in new[:25]), "chart_with_upwards_trend", True, "manual")
+                item = (uid, f"{ALERT_BOT_NAME[bot]}: {len(new)} new signals", "\n".join(t for t, _ in new[:25]), "chart_with_upwards_trend", True, "manual", bot)
                 deliver(*item) if ALERT_SYNC else ALERT_Q.put(item)
                 sent += 1
             else:
                 for title, text in new:
-                    item = (uid, title, text + "\nReview it on the dashboard before placing any order.", "bell", True, "manual")
+                    item = (uid, title, text + "\nReview it on the dashboard before placing any order.", "bell", True, "manual", bot)
                     deliver(*item) if ALERT_SYNC else ALERT_Q.put(item)
                     sent += 1
     return sent
@@ -7451,6 +7494,42 @@ def api_alerts(request: Request):
             "ntfy_server": NTFY_SERVER, "sector_names": sector_names(), "tf_names": TF_NAMES, "last": ALERT_STATE["last"].get(u["id"]),
             "bots": [{"id": b, "name": n, "trades": b in ap["trades"], "manual": b in ap["manual"]} for b, n in ALERT_BOTS],
             "recent": list(ALERT_LOG.get(u["id"], []))[:30]}
+
+
+@app.get("/api/alerts/feed")
+def api_alerts_feed(request: Request, bots: str = "", kinds: str = "", res: str = "", days: int = 1, search: str = "", limit: int = 200):
+    """Every autopilot alert of this person (trades opened and closed, manual signals, problems, copied trades), newest first, with the filters of the Alerts tab."""
+    u = request.state.user
+    days = max(1, min(ALERT_KEEP_DAYS, days))
+    rows = q("SELECT ts, bot, kind, title, text, res FROM alert_log WHERE user_id=? AND ts>=? ORDER BY ts DESC LIMIT 2000", (u["id"], time.time() - days * 86400))
+    rows = [r for r in rows if r["kind"] in ALERT_FEED_KINDS]
+    cls = lambda r: "problem" if str(r["res"]).startswith(("problem", "not sent")) else ("sent" if r["res"] == "sent" else "here")
+    pick = lambda v, ok: {b for b in v.split(",") if b in ok}
+    wb, wk, wr = pick(bots, set(ALERT_BOT_NAME)), pick(kinds, set(ALERT_FEED_KINDS)), pick(res, {"sent", "here", "problem"})
+    sq = search.strip().lower()[:60]
+    out, by_bot, by_kind = [], {}, {}
+    for r in rows:
+        if (wb and r["bot"] not in wb) or (wk and r["kind"] not in wk) or (wr and cls(r) not in wr):
+            continue
+        if sq and sq not in (str(r["title"]) + " " + str(r["text"])).lower():
+            continue
+        by_bot[r["bot"]] = by_bot.get(r["bot"], 0) + 1
+        by_kind[r["kind"]] = by_kind.get(r["kind"], 0) + 1
+        if len(out) < max(1, min(500, limit)):
+            out.append({"t": pd.Timestamp.fromtimestamp(r["ts"], tz=IST).strftime("%d %b %H:%M"), "bot": r["bot"], "bot_name": ALERT_BOT_NAME.get(r["bot"], "General"),
+                        "kind": r["kind"], "kind_name": ALERT_KIND_NAME.get(r["kind"], r["kind"]), "title": r["title"], "text": r["text"], "res": r["res"], "cls": cls(r)})
+    ap = ap_prefs(u["id"])
+    return {"rows": out, "matched": sum(by_bot.values()), "by_bot": by_bot, "by_kind": by_kind, "days": days,
+            "bots": [{"id": b, "name": n, "trades": b in ap["trades"], "manual": b in ap["manual"]} for b, n in ALERT_BOTS],
+            "all_bots": [{"id": b, "name": ALERT_BOT_NAME[b]} for b in [*ALERT_BOT_IDS, "copy", "general"]],
+            "kinds": [{"id": k, "name": ALERT_KIND_NAME[k]} for k in ALERT_FEED_KINDS]}
+
+
+@app.put("/api/alerts/ap")
+def api_alerts_ap(request: Request, payload: dict = Body(...)):
+    u = request.state.user
+    ap_save(u["id"], payload.get("trades") if isinstance(payload.get("trades"), list) else None, payload.get("manual") if isinstance(payload.get("manual"), list) else None)
+    return {"ok": True}
 
 
 @app.put("/api/alerts")
@@ -11372,7 +11451,7 @@ def copy_one(admin_rec, au, fu, fcfg, before):
     append_log(rec)
     qty_txt = f"{lots} lot{'s' if lots > 1 else ''}" if o["kind"] != "equity" else f"{lots} shares"
     item = (fu["id"], f"Copied from the admin: {side} {label}", f"{'LIVE' if mode == 'live' else 'Paper'}: {'closing' if closing else 'opening'} {qty_txt}"
-            + (f" at about {o['ref']:.2f}." if o["order_type"] == "MARKET" else f" limit {o['price']:.2f}.") + "\nThis follows the admin's trade; check it in Orders.", "link", True, "copy")
+            + (f" at about {o['ref']:.2f}." if o["order_type"] == "MARKET" else f" limit {o['price']:.2f}.") + "\nThis follows the admin's trade; check it in Orders.", "link", True, "copy", "copy")
     deliver(*item) if ALERT_SYNC else ALERT_Q.put(item)
     return f"{qty_txt} {'closed' if closing else 'opened'} ({'Live' if mode == 'live' else 'Paper'})", None
 
@@ -12198,6 +12277,7 @@ table.gt{min-width:0;width:100%;font-size:13px}table.gt th,table.gt td{padding:7
 .hkpi .l{font-size:13px;color:var(--mute)}.hkpi .v{font-size:24px;font-weight:700}.hkpi .s{font-size:12px;color:var(--mute)}
 .hkpi .bar2{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:4px}.hkpi .bar2 i{display:block;height:100%;background:var(--buy)}
 .chks{display:flex;flex-wrap:wrap;gap:4px 14px;margin:4px 0 10px}.chks.sec{max-height:150px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px 10px}
+.apalf{display:flex;flex-wrap:wrap;gap:8px 14px;align-items:center;margin:8px 0}.apalf>span:first-child{min-width:74px}
 label.chk{display:inline-flex!important;flex-direction:row!important;gap:6px;align-items:center;font-size:14px;color:var(--ink);margin:0}
 label.chk input{width:auto;margin:0}
 .orow .ochg{margin-left:auto;font-size:12px}
@@ -13273,8 +13353,39 @@ function scRender(){const d=scData,tb=$("scTable");if(!d||d.error){tb.innerHTML=
    <td class="act"><button class="mini" data-sc="chart" data-s="${esc(r.symbol)}">Chart</button> ${has?`<button class="mini" data-sc="fut" data-s="${esc(r.symbol)}" data-side="${side}" data-p="${r.price}">Futures</button> `:""}<button class="mini" data-sc="opt" data-s="${esc(r.symbol)}">Options</button></td>
    <td>${esc(r.sector||"–")}</td>${sc}<td>${f2(r.price)}</td>${c}<td>${r.vol!=null?fk(r.vol):"–"}</td><td>${r.val_cr!=null?f2(r.val_cr):"–"}</td>${L?`<td>${f2(L.entry)}</td><td>${f2(L.sl)}</td>`+lv("tp1",0)+lv("tp2",1)+lv("tp3",2)+lv("tp4",3):"<td>–</td>".repeat(6)}</tr>`}).join("")+"</tbody>"}
 let botTimer=null;const BOTS={bot:{kind:"scanner",title:"Autopilot 1: F&O stocks"},nbot:{kind:"nifty",title:"Autopilot 2: NIFTY"},sbot:{kind:"sensex",title:"Autopilot 3: SENSEX"}};
-const AP_TABS=[["botBox","F&O stocks"],["nbotBox","NIFTY"],["sbotBox","SENSEX"],["fsBox","Futures swing"],["isBox","Intraday"],["spBox","NIFTY spreads"]];
-function apTab(id){if(!AP_TABS.some(t=>t[0]===id))id=AP_TABS[0][0];AP_TABS.forEach(([b])=>{const e=$(b);if(e)e.hidden=b!==id});document.querySelectorAll("#apTabs [data-aptab]").forEach(x=>{const on=x.dataset.aptab===id;x.classList.toggle("go",on);x.setAttribute("aria-selected",on)});try{localStorage.setItem("apTab",id)}catch(e){}}
+const AP_TABS=[["botBox","F&O stocks"],["nbotBox","NIFTY"],["sbotBox","SENSEX"],["fsBox","Futures swing"],["isBox","Intraday"],["spBox","NIFTY spreads"],["apalBox","Alerts"]];
+function apalHtml(){return `<div class="card botbox" id="apalBox">
+ <div class="ixrow"><b>Autopilot alerts</b><span class="sub" id="apalState"></span></div>
+ <div class="sub">Every alert from all six autopilots in one list: trades opened and closed, signals for manual trades, problems that need you, and trades copied from the admin. Kept for 14 days. Telegram and ntfy are set up on the Alerts page.</div>
+ <div class="apalf"><span class="sub">Autopilot</span><span id="apalBots"></span></div>
+ <div class="apalf"><span class="sub">Type</span><span id="apalKinds"></span></div>
+ <div class="apalf"><span class="sub">Delivery</span><span id="apalRes"></span></div>
+ <div class="apalf"><label class="sub">Period <select id="apalDays"><option value="1">Today</option><option value="3">3 days</option><option value="7">7 days</option><option value="14">14 days</option></select></label>
+  <input id="apalQ" type="search" placeholder="Search symbol or text" aria-label="Search alerts" style="max-width:220px"><button class="btn ghost" id="apalClear">Clear filters</button><span class="sub" id="apalCount"></span></div>
+ <div class="wrap"><table id="apalTab"></table></div>
+ <h4 style="margin:14px 0 4px">Which alerts you get</h4>
+ <div class="wrap"><table id="apalSw"></table></div><div class="sub" id="apalMsg" role="status"></div>
+</div>`}
+let apalT=null,apalBuilt=false;
+const apalPick=n=>[...document.querySelectorAll(`#apalBox input[data-f="${n}"]:checked`)].map(i=>i.value).join(",");
+async function apalLoad(){const box=$("apalBox");if(!box)return;
+ const d=await (await api(`/api/alerts/feed?bots=${apalPick("bot")}&kinds=${apalPick("kind")}&res=${apalPick("res")}&days=${$("apalDays").value}&search=${encodeURIComponent($("apalQ").value.trim())}`)).json();if(d.error)return;
+ const chip=(f,v,n,c)=>`<label class="chk"><input type="checkbox" data-f="${f}" value="${v}"> ${esc(n)} <span class="sub" data-c="${f}:${v}">${c||""}</span></label>`;
+ if(!apalBuilt){apalBuilt=true;
+  $("apalBots").innerHTML=d.all_bots.map(b=>chip("bot",b.id,b.name,"")).join(" ");$("apalKinds").innerHTML=d.kinds.map(k=>chip("kind",k.id,k.name,"")).join(" ");
+  $("apalRes").innerHTML=[["sent","Sent"],["here","Shown here only"],["problem","Problem"]].map(([v,n])=>chip("res",v,n,"")).join(" ");
+  box.addEventListener("change",e=>{if(e.target.closest("[data-f],#apalDays"))apalLoad()});$("apalQ").oninput=()=>{clearTimeout(apalT);apalT=setTimeout(apalLoad,300)};
+  $("apalClear").onclick=()=>{box.querySelectorAll("input[data-f]").forEach(i=>i.checked=false);$("apalQ").value="";apalLoad()}}
+ box.querySelectorAll('[data-c^="bot:"]').forEach(e=>e.textContent=d.by_bot[e.dataset.c.slice(4)]||"");box.querySelectorAll('[data-c^="kind:"]').forEach(e=>e.textContent=d.by_kind[e.dataset.c.slice(5)]||"");
+ const cls={entry:"BUY",exit:"SELL",problem:"SELL"};
+ $("apalTab").innerHTML=d.rows.length?`<thead><tr><th>Time</th><th>Autopilot</th><th>Type</th><th>Message</th><th>Delivery</th></tr></thead><tbody>`+d.rows.map(r=>`<tr><td>${esc(r.t)}</td><td>${esc(r.bot_name)}</td><td><span class="pill ${cls[r.kind]||""}">${esc(r.kind_name)}</span></td><td style="text-align:left"><b>${esc(r.title)}</b><div class="sub" style="white-space:pre-line">${esc(r.text)}</div></td><td class="sub ${r.cls==="problem"?"dn":""}">${esc(r.res)}</td></tr>`).join("")+"</tbody>":`<tbody><tr><td class="sub">No alerts match. Alerts appear here when an autopilot opens or closes a trade, a manual signal comes up, or something needs you.</td></tr></tbody>`;
+ $("apalCount").textContent=d.matched>d.rows.length?`Showing the latest ${d.rows.length} of ${d.matched}`:`${d.matched} alert${d.matched===1?"":"s"}`;
+ if(!document.querySelector("#apalSw input:focus"))$("apalSw").innerHTML=`<thead><tr><th>Autopilot</th><th>Trades it takes</th><th>Signals for manual trades</th></tr></thead><tbody>`+d.bots.map(b=>`<tr><td><b>${esc(b.name)}</b></td><td style="text-align:center"><input type="checkbox" data-sw="trades" data-bot="${b.id}" ${b.trades?"checked":""} aria-label="${esc(b.name)} trade alerts"></td><td style="text-align:center"><input type="checkbox" data-sw="manual" data-bot="${b.id}" ${b.manual?"checked":""} aria-label="${esc(b.name)} manual signal alerts"></td></tr>`).join("")+"</tbody>";
+ $("apalState").textContent="Updated "+new Date().toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"})}
+function apalInit(){$("botHost").insertAdjacentHTML("beforeend",apalHtml());
+ $("apalSw").onchange=async e=>{if(!e.target.dataset.sw)return;const g=k=>[...document.querySelectorAll(`#apalSw input[data-sw="${k}"]:checked`)].map(i=>i.dataset.bot);const d=await send("PUT","/api/alerts/ap",{trades:g("trades"),manual:g("manual")});$("apalMsg").textContent=d.error||"Saved.";setTimeout(()=>{$("apalMsg").textContent=""},2500)};
+ setInterval(()=>{const b=$("apalBox");if(b&&!b.hidden&&!document.hidden)apalLoad().catch(()=>{})},20000)}
+function apTab(id){if(!AP_TABS.some(t=>t[0]===id))id=AP_TABS[0][0];if(id==="apalBox")apalLoad().catch(()=>{});AP_TABS.forEach(([b])=>{const e=$(b);if(e)e.hidden=b!==id});document.querySelectorAll("#apTabs [data-aptab]").forEach(x=>{const on=x.dataset.aptab===id;x.classList.toggle("go",on);x.setAttribute("aria-selected",on)});try{localStorage.setItem("apTab",id)}catch(e){}}
 window.sigSort={};
 const SIG_RANK={taken:1,open:2,passed:4,earlier:5};
 function sigStat(x){return x.status==="taken"?(x.pos?"Open trade":"Closed"):x.status==="open"?"Open now":x.status==="passed"?"Passed":"Earlier"}
@@ -13511,7 +13622,7 @@ async function atmOption(sy,right,tf,m,what){m.textContent=`Loading the ${sy} op
 async function apOption(b,p,what){b.disabled=true;try{await atmOption(b.dataset.s,b.dataset.r,b.dataset.tf,$(p+"Msg"),what)}finally{b.disabled=false}}
 function initBot(){$("botHost").innerHTML=Object.entries(BOTS).map(([p,v])=>botHtml(p,v.title)).join("");
  for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();
- $("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
+ apalInit();$("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
 function confBadge(r){const c=r&&r.conf;if(!c)return "";return `<span class="cg cg${c.g}" title="Grade ${c.g}, score ${c.s} of 100">${c.g}<small> ${c.s}</small></span>`}
 let btTimer=null;
 const inr=x=>(x<0?"-":"")+"₹"+Math.abs(Math.round(x)).toLocaleString("en-IN");
