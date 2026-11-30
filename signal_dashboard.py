@@ -2179,7 +2179,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3209,7 +3209,7 @@ def new_record(o, oid, status, variety="NORMAL", is_exit=False, note=""):
     rec = {"id": oid, "t": time.time(), "date": n.strftime("%Y-%m-%d"), "time": n.strftime("%H:%M:%S"), "mode": o["mode"],
            "user": o["user"], "kind": o["kind"], "symbol": o["symbol"], "label": o["label"], "tradingsymbol": o["tradingsymbol"],
            "token": o["token"], "exchange": o["exchange"], "side": o["side"], "qty": o["qty"], "order_type": o["order_type"],
-           "price": o["price"], "product": o["product"], "status": status, "avg_price": None, "sl": o.get("sl"),
+           "price": o["price"], "ref": o.get("ref"), "product": o["product"], "status": status, "avg_price": None, "sl": o.get("sl"),
            "sl_order_id": None, "risk": o.get("risk"), "variety": variety, "broker": o.get("broker", "paper"),
            "auto_sl": bool(o.get("auto_sl")) and not is_exit, "trail": bool(o.get("trail")) and not is_exit,
            "sl_state": None, "trail_level": 0, "trail_fail": 0, "trail_done": False,
@@ -9872,7 +9872,7 @@ def portfolio_data(u):
         errors.extend(oerrs)
         for o in recs:
             g = groups.setdefault(o["label"], {"o": o, "bq": 0, "bv": 0.0, "sq": 0, "sv": 0.0})
-            px = o.get("avg_price") or o["price"]
+            px = o.get("avg_price") or o["price"] or o.get("ref") or 0
             if o["side"] == "BUY":
                 g["bq"] += o["qty"]; g["bv"] += o["qty"] * px
             else:
@@ -10144,11 +10144,15 @@ def journal_trades(recs):
         m = min(bq, sq)
         if m <= 0:
             continue
-        px = lambda o: o.get("avg_price") or o["price"]
+        px = lambda o: o.get("avg_price") or o.get("price") or o.get("ref") or 0   # a market order has no limit price: its fill, else the price it was sent at
         ba = sum(o["qty"] * px(o) for o in g if o["side"] == "BUY") / bq
         sa = sum(o["qty"] * px(o) for o in g if o["side"] == "SELL") / sq
         long_ = g[0]["side"] == "BUY"
         ent, ex = (ba, sa) if long_ else (sa, ba)
+        if ba <= 0 or sa <= 0:   # a price was never recorded: do not turn that into a made-up 100% loss or gain
+            out.append({"id": f"m:{uid}:{mode}:{label}:{day}", "user": uid, "day": day, "time": g[-1].get("time", ""), "label": label, "symbol": g[0].get("symbol"), "dir": "LONG" if long_ else "SHORT",
+                        "qty": m, "entry": round(ent, 2) if ent > 0 else None, "exit": round(ex, 2) if ex > 0 else None, "pnl": None, "pnl_pct": None, "mode": mode, "source": "Order ticket", "price_missing": True})
+            continue
         pnl = round(m * (sa - ba), 2)
         out.append({"id": f"m:{uid}:{mode}:{label}:{day}", "user": uid, "day": day, "time": g[-1].get("time", ""), "label": label, "symbol": g[0].get("symbol"), "dir": "LONG" if long_ else "SHORT",
                     "qty": m, "entry": round(ent, 2), "exit": round(ex, 2), "pnl": pnl, "pnl_pct": round(pnl / (ent * m) * 100, 2) if ent else None, "mode": mode, "source": "Order ticket"})
@@ -10261,7 +10265,11 @@ def api_journal(request: Request, period: str = "30d", mode: str = "all"):
             continue
         trades.append(t)
     trades.sort(key=lambda t: (t["day"], t.get("time", ""), t["id"]))
-    return {"stats": journal_stats(trades), "trades": trades[::-1][:300], "total": len(trades), "period": period, "mode": mode}
+    for t in trades:   # rows saved before the fix: a sale at 0 is a missing price, not a loss
+        if t.get("pnl") is not None and t.get("source") == "Order ticket" and ((t.get("exit") or 0) <= 0 or (t.get("entry") or 0) <= 0):
+            t.update(pnl=None, pnl_pct=None, price_missing=True, exit=t["exit"] if (t.get("exit") or 0) > 0 else None, entry=t["entry"] if (t.get("entry") or 0) > 0 else None)
+    valid = [t for t in trades if t.get("pnl") is not None]
+    return {"stats": journal_stats(valid), "trades": trades[::-1][:300], "total": len(trades), "missing": len(trades) - len(valid), "period": period, "mode": mode}
 
 
 @app.put("/api/journal/note")
@@ -14080,8 +14088,8 @@ function jPaint(d){const s=d.stats||{n:0},T=d.trades||[];
  else $("jCurve").innerHTML=`<div class="sub">${s.n?"Needs at least two trades to draw.":"No finished trades yet. A trade appears here once it is closed: bought and sold from the order ticket, or closed by the autopilot."}</div>`;
  const gt=(t,a)=>a&&a.length?`<div class="card"><h3>${t}</h3><div class="wrap"><table><thead><tr><th></th><th>Trades</th><th>Win %</th><th>Result</th></tr></thead><tbody>${a.map(r=>`<tr><td>${esc(r.k)}</td><td>${r.n}</td><td>${r.win}%</td><td class="${pnlCls(r.pnl)}">${jm(r.pnl)}</td></tr>`).join("")}</tbody></table></div></div>`:"";
  $("jGroups").innerHTML=s.n?gt("By source",s.by_source)+gt("By tag",s.by_tag)+gt("By weekday",s.by_day):"";
- $("jCount").textContent=d.total>T.length?`showing the latest ${T.length} of ${d.total}`:d.total?d.total+" trades":"";
- $("jTable").innerHTML=T.length?`<thead><tr><th>Date</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Result</th><th>Source</th><th>Tag</th><th>Note</th><th></th></tr></thead><tbody>`+T.map(t=>`<tr data-j="${esc(t.id)}"><td>${esc(t.day)}<br><span class="sub">${esc(t.time||"")}</span></td><td><b>${esc(t.label)}</b>${t.mode==="live"?' <span class="tag">Live</span>':""}</td><td>${t.dir}</td><td>${t.qty}</td><td>${t.entry}</td><td>${t.exit}</td><td class="${pnlCls(t.pnl)}"><b>${jm(t.pnl)}</b><br><span class="sub">${t.pnl_pct==null?"":(t.pnl_pct>0?"+":"")+t.pnl_pct+"%"}</span></td><td>${esc(t.source)}</td><td><input data-jt list="jTags" size="12" maxlength="30" value="${esc(t.tag||"")}"></td><td><input data-jn size="24" maxlength="500" value="${esc(t.note||"")}"></td><td>${t.id.startsWith("h:")?`<button class="btn" data-jd="${esc(t.id)}">Delete</button>`:""}</td></tr>`).join("")+"</tbody>":""}
+ $("jCount").textContent=(d.total>T.length?`showing the latest ${T.length} of ${d.total}`:d.total?d.total+" trades":"")+(d.missing?` · ${d.missing} without a recorded price are left out of the totals`:"");
+ $("jTable").innerHTML=T.length?`<thead><tr><th>Date</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Result</th><th>Source</th><th>Tag</th><th>Note</th><th></th></tr></thead><tbody>`+T.map(t=>`<tr data-j="${esc(t.id)}"><td>${esc(t.day)}<br><span class="sub">${esc(t.time||"")}</span></td><td><b>${esc(t.label)}</b>${t.mode==="live"?' <span class="tag">Live</span>':""}</td><td>${t.dir}</td><td>${t.qty}</td><td>${t.entry==null?"–":t.entry}</td><td>${t.exit==null?"–":t.exit}</td><td class="${pnlCls(t.pnl)}"><b>${jm(t.pnl)}</b><br><span class="sub">${t.price_missing?"price not recorded":t.pnl_pct==null?"":(t.pnl_pct>0?"+":"")+t.pnl_pct+"%"}</span></td><td>${esc(t.source)}</td><td><input data-jt list="jTags" size="12" maxlength="30" value="${esc(t.tag||"")}"></td><td><input data-jn size="24" maxlength="500" value="${esc(t.note||"")}"></td><td>${t.id.startsWith("h:")?`<button class="btn" data-jd="${esc(t.id)}">Delete</button>`:""}</td></tr>`).join("")+"</tbody>":""}
 $("jTable").onchange=async e=>{const tr=e.target.closest("tr[data-j]");if(!tr)return;await api("/api/journal/note",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:tr.dataset.j,tag:tr.querySelector("[data-jt]").value,note:tr.querySelector("[data-jn]").value})})};
 $("jTable").onclick=async e=>{const b=e.target.closest("[data-jd]");if(b){await api("/api/journal/"+encodeURIComponent(b.dataset.jd),{method:"DELETE"});jLoad()}};
 $("jPeriod").onchange=$("jMode").onchange=jLoad;
