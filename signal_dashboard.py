@@ -778,7 +778,7 @@ def delta_scores():
         snap = {s_: dict(v) for s_, v in DELTA5.items()}
     day = lambda k: pd.Timestamp.fromtimestamp(k, tz=IST).strftime("%Y-%m-%d")
     last = max((day(max(v)) for v in snap.values() if v), default=None)
-    out = {}
+    out, c5, c15 = {}, {}, {}
     for s_, v in snap.items():
         b = sl = 0.0
         part = 0
@@ -787,7 +787,18 @@ def delta_scores():
                 b += c[0]; sl += c[1]; part = part or c[2]
         if b + sl > 0:
             out[s_] = [round(b - sl), round((b - sl) / (b + sl) * 100, 1), part]
-    DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out})
+        ks = [k for k in v if day(k) == last]
+        if ks:   # the latest 5 minute candle, and the 15 minute candle it belongs to
+            k5 = max(ks)
+            c = v[k5]
+            if c[0] + c[1] > 0:
+                c5[s_] = [round(c[0] - c[1]), round((c[0] - c[1]) / (c[0] + c[1]) * 100, 1), c[2], k5]
+            k15 = k5 // 900 * 900
+            cs = [v[k] for k in (k15, k15 + 300, k15 + 600) if k in v]
+            b15, s15 = sum(x[0] for x in cs), sum(x[1] for x in cs)
+            if b15 + s15 > 0:
+                c15[s_] = [round(b15 - s15), round((b15 - s15) / (b15 + s15) * 100, 1), int(len(cs) < 3 or any(x[2] for x in cs)), k15]
+    DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out, "c5": c5, "c15": c15})
     return DSC_CACHE["v"]
 
 
@@ -2218,7 +2229,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30h"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-11-30i"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13657,9 +13668,9 @@ window.sigSort={};
 const SIG_RANK={taken:1,open:2,passed:4,earlier:5};
 function sigStat(x){return x.status==="taken"?(x.pos?"Open trade":"Closed"):x.status==="open"?"Open now":x.status==="passed"?"Passed":"Earlier"}
 function sigRemark(x){return x.status==="taken"?(x.pos?"Bought by the autopilot":"Bought by the autopilot"+(x.closed?"; closed: "+x.closed:"; closed")):""}
-const SIG_COLS=[["symbol","Stock",x=>x.symbol],["sector","Sector",x=>x.sector||""],["chg","% moved",x=>x.chg],["dsc","Delta",x=>{const v=DSC.scores[x.symbol];return v?v[1]:null}],["grade","Grade",x=>x.grade||"Z"],[null,""],
+const SIG_COLS=[["symbol","Stock",x=>x.symbol],["sector","Sector",x=>x.sector||""],["chg","% moved",x=>x.chg],["dsc","Delta",x=>{const v=dscVal((window.sigP||"bot")+"Sig",x.symbol);return v?v[1]:null}],["grade","Grade",x=>x.grade||"Z"],[null,""],
  ["status","Status",x=>(x.pos?0:SIG_RANK[x.status]||9)],["signal","Signal",x=>(x.type||"")+(x.time||"")],["px","Price",x=>+x.px],["sl","Stop",x=>+x.sl],["t1","T1",x=>+x.t1],["t2","T2",x=>+x.t2],["t3","T3",x=>+x.t3],["t4","T4",x=>+x.t4],["remarks","Remarks",x=>sigRemark(x)]];
-function sigPaint(p){const d=window.botD[p]||{},all=d.signals||[],sel=$(p+"SecF");
+function sigPaint(p){window.sigP=p;const d=window.botD[p]||{},all=d.signals||[],sel=$(p+"SecF");
  const secs=[...new Set(all.map(x=>x.sector||"Others"))].sort(),cur=sel.value||"ALL";
  if(document.activeElement!==sel)sel.innerHTML='<option value="ALL">All sectors</option>'+secs.map(k=>`<option value="${esc(k)}">${esc(k)} (${all.filter(x=>(x.sector||"Others")===k).length})</option>`).join("");
  if(document.activeElement!==sel)sel.value=secs.includes(cur)?cur:"ALL";
@@ -13713,7 +13724,7 @@ async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).j
  $(p+"Closed").innerHTML=d.closed.length?`<thead><tr><th>Closed</th><th>${k==="swing"?"Futures":"Stock"}</th><th>Side</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th></tr></thead><tbody>`+d.closed.map(t=>`<tr><td>${esc(t.closed||"")}</td><td>${esc(t.label)}</td><td class="${t.side==="BUY"?"up":"dn"}">${t.side}</td><td>${f2(t.entry)}</td><td>${f2(t.exit)}</td><td>${pc(t.pnl)}</td><td>${esc(t.why||"")}</td></tr>`).join("")+"</tbody>":"";
  $(p+"Stats").textContent=s.trades?`${s.trades} closed · ${s.win_rate}% winners · total ${s.pnl>=0?"+":"-"}₹${Math.abs(s.pnl).toLocaleString("en-IN")}`:"No closed positions yet.";
  if(!d.open.length)$(p+"Open").innerHTML='<tbody><tr><td class="sub">No open positions.</td></tr></tbody>';
- {const sg0=d.signals||[],ds=(window.fsDs||{})[p],sg=ds?sg0.map((x,i)=>[x,i]).sort((a,b)=>{const u=(DSC.scores[a[0].symbol]||[])[1],v=(DSC.scores[b[0].symbol]||[])[1];if(u==null&&v==null)return a[1]-b[1];if(u==null)return 1;if(v==null)return -1;return (u-v)*ds||a[1]-b[1]}).map(x=>x[0]):sg0,hm=t=>t==null?"–":(+t).toFixed(2);$(p+"SigN").textContent=sg.length?`${sg.length} alive on ${d.tf==="1d"?"the daily":d.tf.slice(0,-1)+" minute"} chart${k==="intraday"?" (gainers and losers of the leading and lagging sectors)":""}. Green = still worth taking.`:"";
+ {const sg0=d.signals||[],ds=(window.fsDs||{})[p],sg=ds?sg0.map((x,i)=>[x,i]).sort((a,b)=>{const u=(dscVal(p+"Sig",a[0].symbol)||[])[1],v=(dscVal(p+"Sig",b[0].symbol)||[])[1];if(u==null&&v==null)return a[1]-b[1];if(u==null)return 1;if(v==null)return -1;return (u-v)*ds||a[1]-b[1]}).map(x=>x[0]):sg0,hm=t=>t==null?"–":(+t).toFixed(2);$(p+"SigN").textContent=sg.length?`${sg.length} alive on ${d.tf==="1d"?"the daily":d.tf.slice(0,-1)+" minute"} chart${k==="intraday"?" (gainers and losers of the leading and lagging sectors)":""}. Green = still worth taking.`:"";
  $(p+"Sig").innerHTML=sg.length?`<thead><tr><th>${k==="swing"?"Futures":"Stock"}</th><th>Sector</th><th>Side</th><th>Signal</th><th>Entry</th><th>Stop</th><th>T1</th><th>T2</th><th>T3</th><th>T4</th><th>Price</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>`+sg.map(x=>`<tr class="${x.fresh?"":"past"}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td class="${x.side==="BUY"?"up":"dn"}">${x.side}</td><td>${esc(x.date.slice(5))} ${esc(x.time)}</td><td>${hm(x.entry)}</td><td>${hm(x.sl)}</td>${x.t.map(v=>`<td>${hm(v)}</td>`).join("")}<td>${hm(x.price)}</td><td>${esc(x.size)}</td><td>${x.fresh?'<span class="up">Take</span>':esc(x.status)}${x.status==="Taken by the autopilot"?" · autopilot":""}</td><td class="act"><button class="mini" data-fchart="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button></td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No live signals right now.</td></tr></tbody>'}
  $(p+"Log").innerHTML=(d.diag&&d.mode!=="off"?`<i>No new trades: ${esc(d.diag)}</i><br>`:"")+d.log.slice(0,6).map(l=>`${esc(l.t)} ${esc(l.text)}`).join("<br>")}catch(e){}}
 async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
@@ -14503,26 +14514,32 @@ loadMe().then(()=>{if(new URLSearchParams(location.search).get("m")==="admin"){h
 setMode(mode);
 load();
 /* Delta column: added to every table that lists stocks, from today's delta score of the live feed (same score as the charts: delta as a share of volume, -100 to +100) */
-window.DSC={day:null,scores:{}};
+window.DSC={day:null,scores:{},c5:{},c15:{}};
+/* the autopilot signal tables show the latest candle of the timeframe they trade: 5 min for the options autopilots, 15 min for futures swing, the chosen one for intraday stocks */
+function dscRowKey(tid,sym){if(tid==="fsSig"||tid==="fsOpen")return "c15";if(tid==="isSig"||tid==="isOpen"){const t=window.fsD&&window.fsD.is&&window.fsD.is.tf;return t==="15m"?"c15":"c5"}
+ const m=/^(n?bot|sbot)Sig$/.exec(tid);if(m){const x=((window.botD&&window.botD[m[1]]||{}).signals||[]).find(y=>y.symbol===sym);return x&&x.tf==="15m"?"c15":"c5"}return "scores"}
+const dscVal=(tid,sym)=>(DSC[dscRowKey(tid,sym)]||{})[sym];
+const dscHead=tid=>({c5:" 5m",c15:" 15m",scores:""})[dscRowKey(tid,"")] ;
 const DSC_SEL="table:has(#head),#scTable,#lvTable,#boTable,#pbTable,#bsTable,#pfTable,table[id$='Sig'],table[id$='Open']";
-function dscCell(sym){const x=DSC.scores[sym];if(!x)return `<td class="dsc" data-dsym="${esc(sym||"")}" title="No delta collected for this stock">–</td>`;
- return `<td class="dsc ${x[1]>=0?"up":"dn"}" data-dsym="${esc(sym)}" title="Delta ${x[0]>0?"+":""}${fk(x[0])} on ${DSC.day||""}${x[2]?" (partial candles)":""}">${x[1]>0?"+":""}${Math.round(x[1])}</td>`}
+function dscCell(sym,key){key=key||"scores";const x=(DSC[key]||{})[sym];if(!x)return `<td class="dsc" data-dsym="${esc(sym||"")}" data-dk="${key}" title="No delta collected for this stock">–</td>`;
+ const tm=key==="scores"?`today (${DSC.day||""})`:`the ${key==="c5"?"5":"15"} minute candle of ${new Date(x[3]*1000).toLocaleTimeString("en-IN",{timeZone:"Asia/Kolkata",hour:"2-digit",minute:"2-digit"})}`;
+ return `<td class="dsc ${x[1]>=0?"up":"dn"}" data-dsym="${esc(sym)}" data-dk="${key}" title="Delta ${x[0]>0?"+":""}${fk(x[0])} in ${tm}${x[2]?" (partial)":""}">${x[1]>0?"+":""}${Math.round(x[1])}</td>`}
 function dscSym(tr){const td=[...tr.cells].find(c=>c.querySelector("b"))||tr.cells[0];return (td.querySelector("b")||td).textContent.trim().split(/[\s·]/)[0].toUpperCase()}
 const DSC_AFTER=["day %","% moved","last price","price","close","strength"];
 function dscDecorate(){document.querySelectorAll(DSC_SEL).forEach(t=>{if(!t.tHead||t.tHead.rows.length!==1)return;const hr=t.tHead.rows[0];
   if(!hr.querySelector("th.dsc")){let th=hr.querySelector("th[data-sk='dsc']"),at;
    if(th){th.classList.add("dsc");at=[...hr.cells].indexOf(th)-1}
    else{const hs=[...hr.cells].map(c=>c.textContent.trim().toLowerCase().replace(/[▲▼]/g,"").trim());at=-1;for(const k of DSC_AFTER){at=hs.indexOf(k);if(at>=0)break}
-    th=document.createElement("th");th.className="dsc";th.textContent="Delta";hr.insertBefore(th,at>=0?hr.cells[at+1]||null:null);
+    th=document.createElement("th");th.className="dsc";th.textContent="Delta"+dscHead(t.id);hr.insertBefore(th,at>=0?hr.cells[at+1]||null:null);
     const sortable=t.id==="scTable"?scSort:document.getElementById("head")&&t.contains(document.getElementById("head"))?{k:sortKey,d:sortDir}:null;
-    if(/^(fs|is)Sig$/.test(t.id)){th.dataset.fsd="1";th.style.cursor="pointer";const ds=(window.fsDs||{})[t.id.slice(0,-3)];if(ds)th.textContent="Delta"+(ds<0?" ▼":" ▲")}
+    if(/^(fs|is)Sig$/.test(t.id)){th.dataset.fsd="1";th.style.cursor="pointer";const ds=(window.fsDs||{})[t.id.slice(0,-3)];if(ds)th.textContent="Delta"+dscHead(t.id)+(ds<0?" ▼":" ▲")}
     if(sortable){th.dataset.k="dsc";th.style.cursor="pointer";th.classList.add("srt");if(t.id==="scTable"&&sortable.k==="dsc")th.textContent="Delta"+(sortable.d>0?" ▲":" ▼")}}
-   th.title="Today's delta score: buying minus selling volume as a share of the traded volume (-100 to +100), from the live feed. Click to sort where the table allows it.";t.dataset.dscAt=at}
+   th.title=(dscRowKey(t.id,"")==="scores"?"Today's delta score":"Delta score of the latest candle of the timeframe traded here (5 minute for the options autopilots, 15 minute for futures swing, the chosen one for intraday stocks)")+": buying minus selling volume as a share of the traded volume (-100 to +100), from the live feed. Click to sort where the table allows it.";t.dataset.dscAt=at}
   const at=+t.dataset.dscAt;[...t.tBodies].forEach(tb=>[...tb.rows].forEach(tr=>{if(tr.querySelector("td.dsc")||tr.querySelector("td.empty")||tr.cells.length<2)return;const c=at>=0?tr.cells[at]:null;
-   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr)));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr)))}))})}
-function dscRefreshCells(){document.querySelectorAll("td.dsc").forEach(td=>{const n=document.createElement("tbody");n.innerHTML=`<tr>${dscCell(td.dataset.dsym)}</tr>`;td.replaceWith(n.rows[0].cells[0])})}
+   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))))}))})}
+function dscRefreshCells(){document.querySelectorAll("td.dsc").forEach(td=>{const n=document.createElement("tbody");n.innerHTML=`<tr>${dscCell(td.dataset.dsym,td.dataset.dk)}</tr>`;td.replaceWith(n.rows[0].cells[0])})}
 let dscBusy=false,dscQ=0;new MutationObserver(()=>{if(dscQ)return;dscQ=requestAnimationFrame(()=>{dscQ=0;dscDecorate()})}).observe(document.body,{childList:true,subtree:true});
-async function dscLoad(){if(dscBusy||document.hidden||!document.querySelector(DSC_SEL))return;dscBusy=true;try{const d=await (await api("/api/delta/scores")).json();DSC.day=d.day;DSC.scores=d.scores||{};DSC.all=new Set(Object.keys(DSC.scores));dscRefreshCells()}catch(e){}dscBusy=false}
+async function dscLoad(){if(dscBusy||document.hidden||!document.querySelector(DSC_SEL))return;dscBusy=true;try{const d=await (await api("/api/delta/scores")).json();DSC.day=d.day;DSC.scores=d.scores||{};DSC.c5=d.c5||{};DSC.c15=d.c15||{};DSC.all=new Set(Object.keys(DSC.scores));dscRefreshCells()}catch(e){}dscBusy=false}
 document.addEventListener("click",e=>{const th=e.target.closest("th.dsc[data-fsd]");if(!th)return;const p=th.closest("table").id.slice(0,-3);window.fsDs=window.fsDs||{};window.fsDs[p]=window.fsDs[p]===-1?1:-1;fsLoad(p,p==="fs"?"swing":"intraday")});
 dscLoad();setInterval(dscLoad,20000);
 </script></body></html>
