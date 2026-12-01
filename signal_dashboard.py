@@ -2247,7 +2247,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-11-30k"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-01a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -7703,6 +7703,12 @@ def btst_scan():
             "rules": {"pos": BTST_POS, "chg": [BTST_CHG_MIN, BTST_CHG_MAX], "vol": BTST_VOL}}
 
 
+@app.get("/api/bt/symbols")
+def api_bt_symbols(request: Request):
+    """The symbols a backtest can use, for the dropdown."""
+    return {"indices": INDICES, "stocks": sorted(SYMBOLS), "max": BT_MAX_SYMBOLS, "max_swing": BT_MAX_SYMBOLS_SWING}
+
+
 @app.get("/api/btst")
 def api_btst(request: Request):
     return btst_scan()
@@ -12755,6 +12761,13 @@ dialog{border:0;border-radius:18px;box-shadow:0 24px 70px rgba(30,20,90,.45)}
 dialog::backdrop{background:rgba(14,10,40,.6);backdrop-filter:blur(3px)}
 .tkreview{background:var(--flat);border-radius:10px}
 .tag{background:var(--g);color:#fff!important;border-radius:6px}
+.ssel{position:relative;min-width:230px}.ssb{display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-height:42px;padding:6px 28px 6px 8px;border:1px solid var(--line);border-radius:10px;background:var(--bg,#0d0b1a);cursor:pointer;position:relative;color:var(--ink)}
+.ssb.off{opacity:.55;cursor:not-allowed}.ssb .car{position:absolute;right:10px;top:50%;transform:translateY(-50%);color:var(--mute)}.ssb .mute,.ssl .mute{color:var(--mute)}
+.chp{display:inline-flex;align-items:center;gap:4px;background:var(--g);color:#fff;border-radius:6px;padding:1px 6px;font-size:12px}.chp i{font-style:normal;cursor:pointer;opacity:.85;padding:0 2px}
+.ssp{position:absolute;z-index:30;top:calc(100% + 4px);left:0;width:min(320px,92vw);background:var(--panel);border:1px solid var(--line);border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.35);padding:8px}
+.ssp>input{width:100%;margin-bottom:6px}.ssl{max-height:260px;overflow:auto}.ssr{display:flex!important;flex-direction:row!important;align-items:center;gap:8px;padding:5px 6px;margin:0!important;border-radius:6px;cursor:pointer;color:var(--ink)!important}
+.ssr:hover{background:rgba(124,92,255,.15)}.ssr.on{background:rgba(124,92,255,.22)}.ssr.dis{opacity:.4;cursor:not-allowed}.ssr span{margin-left:auto;font-size:11px;color:var(--mute)}.ssr input{width:auto}
+.ssf{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;color:var(--mute)}.ssf span{margin-right:auto}
 .ai{font-weight:700;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent;letter-spacing:.02em}
 #themeBtn{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:6px 10px;cursor:pointer;font:inherit}
 .seg.tm button[data-tm=live][aria-pressed=true]{background:linear-gradient(135deg,#e0264b,#ff9f1a);color:#fff;box-shadow:0 0 14px rgba(var(--glows),.55)}
@@ -12900,7 +12913,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="botrow">
   <label>Strategy<select id="btStrategy"><option value="confluence" selected>NIFTY autopilot strategy</option><option value="swing">Futures swing autopilot (daily)</option><option value="signal">Signals</option><option value="movers">Stock autopilot strategy</option><option value="intraday">Intraday stocks autopilot</option><option value="spread">NIFTY option spreads autopilot</option></select></label>
   <label>Trade<select id="btKind"><option value="stock">Stocks / index (cash)</option><option value="futures">Futures</option><option value="options">Options (buying)</option></select></label>
-  <label>Symbols (up to 10, comma separated)<input id="btSyms" value="NIFTY" placeholder="NIFTY, RELIANCE, TCS"></label>
+  <label>Symbols (pick up to 10)<input id="btSyms" value="NIFTY" style="display:none"><div class="ssel" id="btSymBox"><div class="ssb" id="btSymBtn" tabindex="0" role="combobox" aria-haspopup="listbox"></div><div class="ssp" id="btSymPanel" hidden><input id="btSymQ" placeholder="Search a symbol" autocomplete="off"><div class="ssl" id="btSymList" role="listbox"></div><div class="ssf"><span id="btSymN"></span><button type="button" class="mini" id="btSymClr">Clear</button><button type="button" class="mini" id="btSymDone">Done</button></div></div></div></label>
   <label>Timeframe<select id="btTf"><option value="5m" selected>5 minute (last ~2 months)</option><option value="15m">15 minute (last ~2 months)</option><option value="1d">Daily (years)</option></select></label>
   <label>Days of history<input id="btDays" type="number" min="10" step="1" value="58"></label>
  </div>
@@ -13982,7 +13995,30 @@ async function btRun(){clearTimeout(btTimer);
   $("btRun").disabled=false;$("btNote").textContent="";
   if(g.state==="done")btPaint(g.result);else $("btMsg").textContent=g.error||"The backtest failed."}catch(e){$("btRun").disabled=false;$("btMsg").textContent="Lost contact with the server. Try again."}};
  poll()}
-function initBacktest(){$("btRun").onclick=btRun;
+let btSymData=null;
+function btSymList(){return $("btSyms").value.split(",").map(x=>x.trim().toUpperCase()).filter(Boolean)}
+function btSymMax(){return $("btStrategy").value==="swing"&&btSymData?btSymData.max_swing:(btSymData?btSymData.max:10)}
+function btSymPaint(){const b=$("btSymBtn");if(!b)return;const v=btSymList(),off=$("btSyms").disabled;b.classList.toggle("off",off);b.title=$("btSyms").title||"";
+ b.innerHTML=off?`<span class="mute">Whole F&amp;O list</span>`:(v.length?v.map(x=>`<span class="chp">${esc(x)}<i data-x="${esc(x)}" title="Remove">×</i></span>`).join(""):`<span class="mute">Choose symbols…</span>`)+`<span class="car">▾</span>`;
+ const n=$("btSymN");if(n)n.textContent=`${v.length} of ${btSymMax()}`}
+function btSymFill(){const q=$("btSymQ").value.trim().toUpperCase(),v=new Set(btSymList()),d=btSymData||{indices:[],stocks:[]},full=v.size>=btSymMax();
+ const row=(x,t)=>`<label class="ssr${v.has(x)?" on":""}${!v.has(x)&&full?" dis":""}"><input type="checkbox" data-s="${esc(x)}" ${v.has(x)?"checked":""} ${!v.has(x)&&full?"disabled":""}> <b>${esc(x)}</b><span>${t}</span></label>`;
+ const a=d.indices.filter(x=>!q||x.includes(q)).map(x=>row(x,"index")),c=d.stocks.filter(x=>!q||x.includes(q)).map(x=>row(x,"F&O stock"));
+ $("btSymList").innerHTML=(a.length||c.length)?a.join("")+c.join(""):`<div class="mute" style="padding:8px">No symbol matches</div>`;btSymPaint()}
+function btSymSet(arr){$("btSyms").value=arr.join(", ")}
+async function btSymInit(){const el=$("btSyms");
+ if(!el._ss){el._ss=1;const vd=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value"),dd=Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"disabled");
+  Object.defineProperty(el,"value",{configurable:true,get(){return vd.get.call(el)},set(x){vd.set.call(el,x);btSymPaint()}});
+  Object.defineProperty(el,"disabled",{configurable:true,get(){return dd.get.call(el)},set(x){dd.set.call(el,x);btSymPaint()}});
+  const open=o=>{if(el.disabled&&o)return;$("btSymPanel").hidden=!o;if(o){btSymFill();$("btSymQ").focus()}};
+  $("btSymBtn").onclick=e=>{const x=e.target.dataset&&e.target.dataset.x;if(x){btSymSet(btSymList().filter(y=>y!==x));return}open($("btSymPanel").hidden)};
+  $("btSymBtn").onkeydown=e=>{if(e.key==="Enter"||e.key===" "){e.preventDefault();open($("btSymPanel").hidden)}};
+  $("btSymQ").oninput=btSymFill;$("btSymQ").onkeydown=e=>{if(e.key==="Escape")open(false);if(e.key==="Enter"){const f=$("btSymList").querySelector("input:not(:disabled)");if(f){f.click()}}};
+  $("btSymList").onchange=e=>{const s=e.target.dataset.s;if(!s)return;const v=btSymList();btSymSet(e.target.checked?[...v,s]:v.filter(y=>y!==s));btSymFill()};
+  $("btSymClr").onclick=()=>{btSymSet([]);btSymFill()};$("btSymDone").onclick=()=>open(false);
+  document.addEventListener("click",e=>{if(e.target.isConnected&&!$("btSymBox").closest("label").contains(e.target))$("btSymPanel").hidden=true})}
+ btSymPaint();if(!btSymData){try{btSymData=await (await api("/api/bt/symbols")).json();btSymPaint()}catch(e){}}}
+function initBacktest(){btSymInit();$("btRun").onclick=btRun;
  $("btTf").onchange=()=>{const dly=$("btTf").value==="1d";$("btDays").value=dly?730:58;$("btIntra").checked=!dly;$("btIntra").disabled=dly;$("btLev").value=dly?1:5};
  $("btStrategy").onchange=()=>{const v=$("btStrategy").value,id=v==="intraday",spr=v==="spread",m=v==="movers"||id,g=m||v==="confluence"||spr,sw=v==="swing";if(sw){$("btKind").value="futures";if($("btTf").value!=="15m")$("btTf").value="1d";$("btTf").onchange();$("btDays").value=$("btTf").value==="15m"?58:1095;if(/^\s*(NIFTY)?\s*$/.test($("btSyms").value))$("btSyms").value=BT_SWING_SYMS}
  if(id){if($("btTf").value==="1d")$("btTf").value="5m";$("btTf").onchange();$("btDays").value=30;$("btIntra").checked=true}
