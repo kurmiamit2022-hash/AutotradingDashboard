@@ -2247,7 +2247,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-01a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-01b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3895,7 +3895,7 @@ OPTBOT = {}   # (user id, "scanner" or "nifty") -> settings. Two separate autopi
 OPTBOT_LOG = []
 BOT_DIAG = {}      # user id -> (time, text) of the last 'why nothing was bought' note
 OPTBOT_SKIP = {}   # (user id, symbol) -> time until which a stock that could not be traded is left alone
-OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any"}
+OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any", "book_at": 1}
 
 
 BOT_KINDS = ("scanner", "nifty", "sensex")
@@ -4350,7 +4350,7 @@ def bot_buy(u, cfg, c, mode, strategy="scanner", skip_expiry_day=False, etype="f
     rec.update(bot_p0=p0, bot_delta=delta, bot_p_sl=p_sl, bot_p_t1=p_t1, bot_p_t2=p_t2, bot_strategy=strategy, bot_etype=etype, bot_grade=c.get("grade"), bot_chg=c.get("chg"), bot_sector=c.get("sector"))
     rec.update(bot=True, bot_right=right, bot_strike=row["strike"], bot_expiry=ch["expiry"], bot_state="open", bot_dir=c["side"], bot_sl=lv["sl"], bot_t1=lv["tp1"], bot_t2=lv["tp2"],
                bot_t3=lv.get("tp3"), bot_t4=lv.get("tp4"), bot_step=0, bot_stop=lv["sl"], bot_tf=c.get("tf", "5m"), bot_sigkey=c.get("sigkey"), bot_entry_under=c["px"],
-               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_t_in=time.time())
+               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_t_in=time.time(), bot_book=int(cfg.get("book_at") or 0))
     append_log(rec)
     if sized:
         bot_log(u["id"], sized, bot=strategy)
@@ -4526,6 +4526,9 @@ def nc_signals(df, day, vw=None, last=NC_LAST):
     return out, why, d
 
 
+BOOK_AT = contextvars.ContextVar("book_at", default=1)   # backtests: 0 trails the stop, 1 to 4 books the profit at that target
+
+
 def nc_walk(o, h, l, c, idx, j, side, entry, sl, tps, tstop_bars, sq):
     """From the entry candle on: stop first, then T1 to T4 with the stop moving up behind them, a time stop when it has gone nowhere, and the square-off. Returns (exit index, exit price, reason)."""
     n, risk, step, stop, day = len(c), abs(entry - sl), 0, sl, idx[j].date()
@@ -4540,6 +4543,9 @@ def nc_walk(o, h, l, c, idx, j, side, entry, sl, tps, tstop_bars, sq):
         while step < 4 and ((h[k] >= tps[step]) if side == 1 else (l[k] <= tps[step])):
             step += 1
             stop = entry if step == 1 else tps[step - 2]
+        bk = BOOK_AT.get()
+        if bk and step >= bk:
+            return k, float(tps[bk - 1]), f"T{bk} reached, profit booked"
         if step >= 4:
             return k, float(tps[3]), "T4 reached"
         if step == 0 and tstop_bars and k - j >= tstop_bars and (c[k] - entry) * side < 0.25 * risk:
@@ -4683,6 +4689,11 @@ def bot_manage(u, pos):
         while step < len(lv) and ((up and px >= lv[step]) or (not up and px <= lv[step])):
             step += 1
             moved = True
+        bk = int(pos.get("bot_book") or 0)
+        if moved and bk and step >= min(bk, len(lv)):   # the chosen target is reached: the profit is taken, no trailing
+            pos.update(bot_step=step, bot_t1_done=True)
+            append_log(pos)
+            return bot_exit(u, pos, f"T{min(bk, len(lv))} reached, profit booked")
         if moved:
             entry = pos["bot_entry_under"]
             stop = entry if step == 1 else lv[step - 2]
@@ -4709,7 +4720,7 @@ def bot_persist():
     today = ist_now().strftime("%Y-%m-%d")
     for (uid, kind), cfg in list(OPTBOT.items()):
         try:
-            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade")}
+            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at")}
             rec.update(day=today, live_pref=MODE_PREF.get(uid) == "live")
             txt = json.dumps(rec, sort_keys=True)
             if BOT_SAVED.get((uid, kind)) == txt:
@@ -4743,7 +4754,7 @@ def bot_restore():
             if rec["mode"] == "live" and not (rec.get("armed_day") == today and rec.get("live_pref") and not live_blocker(u)):
                 bot_log(uid, f"{kind.title()} autopilot was live before the restart but could not be resumed: arm it again with your PIN.", bot=kind)
                 continue
-            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade") if rec.get(k) is not None})
+            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at") if rec.get(k) is not None})
             if rec["mode"] == "live":
                 MODE_PREF[uid] = "live"
             BOT_SAVED[(uid, kind)] = json.dumps(rec, sort_keys=True)
@@ -6823,7 +6834,8 @@ def bt_params(payload):
              "leverage": num("leverage", 1, 20, 5 if interval != "1d" else 1), "margin_pct": num("margin_pct", 3, 100, 12),
              "lot_size": int(num("lot_size", 0, 100000, 0)) or None, "iv": num("iv", 5, 150, 15), "dte": num("dte", 1, 60, 4 if "NIFTY" in "".join(syms) else 15),
              "brokerage": num("brokerage", 0, 500, 20), "other_pct": num("other_pct", 0, 1, 0.05), "slippage": num("slippage", 0, 2, 0.03),
-             "min_grade": str(payload.get("min_grade", "any")) if str(payload.get("min_grade", "any")) in GRADE_NEED else "any"}
+             "min_grade": str(payload.get("min_grade", "any")) if str(payload.get("min_grade", "any")) in GRADE_NEED else "any",
+             "book": int(num("book", 0, 4, 1))}
         if interval == "1d" and p["intraday"]:
             p["intraday"] = False
         if strategy == "swing":
@@ -6851,6 +6863,7 @@ def bt_job(jid, user_id, p):
         BT_JOBS[jid]["note"] = "Waiting for other heavy runs to finish"
         HEAVY.acquire()
     try:
+        BOOK_AT.set(p.get("book", 1))
         _bt_job(jid, user_id, p)
     finally:
         HEAVY.release()
@@ -10650,7 +10663,7 @@ def bot_view(u, kind="scanner", old=False):
     trades = trades + bot_past_trades(u["id"], kind)
     why = live_blocker(u) or ("Switch your account to Live with the toggle at the top first." if user_mode(u)[0] != "live" else None)
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
+    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "book_at": cfg.get("book_at", 1), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
             "armed": cfg["armed_day"] == today, "trades": trades, "pnl": pnl, "last_scan": cfg.get("last_scan"), "market_open": market_open_now(),
             "rules": bot_rules(kind), "old_rules": kind == "scanner" and (AUTO_OLD_RULES or not AUTO_MOM),
             "signals": [{**sg_, "reason": None, "note": ""} for sg_ in manual_signals(u, kind, old)],
@@ -11239,6 +11252,10 @@ def replay_trade(c, day):
         while step < 4 and ((dr == 1 and hi >= lv[step]) or (dr == -1 and lo <= lv[step])):
             step += 1
             stop = entry if step == 1 else lv[step - 2]
+        bk = BOOK_AT.get()
+        if bk and step >= bk:
+            exit_px, exit_at, why = lv[bk - 1], ck, f"T{bk} reached, profit booked"
+            break
         if step >= 4:
             exit_px, exit_at, why = lv[3], ck, "T4 reached"
             break
@@ -11567,7 +11584,13 @@ def bot_apply(u, payload, mode, kind="scanner"):
     mg = payload.get("min_grade", cfg.get("min_grade", "any"))
     if mg not in GRADE_NEED:
         return "Choose any grade, B or better, or A only."
-    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg)
+    try:
+        bk = int(payload.get("book_at", cfg.get("book_at", 1)))
+    except (TypeError, ValueError):
+        bk = 1
+    if bk not in (0, 1, 2, 3, 4):
+        return "Choose where to take profit: T1, T2, T3, T4, or trail the stop."
+    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg, book_at=bk)
     return None
 
 
@@ -12912,6 +12935,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="ixrow"><b>Backtest</b><span class="sub">See how a strategy would have grown your funds on past candles. Results are estimates, not promises.</span></div>
  <div class="botrow">
   <label>Strategy<select id="btStrategy"><option value="confluence" selected>NIFTY autopilot strategy</option><option value="swing">Futures swing autopilot (daily)</option><option value="signal">Signals</option><option value="movers">Stock autopilot strategy</option><option value="intraday">Intraday stocks autopilot</option><option value="spread">NIFTY option spreads autopilot</option></select></label>
+  <label id="btBookL">Take profit at<select id="btBook"><option value="1">T1</option><option value="2">T2</option><option value="3">T3</option><option value="4">T4</option><option value="0">Trail the stop</option></select></label>
   <label>Trade<select id="btKind"><option value="stock">Stocks / index (cash)</option><option value="futures">Futures</option><option value="options">Options (buying)</option></select></label>
   <label>Symbols (pick up to 10)<input id="btSyms" value="NIFTY" style="display:none"><div class="ssel" id="btSymBox"><div class="ssb" id="btSymBtn" tabindex="0" role="combobox" aria-haspopup="listbox"></div><div class="ssp" id="btSymPanel" hidden><input id="btSymQ" placeholder="Search a symbol" autocomplete="off"><div class="ssl" id="btSymList" role="listbox"></div><div class="ssf"><span id="btSymN"></span><button type="button" class="mini" id="btSymClr">Clear</button><button type="button" class="mini" id="btSymDone">Done</button></div></div></div></label>
   <label>Timeframe<select id="btTf"><option value="5m" selected>5 minute (last ~2 months)</option><option value="15m">15 minute (last ~2 months)</option><option value="1d">Daily (years)</option></select></label>
@@ -13839,6 +13863,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="sub" id="${p}Rules" hidden></div>
  <div class="botrow">
   <label>Mode<select id="${p}Mode"><option value="paper">Paper</option><option value="live">Live</option></select></label>
+  <label>Take profit at<select id="${p}Book"><option value="1">T1</option><option value="2">T2</option><option value="3">T3</option><option value="4">T4</option><option value="0">Trail the stop (no fixed target)</option></select></label>
   <label>Only trade grade<select id="${p}Grade"><option value="any">Any (A, B or C)</option><option value="B">B or better</option><option value="A">A only</option></select></label>
   <label>Entries<select id="${p}Ent"><option value="both">Fresh + continuation</option><option value="fresh">Fresh 5/15 min signals only</option><option value="gap">Continuation only (yesterday's signal near its trend line)</option></select></label>
   <label>Trades a day<input id="${p}Max" type="number" min="1" max="10" step="1"></label>
@@ -13865,7 +13890,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
 </div>`}
 async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
  for(const p in BOTS){try{const d=await (await api("/api/optbot?bot="+BOTS[p].kind+($(p+"Old")&&$(p+"Old").checked?"&old=1":""))).json();window.botD[p]=d;
-  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
+  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
   $(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
   $(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${d.pnl>=0?"+":"-"}₹${Math.abs(d.pnl).toLocaleString("en-IN")}`;
   const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";const mm=$(p+"Msg");if(mm.textContent==="Running."&&d.state!=="running")mm.textContent="The autopilot is stopped (the server restarted or it was stopped elsewhere). Press Play to start it.";
@@ -13876,7 +13901,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
  FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();botTimer=setTimeout(botLoad,8000)}
-async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
+async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
  const d=await post("/api/optbot/control",body);$(p+"Msg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:d.left?`Stopped, but ${d.left} position(s) could not be closed. Check your broker app.`:"Stopped. All positions closed.",save:"Saved."})[action];botLoad()}
@@ -13984,7 +14009,7 @@ function btPaint(r){$("btOut").hidden=false;
 const BT_SWING_SYMS="NIFTY, BANKNIFTY, RELIANCE, HDFCBANK, ICICIBANK, TCS, INFY, SBIN, LT, ITC, AXISBANK, BHARTIARTL, KOTAKBANK, MARUTI, SUNPHARMA";
 async function btRun(){clearTimeout(btTimer);
  const b={strategy:$("btStrategy").value,kind:$("btKind").value,symbols:$("btSyms").value,interval:$("btTf").value,days:+$("btDays").value,capital:+$("btCap").value,risk_pct:+$("btRisk").value,target:+$("btTarget").value,
-  intraday:$("btIntra").checked,sell_ok:$("btSell").checked,min_grade:$("btGrade").value,leverage:+$("btLev").value,margin_pct:+$("btMargin").value,lot_size:+$("btLot").value||0,iv:+$("btIv").value,dte:+$("btDte").value,
+  intraday:$("btIntra").checked,sell_ok:$("btSell").checked,min_grade:$("btGrade").value,book:+$("btBook").value,leverage:+$("btLev").value,margin_pct:+$("btMargin").value,lot_size:+$("btLot").value||0,iv:+$("btIv").value,dte:+$("btDte").value,
   brokerage:+$("btBrk").value,other_pct:+$("btOth").value,slippage:+$("btSlip").value,entry_from:$("btFrom").value,entry_to:$("btTo").value,gap_max:+$("btGap").value};
  if(b.strategy==="intraday"&&window.btExtra)Object.assign(b,window.btExtra);
  if(b.strategy==="spread"){const D=window.spD||{};Object.assign(b,{lots:D.lots||1,width:D.width||400,capture:D.capture||80,min_dte:D.min_dte==null?1:D.min_dte,max_open:D.max_open||2,loss_limit:D.loss_limit==null?15000:D.loss_limit,puts:D.puts!==false,calls:D.calls!==false})}
@@ -14023,7 +14048,7 @@ function initBacktest(){btSymInit();$("btRun").onclick=btRun;
  $("btStrategy").onchange=()=>{const v=$("btStrategy").value,id=v==="intraday",spr=v==="spread",m=v==="movers"||id,g=m||v==="confluence"||spr,sw=v==="swing";if(sw){$("btKind").value="futures";if($("btTf").value!=="15m")$("btTf").value="1d";$("btTf").onchange();$("btDays").value=$("btTf").value==="15m"?58:1095;if(/^\s*(NIFTY)?\s*$/.test($("btSyms").value))$("btSyms").value=BT_SWING_SYMS}
  if(id){if($("btTf").value==="1d")$("btTf").value="5m";$("btTf").onchange();$("btDays").value=30;$("btIntra").checked=true}
  if(spr){$("btTf").value="5m";$("btTf").onchange();$("btDays").value=30;$("btIntra").checked=true}
- ["btKind","btTarget","btGrade","btIntra"].forEach(e_=>{const e=$(e_),l=e.closest("label");if(l)l.hidden=sw||id||spr});{const o5=$("btTf").querySelector('option[value="5m"]'),o1=$("btTf").querySelector('option[value="1d"]');if(o5)o5.hidden=o5.disabled=sw;if(o1)o1.hidden=o1.disabled=id};if((v!=="intraday"&&g&&$("btTf").value==="1d")||((v==="movers"||v==="confluence"||spr)&&$("btTf").value!=="5m")){$("btTf").value="5m";$("btTf").onchange()}$("btSyms").disabled=m;$("btSyms").title=m?"This strategy uses the whole F&O list":"";$("btIntra").disabled=g||$("btTf").value==="1d";if(g)$("btIntra").checked=true;if(!id)window.btExtra=null}}
+ ["btKind","btTarget","btGrade","btIntra"].forEach(e_=>{const e=$(e_),l=e.closest("label");if(l)l.hidden=sw||id||spr});{const o5=$("btTf").querySelector('option[value="5m"]'),o1=$("btTf").querySelector('option[value="1d"]');if(o5)o5.hidden=o5.disabled=sw;if(o1)o1.hidden=o1.disabled=id};if((v!=="intraday"&&g&&$("btTf").value==="1d")||((v==="movers"||v==="confluence"||spr)&&$("btTf").value!=="5m")){$("btTf").value="5m";$("btTf").onchange()}$("btBookL").hidden=!(v==="confluence"||v==="movers"||v==="intraday");$("btSyms").disabled=m;$("btSyms").title=m?"This strategy uses the whole F&O list":"";$("btIntra").disabled=g||$("btTf").value==="1d";if(g)$("btIntra").checked=true;if(!id)window.btExtra=null}}
 function initScanner(){
  $("scTfs").onclick=e=>{const b=e.target.closest("button");if(b){scTf=b.dataset.t;try{localStorage.setItem("scTf",scTf)}catch(x){}scData=null;scPaint();scLoad()}};
  $("scOnly").onchange=()=>{scLoad()};$("scConf").onchange=()=>{scRender()};
