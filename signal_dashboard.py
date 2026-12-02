@@ -2299,7 +2299,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4311,6 +4311,12 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
         out += sorted(extra, key=lambda c: c["mom"], reverse=True)   # a signal entry always comes first; then the movers whose own move agrees with NIFTY, biggest first
     except Exception as e:
         no("momentum", f"could not be checked ({type(e).__name__})")
+    if day:   # the list for manual trading follows the same delta rule as the autopilot, so a signal that would not be entered shows as passed
+        for c in out:
+            if c.get("status") == "open":
+                ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
+                if not ok:
+                    c["status"], c["reason"] = "passed", "delta: " + why_d.split(": ", 1)[-1]
     return out
 
 
