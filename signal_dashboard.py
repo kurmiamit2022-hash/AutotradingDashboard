@@ -1311,6 +1311,7 @@ def token_report():
 
 
 _HTHROT = {"lock": threading.Lock(), "last": 0.0}
+_PRIO = threading.local()   # set while a person is waiting on a chart: that request is not queued behind a background scan
 
 
 def dhan_post(path, body):
@@ -1325,11 +1326,14 @@ def dhan_post(path, body):
 
 def _dhan_post_once(path, body):
     """One Dhan data request, spaced to stay under the 5 a second limit that all threads share."""
-    with _HTHROT["lock"]:
-        wait = 0.25 - (time.time() - _HTHROT["last"])
-        if wait > 0:
-            time.sleep(wait)
-        _HTHROT["last"] = time.time()
+    if getattr(_PRIO, "on", False):
+        time.sleep(0.2)   # a chart someone is waiting for goes straight out
+    else:
+        with _HTHROT["lock"]:
+            wait = 0.25 - (time.time() - _HTHROT["last"])
+            if wait > 0:
+                time.sleep(wait)
+            _HTHROT["last"] = time.time()
     c = feed_account().c
     for attempt in range(4):
         r = requests.post(DHAN_BASE + path, json=body, timeout=20,
@@ -1337,8 +1341,9 @@ def _dhan_post_once(path, body):
                                    "Content-Type": "application/json", "Accept": "application/json"})
         if (r.status_code == 429 or "DH-904" in (r.text or "")[:400]) and attempt < 3:   # rate limit: every thread waits, then asks again
             back = (1.5, 3.0, 6.0)[attempt]
-            with _HTHROT["lock"]:
-                _HTHROT["last"] = max(_HTHROT["last"], time.time() + back)
+            if not getattr(_PRIO, "on", False):
+                with _HTHROT["lock"]:
+                    _HTHROT["last"] = max(_HTHROT["last"], time.time() + back)
             time.sleep(back)
             continue
         break
@@ -2299,7 +2304,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02b"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -9174,9 +9179,20 @@ def chart_data(symbol, tf, at=0, fut=False):
             raise DhanDataError("Futures charts need Dhan as the data source")
         if not load_master("dhan"):
             raise DhanDataError("Dhan's instrument list could not be loaded")
-        df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
+        _PRIO.on = True
+        try:
+            df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
+        finally:
+            _PRIO.on = False
     elif use_dhan():
-        df = dhan_frames([symbol], tf, _days(PERIODS[tf]))[0].get(symbol)
+        _PRIO.on = True
+        try:
+            got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
+        finally:
+            _PRIO.on = False
+        df = got.get(symbol)
+        if df is None and errs:
+            raise DhanDataError(errs[0])   # say what Dhan answered instead of "not enough candles"
     else:
         import yfinance as yf
         df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(tf, tf), auto_adjust=False, progress=False)
