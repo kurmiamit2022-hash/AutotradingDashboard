@@ -768,6 +768,41 @@ def delta_series(sym, tf, stamps):
 DSC_CACHE = {"t": 0, "v": {}}
 
 
+DELTA_NEED_OPT = float(os.getenv("DELTA_NEED_OPT", "15"))   # options autopilots: the 5 minute candle must show at least this much delta score in the trade's direction
+DELTA_NEED_FUT = float(os.getenv("DELTA_NEED_FUT", "10"))   # futures swing: the same on the 15 minute candle
+
+
+def delta_candle(v, width, last_day, day, now=None):
+    """[delta, score, partial, start] of the latest finished candle of that width (300 or 900 seconds) on the last day, from one symbol's 5 minute cells."""
+    now = now or time.time()
+    ks = [k for k in v if day(k) == last_day and k // width * width + width <= now]
+    if not ks:
+        return None
+    start = max(k // width * width for k in ks)
+    cs = [v[k] for k in range(start, start + width, 300) if k in v]
+    b, sl = sum(x[0] for x in cs), sum(x[1] for x in cs)
+    if b + sl <= 0:
+        return None
+    return [round(b - sl), round((b - sl) / (b + sl) * 100, 1), int(len(cs) < width // 300 or any(x[2] for x in cs)), start]
+
+
+def delta_latest(sym, tf="5m"):
+    """The delta of the latest finished candle for a stock or index (an index uses its future), or None when the live feed collected nothing for it."""
+    d = delta_scores()
+    return (d.get("c15" if tf == "15m" else "c5") or {}).get(sym)
+
+
+def delta_gate(cfg, sym, side, tf, need):
+    """(ok, text) for the rule: a BUY needs the finished candle's delta score at +need or more, a SELL at -need or less. Off when the autopilot's delta setting is off."""
+    if not cfg.get("delta_on", True):
+        return True, None
+    x = delta_latest(sym, tf)
+    if x is None:
+        return False, f"{sym} {side}: no {tf[:-1]}-minute delta collected for it yet"
+    ok = x[1] >= need if side == "BUY" else x[1] <= -need
+    return ok, f"{sym} {side}: {tf[:-1]}-minute delta {x[1]:+.0f}, needs {'+' if side == 'BUY' else '-'}{need:g}" + ("" if ok else " to enter")
+
+
 def delta_scores():
     """{symbol: [delta, score, partial]} for the latest day the live feed collected, the same score the charts show (delta as a share of the traded volume, -100 to +100). Cached for 10 seconds."""
     if time.time() - DSC_CACHE["t"] < 10:
@@ -787,17 +822,15 @@ def delta_scores():
                 b += c[0]; sl += c[1]; part = part or c[2]
         if b + sl > 0:
             out[s_] = [round(b - sl), round((b - sl) / (b + sl) * 100, 1), part]
-        ks = [k for k in v if day(k) == last]
-        if ks:   # the latest 5 minute candle, and the 15 minute candle it belongs to
-            k5 = max(ks)
-            c = v[k5]
-            if c[0] + c[1] > 0:
-                c5[s_] = [round(c[0] - c[1]), round((c[0] - c[1]) / (c[0] + c[1]) * 100, 1), c[2], k5]
-            k15 = k5 // 900 * 900
-            cs = [v[k] for k in (k15, k15 + 300, k15 + 600) if k in v]
-            b15, s15 = sum(x[0] for x in cs), sum(x[1] for x in cs)
-            if b15 + s15 > 0:
-                c15[s_] = [round(b15 - s15), round((b15 - s15) / (b15 + s15) * 100, 1), int(len(cs) < 3 or any(x[2] for x in cs)), k15]
+        x5, x15 = delta_candle(v, 300, last, day), delta_candle(v, 900, last, day)
+        if x5:
+            c5[s_] = x5
+        if x15:
+            c15[s_] = x15
+    for s_ in [k for k in out if k.endswith("·F")]:   # an index has no volume of its own: its nearest future stands in for it
+        for dct in (out, c5, c15):
+            if s_ in dct:
+                dct[s_[:-2]] = dct[s_]
     DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out, "c5": c5, "c15": c15})
     return DSC_CACHE["v"]
 
@@ -1630,6 +1663,10 @@ def dhan_on_packets(pkts, lookup, now_ts=None):
         price = p["ltp"]
         if not sym or not price or price != price or price <= 0:
             continue
+        if sym.endswith("·F"):   # an index's future: volume for the delta only, never a price on the screen
+            if LIVE_CANDLES and (p.get("vol") or 0) > 0:
+                delta_tick(sym, float(price), now, p["vol"])
+            continue
         ref = candle_close(sym)
         if ref and abs(price / ref - 1) > LTP_MAX_JUMP:
             continue
@@ -1673,10 +1710,25 @@ def dhan_housekeeping(last_touch):
     return last_touch
 
 
+def delta_fut_items(broker):
+    """The nearest future of each index, followed only for its volume: an index itself has none, and its delta comes from the future."""
+    out = []
+    try:
+        for name in ("NIFTY", "SENSEX", "BANKNIFTY"):
+            f = near_future(name, broker)
+            if f:
+                seg = f[4] if f[4] in DHAN_SEG else {"NFO": "NSE_FNO", "BFO": "BSE_FNO"}.get(f[4])
+                if seg:
+                    out.append((name + "·F", seg, str(f[1])))
+    except Exception:
+        pass
+    return out
+
+
 def dhan_ws_session(connect=None, stop=None):
     """One connection from connect to disconnect. Returns the reason it ended."""
     load_master("dhan")
-    items = feed_items("dhan")
+    items = feed_items("dhan") + delta_fut_items("dhan")
     lookup = {(DHAN_SEG[ex], int(tok)): name for name, ex, tok in items}
     c = feed_account().c
     url = f"{DHAN_WS_URL}?version=2&token={c['access_token']}&clientId={c['client_id']}&authType=2"
@@ -2247,7 +2299,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-01b"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3895,7 +3947,7 @@ OPTBOT = {}   # (user id, "scanner" or "nifty") -> settings. Two separate autopi
 OPTBOT_LOG = []
 BOT_DIAG = {}      # user id -> (time, text) of the last 'why nothing was bought' note
 OPTBOT_SKIP = {}   # (user id, symbol) -> time until which a stock that could not be traded is left alone
-OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any", "book_at": 1}
+OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any", "book_at": 1, "delta_on": True}
 
 
 BOT_KINDS = ("scanner", "nifty", "sensex")
@@ -4279,6 +4331,11 @@ def auto_enter(u, cfg, kind):
             continue
         if any(p["symbol"] == c["symbol"] for p in bot_positions(u["id"], kind=kind)):
             continue   # one open trade on a stock at a time
+        ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
+        if not ok:
+            OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 45
+            bot_log(u["id"], f"Not entered, delta: {why_d}.", bot=kind)
+            continue
         r = bot_buy(u, cfg, c, mode, strategy=kind, skip_expiry_day=(kind in BOT_INDEX), etype=c["etype"])
         if r == "skip":
             continue
@@ -4720,7 +4777,7 @@ def bot_persist():
     today = ist_now().strftime("%Y-%m-%d")
     for (uid, kind), cfg in list(OPTBOT.items()):
         try:
-            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at")}
+            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on")}
             rec.update(day=today, live_pref=MODE_PREF.get(uid) == "live")
             txt = json.dumps(rec, sort_keys=True)
             if BOT_SAVED.get((uid, kind)) == txt:
@@ -4754,7 +4811,7 @@ def bot_restore():
             if rec["mode"] == "live" and not (rec.get("armed_day") == today and rec.get("live_pref") and not live_blocker(u)):
                 bot_log(uid, f"{kind.title()} autopilot was live before the restart but could not be resumed: arm it again with your PIN.", bot=kind)
                 continue
-            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at") if rec.get(k) is not None})
+            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on") if rec.get(k) is not None})
             if rec["mode"] == "live":
                 MODE_PREF[uid] = "live"
             BOT_SAVED[(uid, kind)] = json.dumps(rec, sort_keys=True)
@@ -4810,8 +4867,8 @@ def optbot_once():
 
 # ── Futures swing autopilot: on a fresh daily signal it buys or sells the nearest-month future (stocks, optionally the indices), holds it with an exchange stop-loss,
 #    and closes it when the stop is hit, the daily signal turns the other way, or the contract is about to expire (then it rolls into the next month if the signal is still on). ──
-FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0, "hedge": True}
-FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage", "hedge")
+FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0, "hedge": True, "delta_on": True}
+FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage", "hedge", "delta_on")
 FUT = {}            # user id -> settings and state of the swing autopilot
 IDF = {}            # user id -> settings and state of the intraday autopilot (the same machinery, 5 or 15 minute signals, closed the same day)
 FUTK = ("swing", "intraday")
@@ -5144,6 +5201,12 @@ def fut_enter(u, cfg, r, roll=None):
     uid, mode, sym, side = u["id"], cfg["mode"], r["symbol"], r["side"]
     intra = cfg.get("kind") == "intraday"
     qty = cfg["lots"]
+    if not intra and roll is None:
+        ok, why_d = delta_gate(cfg, sym, side, "15m", DELTA_NEED_FUT)
+        if not ok:
+            FUT_SKIP[(uid, sym)] = time.time() + 120
+            fut_log(uid, f"Not entered, delta: {why_d}.")
+            return "skip"
     if intra:   # shares worth funds x leverage, within your account's quantity and order-value limits
         px = live_price(r)
         caps = u["caps"]
@@ -5413,7 +5476,7 @@ def fut_view(u):
     wins = [c for c in closed if (c["pnl"] or 0) > 0]
     n = len([c for c in closed if c["pnl"] is not None])
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"), "hedge": bool(cfg.get("hedge")) and not intra_v,
+    return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"), "hedge": bool(cfg.get("hedge")) and not intra_v, "delta_on": bool(cfg.get("delta_on", True)) and not intra_v,
             "indices": cfg["indices"], "armed": cfg["mode"] == "live" and cfg["armed_day"] == today, "last_scan": cfg.get("last_scan"), "open": openp, "closed": closed[:40],
             "stats": {"trades": n, "win_rate": round(len(wins) / n * 100, 1) if n else None, "pnl": round(sum(c["pnl"] or 0 for c in closed), 2), "today": round(fut_day_pnl(uid), 2)},
             "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "signals": fut_signals(u, cfg),
@@ -5449,7 +5512,7 @@ def fut_apply(u, payload, mode):
         return "Choose 5 min or 15 min." if cfg.get("kind") == "intraday" else "Choose 15 min or Daily."
     if tf != cfg.get("tf", "1d") and cfg["mode"] != "off":
         return "Stop the autopilot before changing the timeframe."
-    cfg.update(tf=tf, lots=lots, max_open=mo, loss_limit=ll, funds=funds, leverage=lev, sells=bool(payload.get("sells", cfg["sells"])), indices=False if intra else bool(payload.get("indices", cfg["indices"])), hedge=False if intra else bool(payload.get("hedge", cfg.get("hedge", True))))
+    cfg.update(tf=tf, lots=lots, max_open=mo, loss_limit=ll, funds=funds, leverage=lev, sells=bool(payload.get("sells", cfg["sells"])), indices=False if intra else bool(payload.get("indices", cfg["indices"])), hedge=False if intra else bool(payload.get("hedge", cfg.get("hedge", True))), delta_on=False if intra else bool(payload.get("delta_on", cfg.get("delta_on", True))))
     return None
 
 
@@ -10663,7 +10726,7 @@ def bot_view(u, kind="scanner", old=False):
     trades = trades + bot_past_trades(u["id"], kind)
     why = live_blocker(u) or ("Switch your account to Live with the toggle at the top first." if user_mode(u)[0] != "live" else None)
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "book_at": cfg.get("book_at", 1), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
+    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "book_at": cfg.get("book_at", 1), "delta_on": bool(cfg.get("delta_on", True)), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
             "armed": cfg["armed_day"] == today, "trades": trades, "pnl": pnl, "last_scan": cfg.get("last_scan"), "market_open": market_open_now(),
             "rules": bot_rules(kind), "old_rules": kind == "scanner" and (AUTO_OLD_RULES or not AUTO_MOM),
             "signals": [{**sg_, "reason": None, "note": ""} for sg_ in manual_signals(u, kind, old)],
@@ -11590,7 +11653,7 @@ def bot_apply(u, payload, mode, kind="scanner"):
         bk = 1
     if bk not in (0, 1, 2, 3, 4):
         return "Choose where to take profit: T1, T2, T3, T4, or trail the stop."
-    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg, book_at=bk)
+    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg, book_at=bk, delta_on=bool(payload.get("delta_on", cfg.get("delta_on", True))))
     return None
 
 
@@ -12784,6 +12847,7 @@ dialog{border:0;border-radius:18px;box-shadow:0 24px 70px rgba(30,20,90,.45)}
 dialog::backdrop{background:rgba(14,10,40,.6);backdrop-filter:blur(3px)}
 .tkreview{background:var(--flat);border-radius:10px}
 .tag{background:var(--g);color:#fff!important;border-radius:6px}
+tr.dok{background:rgba(0,200,120,.09)}tr.dok td:first-child{box-shadow:inset 3px 0 0 #00c878}td.dsc.ok{font-weight:800}td.dsc.ok::after{content:" ✓"}
 .ssel{position:relative;min-width:230px}.ssb{display:flex;flex-wrap:wrap;gap:4px;align-items:center;min-height:42px;padding:6px 28px 6px 8px;border:1px solid var(--line);border-radius:10px;background:var(--bg,#0d0b1a);cursor:pointer;position:relative;color:var(--ink)}
 .ssb.off{opacity:.55;cursor:not-allowed}.ssb .car{position:absolute;right:10px;top:50%;transform:translateY(-50%);color:var(--mute)}.ssb .mute,.ssl .mute{color:var(--mute)}
 .chp{display:inline-flex;align-items:center;gap:4px;background:var(--g);color:#fff;border-radius:6px;padding:1px 6px;font-size:12px}.chp i{font-style:normal;cursor:pointer;opacity:.85;padding:0 2px}
@@ -13759,7 +13823,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
   <label>Open positions at most<input id="${p}Max" type="number" min="1" max="20" step="1"></label>
   <label>Stop for the day at a loss of ₹<input id="${p}Loss" type="number" min="0" step="1000"></label>
   <label class="chk"><input type="checkbox" id="${p}Sells"> Include sells</label>
-  ${k==="swing"?`<label class="chk"><input type="checkbox" id="${p}Idx"> Include index futures</label><label class="chk" title="Before each futures entry a far out-of-the-money option on the other side (a put for a bought future, a call for a sold one) with the lowest price is bought, and sold when the future closes"><input type="checkbox" id="${p}Hedge"> Buy a far counter option first</label>`:""}
+  ${k==="swing"?`<label class="chk"><input type="checkbox" id="${p}Idx"> Include index futures</label><label class="chk" title="Enter a bought future only when the finished 15 minute candle shows a delta score of +10 or more, and a sold future only at -10 or less"><input type="checkbox" id="${p}Delta"> Only when delta agrees (15 min, ±10)</label><label class="chk" title="Before each futures entry a far out-of-the-money option on the other side (a put for a bought future, a call for a sold one) with the lowest price is bought, and sold when the future closes"><input type="checkbox" id="${p}Hedge"> Buy a far counter option first</label>`:""}
   <button class="btn" id="${p}Save">Save settings</button>
  </div>
  <div class="botctl">
@@ -13783,7 +13847,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
 window.fsD={};const FS_BOTS=[["fs","swing"],["is","intraday"]];
 async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).json();window.fsD=window.fsD||{};window.fsD[p]=d;
  const ae=document.activeElement&&document.activeElement.id;
- if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx","Hedge"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices;$(p+"Hedge").checked=!!d.hedge}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
+ if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx","Hedge","Delta"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices;$(p+"Hedge").checked=!!d.hedge;$(p+"Delta").checked=!!d.delta_on}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
  const s=d.stats;$(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${s.today>=0?"+":"-"}₹${Math.abs(s.today).toLocaleString("en-IN")}`;
  const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";
  $(p+"Play").disabled=d.state==="running";$(p+"Pause").disabled=d.state!=="running";$(p+"Stop").disabled=d.state==="stopped";$(p+"Mode").disabled=$(p+"Tf").disabled=d.state!=="stopped";$(p+"CloseAll").disabled=!d.open.length;
@@ -13795,7 +13859,7 @@ async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).j
  {const sg0=d.signals||[],ds=(window.fsDs||{})[p],sg=ds?sg0.map((x,i)=>[x,i]).sort((a,b)=>{const u=(dscVal(p+"Sig",a[0].symbol)||[])[1],v=(dscVal(p+"Sig",b[0].symbol)||[])[1];if(u==null&&v==null)return a[1]-b[1];if(u==null)return 1;if(v==null)return -1;return (u-v)*ds||a[1]-b[1]}).map(x=>x[0]):sg0,hm=t=>t==null?"–":(+t).toFixed(2);$(p+"SigN").textContent=sg.length?`${sg.length} alive on ${d.tf==="1d"?"the daily":d.tf.slice(0,-1)+" minute"} chart${k==="intraday"?" (gainers and losers of the leading and lagging sectors)":""}. Green = still worth taking.`:"";
  $(p+"Sig").innerHTML=sg.length?`<thead><tr><th>${k==="swing"?"Futures":"Stock"}</th><th>Sector</th><th>Side</th><th>Signal</th><th>Entry</th><th>Stop</th><th>T1</th><th>T2</th><th>T3</th><th>T4</th><th>Price</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>`+sg.map(x=>`<tr class="${x.fresh?"":"past"}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td class="${x.side==="BUY"?"up":"dn"}">${x.side}</td><td>${esc(x.date.slice(5))} ${esc(x.time)}</td><td>${hm(x.entry)}</td><td>${hm(x.sl)}</td>${x.t.map(v=>`<td>${hm(v)}</td>`).join("")}<td>${hm(x.price)}</td><td>${esc(x.size)}</td><td>${x.fresh?'<span class="up">Take</span>':esc(x.status)}${x.status==="Taken by the autopilot"?" · autopilot":""}</td><td class="act"><button class="mini" data-fchart="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button></td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No live signals right now.</td></tr></tbody>'}
  $(p+"Log").innerHTML=(d.diag&&d.mode!=="off"?`<i>No new trades: ${esc(d.diag)}</i><br>`:"")+d.log.slice(0,6).map(l=>`${esc(l.t)} ${esc(l.text)}`).join("<br>")}catch(e){}}
-async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
+async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked,delta_on:$(p+"Delta").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="close_all"&&!confirm(`Close ${D.open?D.open.length:0} open futures position(s) now?`))return;
  if(action==="stop"&&D.open&&D.open.length&&!confirm((k==="swing"?"Stop the swing autopilot? Open positions stay open with their stop-loss, but it will no longer close them on a signal.":"Stop the intraday autopilot? Open positions keep their stop-loss and are still closed at the end of the day, but it will no longer close them on a signal.")))return;
@@ -13863,6 +13927,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="sub" id="${p}Rules" hidden></div>
  <div class="botrow">
   <label>Mode<select id="${p}Mode"><option value="paper">Paper</option><option value="live">Live</option></select></label>
+  <label class="chk" title="Buy calls only when the finished 5 minute candle shows a delta score of +15 or more, and puts only at -15 or less"><input type="checkbox" id="${p}Delta"> Only when delta agrees (5 min, ±15)</label>
   <label>Take profit at<select id="${p}Book"><option value="1">T1</option><option value="2">T2</option><option value="3">T3</option><option value="4">T4</option><option value="0">Trail the stop (no fixed target)</option></select></label>
   <label>Only trade grade<select id="${p}Grade"><option value="any">Any (A, B or C)</option><option value="B">B or better</option><option value="A">A only</option></select></label>
   <label>Entries<select id="${p}Ent"><option value="both">Fresh + continuation</option><option value="fresh">Fresh 5/15 min signals only</option><option value="gap">Continuation only (yesterday's signal near its trend line)</option></select></label>
@@ -13890,7 +13955,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
 </div>`}
 async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
  for(const p in BOTS){try{const d=await (await api("/api/optbot?bot="+BOTS[p].kind+($(p+"Old")&&$(p+"Old").checked?"&old=1":""))).json();window.botD[p]=d;
-  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
+  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Delta",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Delta").checked=!!d.delta_on;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
   $(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
   $(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${d.pnl>=0?"+":"-"}₹${Math.abs(d.pnl).toLocaleString("en-IN")}`;
   const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";const mm=$(p+"Msg");if(mm.textContent==="Running."&&d.state!=="running")mm.textContent="The autopilot is stopped (the server restarted or it was stopped elsewhere). Press Play to start it.";
@@ -13901,7 +13966,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
  FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();botTimer=setTimeout(botLoad,8000)}
-async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
+async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,delta_on:$(p+"Delta").checked,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
  const d=await post("/api/optbot/control",body);$(p+"Msg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:d.left?`Stopped, but ${d.left} position(s) could not be closed. Check your broker app.`:"Stopped. All positions closed.",save:"Saved."})[action];botLoad()}
@@ -14628,8 +14693,12 @@ function dscDecorate(){document.querySelectorAll(DSC_SEL).forEach(t=>{if(!t.tHea
     if(sortable){th.dataset.k="dsc";th.style.cursor="pointer";th.classList.add("srt");if(t.id==="scTable"&&sortable.k==="dsc")th.textContent="Delta"+(sortable.d>0?" ▲":" ▼")}}
    th.title=(dscRowKey(t.id,"")==="scores"?"Today's delta score":"Delta score of the latest candle of the timeframe traded here (5 minute for the options autopilots, 15 minute for futures swing, the chosen one for intraday stocks)")+": buying minus selling volume as a share of the traded volume (-100 to +100), from the live feed. Click to sort where the table allows it.";t.dataset.dscAt=at}
   const at=+t.dataset.dscAt;[...t.tBodies].forEach(tb=>[...tb.rows].forEach(tr=>{if(tr.querySelector("td.dsc")||tr.querySelector("td.empty")||tr.cells.length<2)return;const c=at>=0?tr.cells[at]:null;
-   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))))}));swMark()})}
-function dscRefreshCells(){document.querySelectorAll("td.dsc").forEach(td=>{const n=document.createElement("tbody");n.innerHTML=`<tr>${dscCell(td.dataset.dsym,td.dataset.dk)}</tr>`;td.replaceWith(n.rows[0].cells[0])})}
+   if(c)c.insertAdjacentHTML("afterend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))));else tr.insertAdjacentHTML("beforeend",dscCell(dscSym(tr),dscRowKey(t.id,dscSym(tr))))}));swMark()});dscMark()}
+/* SWING list: a BUY whose delta is +15 or more, or a SELL at -15 or less, is highlighted */
+function dscMark(){const hd=document.getElementById("head");if(!hd)return;const t=hd.closest("table"),si=[...hd.cells].findIndex(c=>c.dataset.k==="signal");if(si<0)return;
+ [...t.tBodies].forEach(tb=>[...tb.rows].forEach(tr=>{const td=tr.querySelector("td.dsc");if(!td)return;const sg=(tr.cells[si]||{}).textContent||"",x=DSC.scores[td.dataset.dsym],
+  ok=!!x&&((/BUY/i.test(sg)&&x[1]>=15)||(/SELL/i.test(sg)&&x[1]<=-15));tr.classList.toggle("dok",ok);td.classList.toggle("ok",ok)}))}
+function dscRefreshCells(){document.querySelectorAll("td.dsc").forEach(td=>{const n=document.createElement("tbody");n.innerHTML=`<tr>${dscCell(td.dataset.dsym,td.dataset.dk)}</tr>`;td.replaceWith(n.rows[0].cells[0])});dscMark()}
 let dscBusy=false,dscQ=0;new MutationObserver(()=>{if(dscQ)return;dscQ=requestAnimationFrame(()=>{dscQ=0;dscDecorate()})}).observe(document.body,{childList:true,subtree:true});
 async function dscLoad(){if(dscBusy||document.hidden||!document.querySelector(DSC_SEL))return;dscBusy=true;try{const d=await (await api("/api/delta/scores")).json();DSC.day=d.day;DSC.scores=d.scores||{};DSC.c5=d.c5||{};DSC.c15=d.c15||{};DSC.all=new Set(Object.keys(DSC.scores));dscRefreshCells()}catch(e){}dscBusy=false}
 document.addEventListener("click",e=>{const th=e.target.closest("th.dsc[data-fsd]");if(!th)return;const p=th.closest("table").id.slice(0,-3);window.fsDs=window.fsDs||{};window.fsDs[p]=window.fsDs[p]===-1?1:-1;fsLoad(p,p==="fs"?"swing":"intraday")});
