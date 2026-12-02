@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10762,7 +10762,15 @@ def journal_sync(force=False):
                     x("DELETE FROM journal WHERE id=?", (r["id"],))
     except Exception as e:
         print("journal cleanup:", repr(e), flush=True)
+    cleared = {}
+    try:
+        for r in q("SELECT user_id, data FROM botcfg WHERE kind=?", ("journalclear",)):
+            cleared[r["user_id"]] = set(json.loads(r["data"]).get("ids", []))
+    except Exception as e:
+        print("journal cleared read:", repr(e), flush=True)
     for t in trades:
+        if t["id"] in cleared.get(t["user"], ()):
+            continue
         try:
             x("INSERT INTO journal(id, user_id, day, data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (t["id"], t["user"], t["day"], json.dumps(t)))
         except Exception as e:
@@ -10879,6 +10887,29 @@ def api_journal_add(request: Request, payload: dict = Body(...)):
          "pnl": pnl, "pnl_pct": round(pnl / (ent * qty) * 100, 2), "mode": "hand", "source": "By hand"}
     x("INSERT INTO journal(id, user_id, day, data, note, tag) VALUES(?,?,?,?,?,?)", (jid, u["id"], t["day"], json.dumps(t), str(payload.get("note", ""))[:500], str(payload.get("tag", "")).strip()[:30]))
     return {"ok": True, "id": jid}
+
+
+@app.post("/api/journal/clear")
+def api_journal_clear(request: Request):
+    """Empties this person's journal. The ids are remembered so the sync from the order log does not bring the same trades back."""
+    u = request.state.user
+    try:
+        journal_sync(True)
+    except Exception as e:
+        print("journal sync:", repr(e), flush=True)
+    uid = u["id"]
+    ids = {r["id"] for r in q("SELECT id FROM journal WHERE user_id=?", (uid,))}
+    old = q("SELECT data FROM botcfg WHERE user_id=? AND kind=?", (uid, "journalclear"))
+    if old:
+        try:
+            ids |= set(json.loads(old[0]["data"]).get("ids", []))
+        except ValueError:
+            pass
+    ids = sorted(ids)[-5000:]
+    x("DELETE FROM botcfg WHERE user_id=? AND kind=?", (uid, "journalclear"))
+    x("INSERT INTO botcfg(user_id, kind, data) VALUES(?,?,?)", (uid, "journalclear", json.dumps({"ids": ids})))
+    x("DELETE FROM journal WHERE user_id=?", (uid,))
+    return {"ok": True, "cleared": len(ids)}
 
 
 @app.delete("/api/journal/{jid}")
@@ -13270,7 +13301,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="hkpi" id="jKpi"></div>
 <div class="card"><h3>Result over time <span class="sub">running total, trade by trade</span></h3><div id="jCurve"></div></div>
 <div id="jGroups" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin:12px 0"></div>
-<h3 style="margin:14px 0 6px">Trades <span class="sub" id="jCount"></span></h3>
+<h3 style="margin:14px 0 6px">Trades <span class="sub" id="jCount"></span> <button class="mini" id="jClear" title="Remove every trade, note and tag from this journal">Clear journal</button></h3>
 <div class="wrap"><table id="jTable"></table></div>
 <datalist id="jTags"><option>followed plan</option><option>chased</option><option>early exit</option><option>held too long</option><option>moved stop</option><option>revenge trade</option><option>good patience</option></datalist>
 <div class="card" style="margin-top:14px"><h3>Add a trade made elsewhere</h3>
@@ -14747,6 +14778,7 @@ function jPaint(d){const s=d.stats||{n:0},T=d.trades||[];
  $("jCount").textContent=(d.total>T.length?`showing the latest ${T.length} of ${d.total}`:d.total?d.total+" trades":"")+(d.missing?` · ${d.missing} without a recorded price are left out of the totals`:"");
  $("jTable").innerHTML=T.length?`<thead><tr><th>Date</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Result</th><th>Source</th><th>Tag</th><th>Note</th><th></th></tr></thead><tbody>`+T.map(t=>`<tr data-j="${esc(t.id)}"><td>${esc(t.day)}<br><span class="sub">${esc(t.time||"")}</span></td><td><b>${esc(t.label)}</b>${t.mode==="live"?' <span class="tag">Live</span>':""}</td><td>${t.dir}</td><td>${t.qty}</td><td>${t.entry==null?"–":t.entry}</td><td>${t.exit==null?"–":t.exit}</td><td class="${pnlCls(t.pnl)}"><b>${jm(t.pnl)}</b><br><span class="sub">${t.price_missing?"price not recorded":t.pnl_pct==null?"":(t.pnl_pct>0?"+":"")+t.pnl_pct+"%"}</span></td><td>${esc(t.source)}</td><td><input data-jt list="jTags" size="12" maxlength="30" value="${esc(t.tag||"")}"></td><td><input data-jn size="24" maxlength="500" value="${esc(t.note||"")}"></td><td>${t.id.startsWith("h:")?`<button class="btn" data-jd="${esc(t.id)}">Delete</button>`:""}</td></tr>`).join("")+"</tbody>":""}
 $("jTable").onchange=async e=>{const tr=e.target.closest("tr[data-j]");if(!tr)return;await api("/api/journal/note",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:tr.dataset.j,tag:tr.querySelector("[data-jt]").value,note:tr.querySelector("[data-jn]").value})})};
+$("jClear").onclick=async()=>{if(!confirm("Clear the whole journal? Every trade, note and tag in it is removed and does not come back. Your orders and the Portfolio are not touched."))return;const r=await (await api("/api/journal/clear",{method:"POST"})).json();if(r.error)alert(r.error);jLoad()};
 $("jTable").onclick=async e=>{const b=e.target.closest("[data-jd]");if(b){await api("/api/journal/"+encodeURIComponent(b.dataset.jd),{method:"DELETE"});jLoad()}};
 $("jPeriod").onchange=$("jMode").onchange=jLoad;
 $("jaAdd").onclick=async()=>{const r=await post("/api/journal/add",{day:$("jaDay").value,label:$("jaLabel").value,dir:$("jaDir").value,qty:$("jaQty").value,entry:$("jaIn").value,exit:$("jaOut").value,note:$("jaNote").value});

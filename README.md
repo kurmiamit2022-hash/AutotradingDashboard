@@ -284,3 +284,6 @@ General approach: check the build 13ftamp, then the Admin page's Data source and
 ## Square-off for every autopilot trade (build 2026-12-03c)
 - All autopilot trades now close at 15:15 (OPTBOT_SQUAREOFF): F&O stocks, NIFTY, SENSEX, Intraday and Futures swing. Futures swing positions are no longer carried overnight, and one left over from an earlier day is closed at the next check. The counter option of a futures trade is sold with it.
 - Order ticket trades are not touched.
+
+## Clear journal (build 2026-12-03d)
+- Performance, Journal: a **Clear journal** button next to the trade count removes every trade, note and tag after a confirmation. The cleared trades do not come back from the order log. Orders and Portfolio are not touched. Trades closed after the clearing appear as usual.
