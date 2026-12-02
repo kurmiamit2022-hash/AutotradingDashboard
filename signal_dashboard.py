@@ -2304,7 +2304,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -9103,6 +9103,38 @@ def lw_js(request: Request):
 
 # ── Chart popup: candles, EMA, Chandelier line, signal markers and the latest signal's levels ──
 CHART_CACHE = {}
+FRAME_CACHE = {}   # (symbol, tf, futures) -> (time, candles as fetched): a symbol's history is asked from the broker once, not for every click
+FRAME_TTL = {"5m": 40, "15m": 60, "1d": 600, "1w": 900}
+
+
+def chart_frame(symbol, tf, fut):
+    k = (symbol, tf, fut)
+    hit = FRAME_CACHE.get(k)
+    if hit and time.time() - hit[0] < FRAME_TTL.get(tf, 60):
+        return hit[1].copy()
+    if fut:
+        _PRIO.on = True
+        try:
+            df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
+        finally:
+            _PRIO.on = False
+    elif use_dhan():
+        _PRIO.on = True
+        try:
+            got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
+        finally:
+            _PRIO.on = False
+        df = got.get(symbol)
+        if df is None and errs:
+            raise DhanDataError(errs[0])
+    else:
+        import yfinance as yf
+        df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(tf, tf), auto_adjust=False, progress=False)
+    if df is not None and not df.empty:
+        if len(FRAME_CACHE) > 120:
+            FRAME_CACHE.clear()
+        FRAME_CACHE[k] = (time.time(), df.copy())
+    return df
 CHART_BARS = {"5m": 400, "15m": 400, "1d": 500, "1w": 400}
 CHART_BARS_N = 500
 
@@ -9179,23 +9211,9 @@ def chart_data(symbol, tf, at=0, fut=False):
             raise DhanDataError("Futures charts need Dhan as the data source")
         if not load_master("dhan"):
             raise DhanDataError("Dhan's instrument list could not be loaded")
-        _PRIO.on = True
-        try:
-            df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
-        finally:
-            _PRIO.on = False
-    elif use_dhan():
-        _PRIO.on = True
-        try:
-            got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
-        finally:
-            _PRIO.on = False
-        df = got.get(symbol)
-        if df is None and errs:
-            raise DhanDataError(errs[0])   # say what Dhan answered instead of "not enough candles"
+        df = chart_frame(symbol, tf, True)
     else:
-        import yfinance as yf
-        df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(tf, tf), auto_adjust=False, progress=False)
+        df = chart_frame(symbol, tf, False)
     if df is None or df.empty:
         return None
     if getattr(df.columns, "nlevels", 1) > 1:
@@ -14164,7 +14182,8 @@ setInterval(chLiveTick,3000);const chMem=new Map();
 function chFetch(sym,t,at){const k=sym+"|"+t+"|"+(at||0),h=chMem.get(k);if(h&&Date.now()-h.at<90000)return h.p;
  const p=api(`/api/chart?symbol=${encodeURIComponent(sym)}&tf=${t}${at?'&at='+at:''}`).then(r=>r.json());chMem.set(k,{at:Date.now(),p});p.catch(()=>chMem.delete(k));
  if(chMem.size>60)chMem.delete(chMem.keys().next().value);return p}
-function chPrefetch(){if(!chList.length||chSec)return;const i=chList.indexOf(chSym);if(i<0)return;for(const j of [1,2,3,-1]){const n=chList[i+j];if(n)chFetch(n,chTf,0).catch(()=>{})}}
+function chPrefetch(){if(!chList.length||chSec)return;const i=chList.indexOf(chSym);if(i<0)return;for(const j of [1,-1,2]){const n=chList[i+j];if(n)chFetch(n,chTf,0).catch(()=>{})}}
+function chPrefetchTf(){if(chSec||chAt)return;const o=["5m","15m","1d"].filter(x=>x!==chTf);o.forEach((x,k)=>setTimeout(()=>{if(!$("chartDlg").open)return;chFetch(chSym,x,0).catch(()=>{})},800+k*1500))}
 function chPaintNav(){const on=chList.length>1&&!chSec,i=chList.indexOf(chSym);$("chNav").hidden=!on;$("chHint").hidden=!on;if(on)$("chPos").textContent=(i+1)+" of "+chList.length}
 function chGo(d){if(chList.length<2||chSec)return;let i=chList.indexOf(chSym);if(i<0)i=0;i=(i+d+chList.length)%chList.length;chSym=chList[i];chAt=0;$("chTitle").textContent=chSym;chPaintNav();drawChart()}
 function loadLW(){if(window.LightweightCharts)return Promise.resolve();
@@ -14196,7 +14215,7 @@ async function drawChart(){
  let d;try{d=chSec?await (await api(`/api/sector_chart?sector=${encodeURIComponent(chSym)}&tf=${chTf}`)).json():await chFetch(chSym,chTf,chAt);if(chSec&&d.candles){d.markers=[];d.signal=null;d.lines=d.trend?{stop:[],ema:d.trend}:null}}catch(e){$("chMsg").textContent="The server did not return chart data. Try again in a moment.";return}
  if(my!==chSym+chTf+chAt)return;
  if(d.error){$("chMsg").textContent=d.error;chMem.delete(chSym+"|"+chTf+"|"+(chAt||0));return}
- $("chMsg").textContent="";setTimeout(chPrefetch,50);
+ $("chMsg").textContent="";setTimeout(chPrefetch,50);chPrefetchTf();
  const css=getComputedStyle(document.documentElement),col=(n,f)=>css.getPropertyValue(n).trim()||f;
  const ink=col("--ink","#222"),line=col("--line","#ddd"),up=col("--buy","#0a7d5a"),dn=col("--sell","#c0392b");
  const ch=LightweightCharts.createChart($("chart"),{autoSize:true,layout:{background:{color:"transparent"},textColor:ink},grid:{vertLines:{color:line},horzLines:{color:line}},rightPriceScale:{borderColor:line},timeScale:{rightOffset:7,borderColor:line,timeVisible:d.intraday,secondsVisible:false},crosshair:{mode:0}});
