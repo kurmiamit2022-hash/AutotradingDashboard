@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4320,6 +4320,10 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
     if day:   # the list for manual trading follows the same delta rule as the autopilot, so a signal that would not be entered shows as passed
         for c in out:
             if c.get("status") == "open":
+                ok_e, why_e = event_gate(u["id"], c["symbol"])
+                if not ok_e:
+                    c["status"], c["reason"] = "passed", "event: " + why_e.split(": ", 1)[-1]
+                    continue
                 ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
                 if not ok:
                     c["status"], c["reason"] = "passed", "delta: " + why_d.split(": ", 1)[-1]
@@ -4343,6 +4347,11 @@ def auto_enter(u, cfg, kind):
             continue
         if any(p["symbol"] == c["symbol"] for p in bot_positions(u["id"], kind=kind)):
             continue   # one open trade on a stock at a time
+        ok_e, why_e = event_gate(u["id"], c["symbol"])
+        if not ok_e:
+            OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 300
+            bot_log(u["id"], f"Not entered, event: {why_e}.", bot=kind)
+            continue
         ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
         if not ok:
             OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 45
@@ -5213,6 +5222,12 @@ def fut_enter(u, cfg, r, roll=None):
     uid, mode, sym, side = u["id"], cfg["mode"], r["symbol"], r["side"]
     intra = cfg.get("kind") == "intraday"
     qty = cfg["lots"]
+    if roll is None:
+        ok_e, why_e = event_gate(uid, sym)
+        if not ok_e:
+            FUT_SKIP[(uid, sym)] = time.time() + 300
+            fut_log(uid, f"Not entered, event: {why_e}.")
+            return "skip"
     if not intra and roll is None:
         ok, why_d = delta_gate(cfg, sym, side, "15m", DELTA_NEED_FUT)
         if not ok:
@@ -7619,6 +7634,121 @@ def ensure_events():
 def api_events(request: Request):
     ensure_events()
     return {"events": events_view(EVENTS["by"], ist_now().date()), "ok": EVENTS["ok"], "checked": EVENTS["ts"] > 0}
+
+
+# ── Event guard (no new entries around results, board meetings and big macro days) and stock headlines ──
+MACRO_EVENTS = os.getenv("MACRO_EVENTS", "")   # market-wide days with no new entries: "2026-12-05,RBI rate decision;2026-12-10,US inflation"
+EVENT_BLOCK_KINDS = ("Results", "Board meeting", "Dividend meeting", "Merger or demerger")
+EVENTGUARD = {}   # user id -> bool, loaded from botcfg on first use
+
+
+def eventguard_on(uid):
+    if uid not in EVENTGUARD:
+        try:
+            r = q("SELECT data FROM botcfg WHERE user_id=? AND kind=?", (uid, "eventguard"))
+            EVENTGUARD[uid] = bool(json.loads(r[0]["data"]).get("on", True)) if r else True
+        except Exception:
+            EVENTGUARD[uid] = True
+    return EVENTGUARD[uid]
+
+
+def eventguard_set(uid, on):
+    EVENTGUARD[uid] = bool(on)
+    x("DELETE FROM botcfg WHERE user_id=? AND kind=?", (uid, "eventguard"))
+    x("INSERT INTO botcfg(user_id, kind, data) VALUES(?,?,?)", (uid, "eventguard", json.dumps({"on": bool(on)})))
+
+
+def macro_today(day=None):
+    day = (day or ist_now().date()).isoformat()
+    out = []
+    for part in MACRO_EVENTS.split(";"):
+        bits = [b.strip() for b in part.split(",", 1)]
+        if len(bits) == 2 and bits[0] == day and bits[1]:
+            out.append(bits[1])
+    return out
+
+
+def event_gate(uid, sym):
+    """(ok, text): False when this person's event guard is on and the stock has results or a board meeting today or on the next trading day, or today is a market-wide event day."""
+    if not eventguard_on(uid):
+        return True, None
+    m = macro_today()
+    if m:
+        return False, f"{sym}: no new entries today, {m[0]}"
+    ensure_events()
+    today = ist_now().date()
+    nt = next_trading_day(today)
+    for e in (EVENTS["by"].get(sym) or []):
+        if e["kind"] in EVENT_BLOCK_KINDS and today <= e["d"] <= nt:
+            when = "today" if e["d"] == today else "tomorrow" if e["d"] == nt else e["d"].isoformat()
+            return False, f"{sym}: {e['kind'].lower()} {when}"
+    return True, None
+
+
+@app.get("/api/eventguard")
+def api_eventguard_get(request: Request):
+    u = request.state.user
+    return {"on": eventguard_on(u["id"]), "today": macro_today()}
+
+
+@app.post("/api/eventguard")
+def api_eventguard_set(request: Request, payload: dict = Body(...)):
+    u = request.state.user
+    eventguard_set(u["id"], payload.get("on", True))
+    return {"on": eventguard_on(u["id"]), "today": macro_today()}
+
+
+NEWS = {}   # symbol -> (time, items)
+NEWS_TTL = 900
+
+
+def fetch_news(sym):
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    from urllib.parse import quote
+    url = f"https://news.google.com/rss/search?q={quote(chr(34) + sym + chr(34) + ' NSE share when:3d')}&hl=en-IN&gl=IN&ceid=IN:en"
+    r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
+    r.raise_for_status()
+    root = ET.fromstring(r.content)
+    out, seen = [], set()
+    for it in root.iter("item"):
+        title = (it.findtext("title") or "").strip()
+        key = title.lower()[:60]
+        if not title or key in seen:
+            continue
+        seen.add(key)
+        src = (it.findtext("source") or "").strip()
+        if src and title.endswith(" - " + src):
+            title = title[: -len(src) - 3]
+        try:
+            age = max(0, int((time.time() - parsedate_to_datetime(it.findtext("pubDate")).timestamp()) // 60))
+        except Exception:
+            age = None
+        link = (it.findtext("link") or "").strip()
+        out.append({"title": title[:180], "source": src[:40], "mins": age, "link": link if link.startswith("https://") else ""})
+        if len(out) >= 8:
+            break
+    return out
+
+
+@app.get("/api/news")
+def api_news(request: Request, symbol: str = ""):
+    sym = re.sub(r"[^A-Z0-9&\-]", "", symbol.upper())[:20]
+    if not sym:
+        return {"items": [], "events": []}
+    ensure_events()
+    ev = events_view({sym: EVENTS["by"].get(sym, [])}, ist_now().date()).get(sym, []) if EVENTS["by"].get(sym) else []
+    hit = NEWS.get(sym)
+    if hit and time.time() - hit[0] < NEWS_TTL:
+        return {"items": hit[1], "events": ev, "macro": macro_today()}
+    try:
+        items = fetch_news(sym)
+        if len(NEWS) > 300:
+            NEWS.clear()
+        NEWS[sym] = (time.time(), items)
+        return {"items": items, "events": ev, "macro": macro_today()}
+    except Exception as e:
+        return {"items": hit[1] if hit else [], "events": ev, "macro": macro_today(), "error": "Headlines could not be loaded right now (" + type(e).__name__ + ")."}
 
 
 # ── Scanner: near 52 week high or low, previous month high broken or low broken ──
@@ -12751,6 +12881,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .dpt td.bp{color:var(--buy,#0a7d5a);font-weight:600}.dpt td.ap{color:var(--sell,#c0392b);font-weight:600}.dpt td.sep,.dpt th.sep{border-left:1px solid var(--line,#ddd)}
 .dpt tfoot td{border-top:1px solid var(--line,#ddd);font-weight:600;color:var(--ink)}.dpt tfoot td.lab{color:var(--mute);font-weight:500}
 .dpt .st{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--mute);margin:4px 0}.dpt .st b{color:var(--ink)}.dpt .bar{height:6px;border-radius:3px;background:rgba(192,57,43,.55);overflow:hidden;margin:4px 0}.dpt .bar i{display:block;height:100%;background:rgba(10,125,90,.7)}
+.chnews{margin-top:8px;font-size:12.5px;border-top:1px solid var(--line,#2a3140);padding-top:6px;max-height:150px;overflow:auto}.chnews a{color:inherit;text-decoration:none}.chnews a:hover{text-decoration:underline}.chnews .ne{display:block;padding:2px 0}.chnews .nw{color:#ff9f43;font-weight:600}.chnews .nm{color:var(--mute);margin-left:6px}
 .chleg{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--mute);margin-bottom:6px}.chleg i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
 #chart{height:min(62vh,560px);width:100%}
 .cwrap{display:grid;grid-template-columns:316px minmax(0,1fr);gap:12px;align-items:start}
@@ -13010,6 +13141,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <p class="sub" id="cmNote"></p>
 </section>
 <section id="view-autopilot" hidden>
+<div class="botrow" style="margin-bottom:8px"><label class="chk" title="No new autopilot entries in a stock on the day of its results or board meeting, or the day before. Also off on market-wide event days you list in MACRO_EVENTS."><input type="checkbox" id="egOn"> Skip stocks with results or a board meeting today or tomorrow (all autopilots)</label><span class="sub" id="egNote"></span></div>
 <div id="apTabs" class="botrow" role="tablist" aria-label="Autopilots" style="margin-bottom:10px;gap:8px"></div>
 <div id="botHost"></div>
 </section>
@@ -13269,6 +13401,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="chtrade" id="chTrade"></div>
  <div id="chMsg" class="tkmsg" role="status"></div>
  <div id="chart"></div>
+ <div id="chNews" class="chnews" hidden></div>
 </div></dialog>
 <dialog id="optDlg" aria-labelledby="ogTitle"><div class="chbox">
  <div class="chhead"><b id="ogTitle"></b><div class="seg" id="ogView" role="group" aria-label="Show"></div><div class="seg" id="ogTf" role="group" aria-label="Candle size"></div><div class="seg" id="ogDays" role="group" aria-label="Days"></div><button class="btn ghost" id="ogClose">Close</button></div>
@@ -14078,7 +14211,7 @@ async function atmOption(sy,right,tf,m,what){m.textContent=`Loading the ${sy} op
 async function apOption(b,p,what){b.disabled=true;try{await atmOption(b.dataset.s,b.dataset.r,b.dataset.tf,$(p+"Msg"),what)}finally{b.disabled=false}}
 function initBot(){$("botHost").innerHTML=Object.entries(BOTS).map(([p,v])=>botHtml(p,v.title)).join("");
  for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();
- apalInit();$("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
+ apalInit();egInit();$("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
 function confBadge(r){const c=r&&r.conf;if(!c)return "";return `<span class="cg cg${c.g}" title="Grade ${c.g}, score ${c.s} of 100">${c.g}<small> ${c.s}</small></span>`}
 let btTimer=null;
 const inr=x=>(x<0?"-":"")+"₹"+Math.abs(Math.round(x)).toLocaleString("en-IN");
@@ -14211,7 +14344,20 @@ function initChart(){
   if(k==="ArrowDown"||k==="j"||k==="J"){e.preventDefault();chGo(1)}else if(k==="ArrowUp"||k==="k"||k==="K"){e.preventDefault();chGo(-1)}
   else if(k==="ArrowLeft"||k==="ArrowRight"){const bs=[...$("chTfs").querySelectorAll("button")],i=bs.findIndex(b=>b.dataset.ct===chTf),n=bs[i+(k==="ArrowRight"?1:-1)];if(n){e.preventDefault();n.click()}}});
  $("chartDlg").addEventListener("close",()=>{chCs=null;chBar=null;if(chObj){chObj.remove();chObj=null}})}
-async function drawChart(){
+
+let chNewsSym="";
+async function chNewsLoad(){const sy=chSym;if(!sy||sy===chNewsSym||chSec)return;chNewsSym=sy;const el=$("chNews");el.hidden=true;el.innerHTML="";
+ try{const r=await api("/api/news?symbol="+encodeURIComponent(sy));const d=await r.json();if(chSym!==sy)return;
+  const age=m=>m==null?"":m<60?m+" min ago":m<1440?Math.round(m/60)+" h ago":Math.round(m/1440)+" d ago";
+  const ev=(d.events||[]).map(e=>`<span class="ne nw">${esc(e.kind)} ${e.days===0?"today":e.days===1?"tomorrow":"in "+e.days+" days"} (${esc(e.date)})${e.note?" · "+esc(e.note):""}</span>`).join("");
+  const mc=(d.macro||[]).map(m=>`<span class="ne nw">Market-wide event today: ${esc(m)}</span>`).join("");
+  const it=(d.items||[]).map(n=>`<span class="ne">${n.link?`<a href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>`:esc(n.title)}<span class="nm">${esc(n.source||"")}${n.mins!=null?" · "+age(n.mins):""}</span></span>`).join("");
+  const all=mc+ev+it;el.innerHTML="<b>News and events</b>"+(all||"<span class='sub'>"+(d.error?esc(d.error):"No recent headlines found.")+"</span>");el.hidden=false}catch(e){}}
+async function egInit(){const c=$("egOn"),n=$("egNote");if(!c)return;
+ const paint=d=>{c.checked=!!d.on;n.textContent=(d.today&&d.today.length)?"Today: "+d.today.join(", ")+(d.on?" (no new entries)":""):""};
+ try{paint(await (await api("/api/eventguard")).json())}catch(e){}
+ c.onchange=async()=>{try{paint(await (await api("/api/eventguard",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({on:c.checked})})).json())}catch(e){}}}
+async function drawChart(){chNewsLoad();
  const my=chSym+chTf+chAt;{const o=$("chDl");if(o)o.remove()}$("chMsg").textContent="Loading chart…";$("chLeg").innerHTML="";
  if(chObj){chObj.remove();chObj=null}
  try{await loadLW()}catch(e){$("chMsg").textContent="The chart library did not load. Reload the page and try again.";return}
