@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03b"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -5370,8 +5370,8 @@ def fut_manage(u, pos, cfg):
         if rec["status"] == "complete":
             return fut_done(u, pos, rec.get("avg_price") or rec["sl"], "stop-loss hit")
     intra = (pos.get("fbot_kind") or "swing") == "intraday"
-    if intra and (ist_now().time() >= OPTBOT_SQUAREOFF or pos.get("date") != ist_now().strftime("%Y-%m-%d")):
-        return fut_exit(u, pos, "end of day")   # an intraday position is never carried into the next day
+    if ist_now().time() >= OPTBOT_SQUAREOFF or pos.get("date") != ist_now().strftime("%Y-%m-%d"):
+        return fut_exit(u, pos, "end of day")   # every autopilot position, swing futures included, is closed at the square-off time and never carried into the next day
     if cfg["mode"] == "off" or ist_now().time() < (OPTBOT_FIRST_ENTRY if intra else FUT_FIRST_ENTRY):
         return
     ptf = pos.get("fbot_tf") or "1d"

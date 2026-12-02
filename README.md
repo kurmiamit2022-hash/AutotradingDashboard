@@ -280,3 +280,7 @@ General approach: check the build 13ftamp, then the Admin page's Data source and
 ## Journal covers futures autopilot trades and open positions (build 2026-12-03b)
 - Futures swing and Intraday trades are now counted once, on the day they close, even when they were entered on an earlier day. Before, they were only matched when bought and sold on the same day, so many were missing and the net result looked too low.
 - Trades still open are listed in a "Still open" card with their profit or loss so far, and the finished total and the combined total are shown next to it. Open positions are not in the main totals, win rate or curve.
+
+## Square-off for every autopilot trade (build 2026-12-03c)
+- All autopilot trades now close at 15:15 (OPTBOT_SQUAREOFF): F&O stocks, NIFTY, SENSEX, Intraday and Futures swing. Futures swing positions are no longer carried overnight, and one left over from an earlier day is closed at the next check. The counter option of a futures trade is sold with it.
+- Order ticket trades are not touched.
