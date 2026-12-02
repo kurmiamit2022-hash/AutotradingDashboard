@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02e"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02f"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -11674,8 +11674,8 @@ def bot_apply(u, payload, mode, kind="scanner"):
         return "Trades, lots, the fund per trade and the loss limit must be numbers."
     if not (0 <= fund <= 1e7) or fund != fund:
         return "Use a fund per trade of 0 (use the lots instead) up to ₹1,00,00,000."
-    if not (1 <= mt <= 10) or not (1 <= lots <= u["caps"]["max_qty"]) or ll < 0:
-        return f"Use 1 to 10 trades, 1 to {u['caps']['max_qty']} lots, and a loss limit of 0 or more."
+    if not (1 <= mt <= 50) or not (1 <= lots <= u["caps"]["max_qty"]) or ll < 0:
+        return f"Use 1 to 50 trades, 1 to {u['caps']['max_qty']} lots, and a loss limit of 0 or more."
     if mode == "live" and (cfg["mode"] != "live" or cfg["armed_day"] != ist_now().strftime("%Y-%m-%d")):
         why = live_blocker(u) or (None if user_mode(u)[0] == "live" else "Switch your account to Live with the toggle at the top first.")
         if why:
@@ -13974,7 +13974,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
   <label>Take profit at<select id="${p}Book"><option value="1">T1</option><option value="2">T2</option><option value="3">T3</option><option value="4">T4</option><option value="0">Trail the stop (no fixed target)</option></select></label>
   <label>Only trade grade<select id="${p}Grade"><option value="any">Any (A, B or C)</option><option value="B">B or better</option><option value="A">A only</option></select></label>
   <label>Entries<select id="${p}Ent"><option value="both">Fresh + continuation</option><option value="fresh">Fresh 5/15 min signals only</option><option value="gap">Continuation only (yesterday's signal near its trend line)</option></select></label>
-  <label>Trades a day<input id="${p}Max" type="number" min="1" max="10" step="1"></label>
+  <label>Trades a day<input id="${p}Max" type="number" min="1" max="50" step="1"></label>
   <label>Lots each<input id="${p}Lots" type="number" min="1" step="1"></label>
   <label title="Buys as many lots as this amount pays for (at the order price). 0 uses Lots each.">Fund per trade ₹<input id="${p}Fund" type="number" min="0" step="1000"></label>
   <label>Stop for the day at a loss of ₹<input id="${p}Loss" type="number" min="0" step="500"></label>
