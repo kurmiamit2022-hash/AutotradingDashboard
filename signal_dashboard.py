@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10665,6 +10665,20 @@ def journal_trades(recs):
                 out.append({"id": "h:" + str(o["id"]), "user": o["user"], "day": o.get("fhedge_closed_date") or o["date"], "time": o.get("time", ""), "label": o["label"], "symbol": o.get("symbol"), "dir": "LONG", "qty": o["qty"],
                             "entry": round(ent, 2), "exit": round(ex, 2), "pnl": pnl, "pnl_pct": round(pnl / (ent * o["qty"]) * 100, 2) if ent and o["qty"] else None, "mode": o["mode"], "source": "Futures counter option"})
             continue
+        if o.get("fbot"):   # a futures autopilot trade: one entry record that carries its own exit, so it is counted when it closes, even if it was entered on an earlier day
+            if o.get("fbot_state") != "closed":
+                continue
+            pnl = fut_pnl(o)
+            if pnl is None:
+                continue
+            ent, ex = o.get("avg_price") or o.get("price"), fut_exit_price(o)
+            lng = o.get("side") == "BUY"
+            kind_ = "Intraday" if o.get("fbot_kind") == "intraday" else "Futures swing"
+            out.append({"id": "f:" + str(o["id"]), "user": o["user"], "day": o.get("fbot_closed_date") or o["date"], "time": o.get("time", ""), "label": o["label"], "symbol": o.get("symbol"), "dir": "LONG" if lng else "SHORT",
+                        "qty": o["qty"], "entry": round(ent, 2), "exit": round(ex, 2), "pnl": pnl, "pnl_pct": round(pnl / (ent * o["qty"]) * 100, 2) if ent and o["qty"] else None, "mode": o["mode"], "source": kind_})
+            continue
+        if o.get("bot_exit") and o.get("is_exit"):
+            continue   # the sale that closed an autopilot trade: already counted in that trade
         if o.get("bot"):
             pnl = bot_pnl(o) if o.get("bot_state") == "closed" else None
             if pnl is None or o.get("bot_exit"):
@@ -10736,6 +10750,18 @@ def journal_sync(force=False):
                 trades.extend(journal_trades([o]))
             except Exception:
                 pass
+    try:   # futures autopilot trades used to be paired by day as order-ticket trades: drop those old rows (no note or tag), the sync below puts back any real manual trade
+        fl = {(o["user"], o["label"]) for o in latest.values() if o.get("fbot")}
+        if fl:
+            for r in q("SELECT id, user_id, data, note, tag FROM journal WHERE id LIKE 'm:%' AND day>=?", (since,)):
+                try:
+                    d_ = json.loads(r["data"])
+                except ValueError:
+                    continue
+                if (r["user_id"], d_.get("label")) in fl and not r["note"] and not r["tag"]:
+                    x("DELETE FROM journal WHERE id=?", (r["id"],))
+    except Exception as e:
+        print("journal cleanup:", repr(e), flush=True)
     for t in trades:
         try:
             x("INSERT INTO journal(id, user_id, day, data) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data", (t["id"], t["user"], t["day"], json.dumps(t)))
@@ -10808,7 +10834,18 @@ def api_journal(request: Request, period: str = "30d", mode: str = "all"):
         if t.get("pnl") is not None and t.get("source") == "Order ticket" and ((t.get("exit") or 0) <= 0 or (t.get("entry") or 0) <= 0):
             t.update(pnl=None, pnl_pct=None, price_missing=True, exit=t["exit"] if (t.get("exit") or 0) > 0 else None, entry=t["entry"] if (t.get("entry") or 0) > 0 else None)
     valid = [t for t in trades if t.get("pnl") is not None]
-    return {"stats": journal_stats(valid), "trades": trades[::-1][:300], "total": len(trades), "missing": len(trades) - len(valid), "period": period, "mode": mode}
+    opened, open_pnl = [], 0.0
+    try:   # trades still open are listed apart, with their profit or loss so far, so the journal total is not only the finished ones
+        pm = user_mode(u)[0]
+        if mode in ("all", pm):
+            for r in portfolio_data(u)["positions"]:
+                if r.get("qty"):
+                    opened.append({"label": r["label"], "qty": r["qty"], "avg": r.get("avg"), "ltp": r.get("ltp"), "pnl": r.get("unrealized")})
+                    open_pnl += r.get("unrealized") or 0
+    except Exception as e:
+        print("journal open:", repr(e), flush=True)
+    return {"stats": journal_stats(valid), "trades": trades[::-1][:300], "total": len(trades), "missing": len(trades) - len(valid), "period": period, "mode": mode,
+            "open": opened, "open_pnl": round(open_pnl, 2)}
 
 
 @app.put("/api/journal/note")
@@ -14705,7 +14742,8 @@ function jPaint(d){const s=d.stats||{n:0},T=d.trades||[];
   $("jCurve").innerHTML=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:150px" role="img" aria-label="Running result"><line x1="8" x2="${W-8}" y1="${sy(0)}" y2="${sy(0)}" stroke="currentColor" opacity=".25" stroke-dasharray="4 4"/><polyline fill="none" stroke="${last>=0?"var(--buy)":"var(--sell)"}" stroke-width="2.5" stroke-linejoin="round" points="${c.map((v,i)=>sx(i)+","+sy(v)).join(" ")}"/></svg><div class="sub">From ${jm(c[0])} after the first trade to ${jm(last)} after ${c.length}.</div>`}
  else $("jCurve").innerHTML=`<div class="sub">${s.n?"Needs at least two trades to draw.":"No finished trades yet. A trade appears here once it is closed: bought and sold from the order ticket, or closed by the autopilot."}</div>`;
  const gt=(t,a)=>a&&a.length?`<div class="card"><h3>${t}</h3><div class="wrap"><table><thead><tr><th></th><th>Trades</th><th>Win %</th><th>Result</th></tr></thead><tbody>${a.map(r=>`<tr><td>${esc(r.k)}</td><td>${r.n}</td><td>${r.win}%</td><td class="${pnlCls(r.pnl)}">${jm(r.pnl)}</td></tr>`).join("")}</tbody></table></div></div>`:"";
- $("jGroups").innerHTML=s.n?gt("By source",s.by_source)+gt("By tag",s.by_tag)+gt("By weekday",s.by_day):"";
+ const OP=d.open||[],opc=OP.length?`<div class="card"><h3>Still open <span class="sub">${OP.length} position${OP.length>1?"s":""}, not in the totals above</span></h3><div class="sub">Profit or loss so far: <b class="${pnlCls(d.open_pnl)}">${jm(d.open_pnl)}</b>${s.n?` · finished trades ${jm(s.total)} · together <b class="${pnlCls(s.total+d.open_pnl)}">${jm(s.total+d.open_pnl)}</b>`:""}</div><div class="wrap"><table><thead><tr><th>Instrument</th><th>Qty</th><th>Avg</th><th>Last</th><th>So far</th></tr></thead><tbody>${OP.map(r=>`<tr><td>${esc(r.label)}</td><td>${r.qty}</td><td>${r.avg==null?"–":r.avg}</td><td>${r.ltp==null?"–":r.ltp}</td><td class="${pnlCls(r.pnl)}">${jm(r.pnl)}</td></tr>`).join("")}</tbody></table></div></div>`:"";
+ $("jGroups").innerHTML=opc+(s.n?gt("By source",s.by_source)+gt("By tag",s.by_tag)+gt("By weekday",s.by_day):"");
  $("jCount").textContent=(d.total>T.length?`showing the latest ${T.length} of ${d.total}`:d.total?d.total+" trades":"")+(d.missing?` · ${d.missing} without a recorded price are left out of the totals`:"");
  $("jTable").innerHTML=T.length?`<thead><tr><th>Date</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Result</th><th>Source</th><th>Tag</th><th>Note</th><th></th></tr></thead><tbody>`+T.map(t=>`<tr data-j="${esc(t.id)}"><td>${esc(t.day)}<br><span class="sub">${esc(t.time||"")}</span></td><td><b>${esc(t.label)}</b>${t.mode==="live"?' <span class="tag">Live</span>':""}</td><td>${t.dir}</td><td>${t.qty}</td><td>${t.entry==null?"–":t.entry}</td><td>${t.exit==null?"–":t.exit}</td><td class="${pnlCls(t.pnl)}"><b>${jm(t.pnl)}</b><br><span class="sub">${t.price_missing?"price not recorded":t.pnl_pct==null?"":(t.pnl_pct>0?"+":"")+t.pnl_pct+"%"}</span></td><td>${esc(t.source)}</td><td><input data-jt list="jTags" size="12" maxlength="30" value="${esc(t.tag||"")}"></td><td><input data-jn size="24" maxlength="500" value="${esc(t.note||"")}"></td><td>${t.id.startsWith("h:")?`<button class="btn" data-jd="${esc(t.id)}">Delete</button>`:""}</td></tr>`).join("")+"</tbody>":""}
 $("jTable").onchange=async e=>{const tr=e.target.closest("tr[data-j]");if(!tr)return;await api("/api/journal/note",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:tr.dataset.j,tag:tr.querySelector("[data-jt]").value,note:tr.querySelector("[data-jn]").value})})};
