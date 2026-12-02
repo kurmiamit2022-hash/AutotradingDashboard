@@ -1311,6 +1311,7 @@ def token_report():
 
 
 _HTHROT = {"lock": threading.Lock(), "last": 0.0}
+_PRIO_N = [0]   # charts being fetched right now: the background scan slows down while one is
 _PRIO = threading.local()   # set while a person is waiting on a chart: that request is not queued behind a background scan
 
 
@@ -1330,7 +1331,7 @@ def _dhan_post_once(path, body):
         time.sleep(0.2)   # a chart someone is waiting for goes straight out
     else:
         with _HTHROT["lock"]:
-            wait = 0.25 - (time.time() - _HTHROT["last"])
+            wait = (0.8 if _PRIO_N[0] > 0 else 0.25) - (time.time() - _HTHROT["last"])
             if wait > 0:
                 time.sleep(wait)
             _HTHROT["last"] = time.time()
@@ -1340,7 +1341,7 @@ def _dhan_post_once(path, body):
                           headers={"access-token": c["access_token"], "client-id": str(c["client_id"]),
                                    "Content-Type": "application/json", "Accept": "application/json"})
         if (r.status_code == 429 or "DH-904" in (r.text or "")[:400]) and attempt < 3:   # rate limit: every thread waits, then asks again
-            back = (1.5, 3.0, 6.0)[attempt]
+            back = (0.6, 1.2, 2.5)[attempt] if getattr(_PRIO, "on", False) else (1.5, 3.0, 6.0)[attempt]
             if not getattr(_PRIO, "on", False):
                 with _HTHROT["lock"]:
                     _HTHROT["last"] = max(_HTHROT["last"], time.time() + back)
@@ -2304,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-02d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-02e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -9112,24 +9113,26 @@ def chart_frame(symbol, tf, fut):
     hit = FRAME_CACHE.get(k)
     if hit and time.time() - hit[0] < FRAME_TTL.get(tf, 60):
         return hit[1].copy()
+    t0 = time.time()
     if fut:
-        _PRIO.on = True
+        _PRIO.on = True; _PRIO_N[0] += 1
         try:
             df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
         finally:
-            _PRIO.on = False
+            _PRIO.on = False; _PRIO_N[0] -= 1
     elif use_dhan():
-        _PRIO.on = True
+        _PRIO.on = True; _PRIO_N[0] += 1
         try:
             got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
         finally:
-            _PRIO.on = False
+            _PRIO.on = False; _PRIO_N[0] -= 1
         df = got.get(symbol)
         if df is None and errs:
             raise DhanDataError(errs[0])
     else:
         import yfinance as yf
         df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(tf, tf), auto_adjust=False, progress=False)
+    DHAN_STAT["chart_s"] = round(time.time() - t0, 1)
     if df is not None and not df.empty:
         if len(FRAME_CACHE) > 120:
             FRAME_CACHE.clear()
@@ -12282,7 +12285,7 @@ def api_admin_overview(request: Request):
 def source_report():
     on = DATA_BROKER == "dhan"
     return {"dhan_available": on, "source": data_source(), "fallback": YAHOO_FALLBACK, "stream": DHAN_STAT["ws"], "healthy": dhan_ws_healthy(),
-            "stream_error": DHAN_STAT["error"], "hist_error": DHAN_STAT["hist_error"], "subscribed": DHAN_STAT["subscribed"],
+            "chart_load_s": DHAN_STAT.get("chart_s"), "stream_error": DHAN_STAT["error"], "hist_error": DHAN_STAT["hist_error"], "subscribed": DHAN_STAT["subscribed"],
             "age": None if not DHAN_STAT["last"] else int(time.time() - DHAN_STAT["last"]), "connects": DHAN_STAT["connects"],
             "hist_ok": DHAN_STAT["hist_ok"], "clock": DHAN_STAT["tz"], "token": token_report()}
 
