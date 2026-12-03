@@ -293,3 +293,6 @@ General approach: check the build 13ftamp, then the Admin page's Data source and
 
 ## Stability fix (build 2026-12-03f)
 - The delta scores are now worked out about 80 times faster and in one place at a time (before, several page requests could each do the full calculation at once). Only the last 4 days of delta candles are held in memory (DELTA_MEM_DAYS, the database keeps 10), and they are read from the database in small slices at start. This stops the server from becoming unresponsive and being restarted by the host.
+
+## Start-up memory (build 2026-12-03g)
+- The big start-up scans now begin 45 seconds after the server starts, one at a time, and are skipped when memory is above 75%. The log prints `[start] memory ...` lines every 30 seconds for the first six minutes, and the emergency cache clearing now starts at 85% of the instance memory (MEM_EMERGENCY). If the host restarts the server, those lines show how much memory it had reached.

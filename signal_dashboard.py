@@ -2346,7 +2346,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03f"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03g"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3743,7 +3743,7 @@ def autopilot_loop():
 
 
 # ── memory: the caches below have no natural size limit, so a janitor expires them, and trims the heap's unused pages back to the system ──
-MEM_EMERGENCY = float(os.getenv("MEM_EMERGENCY", "0.95"))   # share of the instance limit at which every cache is dropped
+MEM_EMERGENCY = float(os.getenv("MEM_EMERGENCY", "0.85"))   # share of the instance limit at which every cache is dropped
 MEM_HIST = collections.deque(maxlen=1440)   # one sample a minute for the last 24 hours: (time, memory MB, limit MB, cache entries, threads)
 MEM = {"rss": 0.0, "limit": 0.0, "peak": 0.0, "trims": 0, "purges": 0, "last_purge": None}
 
@@ -3799,9 +3799,12 @@ def mem_entries():
 def mem_loop():
     n = 0
     while True:
-        time.sleep(30)
+        time.sleep(5 if n < 72 else 30)   # every 5 seconds for the first 6 minutes: a start-up peak is when the host is most likely to stop the server
         try:
             n += 1
+            if n <= 72 and n % 6 == 0:
+                _r, _l = mem_read()
+                print(f"[start] memory {_r:.0f} MB of {_l:.0f} MB, {threading.active_count()} threads", flush=True)
             cache_sweep()
             rss, limit = mem_read()
             MEM.update(rss=rss, limit=limit, peak=max(MEM["peak"], rss))
@@ -8277,11 +8280,18 @@ def warm_scans():
     for tf in (DEFAULT_INTERVAL, *AUTO_TFS):
         if tf in INTERVALS and tf not in order:
             order.append(tf)
+    time.sleep(45)   # the feeds and the autopilot start first; the big scans follow, so the start does not use all the memory at once
     for tf in order:
+        rss, limit = mem_read()
+        print(f"[start] memory {rss:.0f} MB of {limit:.0f} MB before the {tf} scan", flush=True)
+        if limit and rss > 0.75 * limit:
+            print(f"[start] the {tf} scan is left for the normal refresh: memory is high", flush=True)
+            continue
         try:
             refresh(tf)
         except Exception as e:
             print("start-up scan failed:", tf, type(e).__name__, flush=True)
+        time.sleep(20)
 
 
 @app.post("/api/login")
