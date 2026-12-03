@@ -641,20 +641,38 @@ DELTA_STATE = {"loaded": False, "flush": 0.0}
 DELTA_KEEP_DAYS = 10
 
 
+DELTA_MEM_DAYS = int(os.getenv("DELTA_MEM_DAYS", "4"))   # days of 5 minute cells kept in memory (the database keeps DELTA_KEEP_DAYS)
+
+
 def delta_load():
-    """Once per start: bring back the candles saved before a restart (added to anything seen since)."""
+    """Once per start: bring back the candles saved before a restart (added to anything seen since). Read in small slices and only the last few days, so starting does not use a burst of memory."""
     DELTA_STATE["loaded"] = True
+    end = int(time.time()) + 3600
+    start = int(time.time()) - DELTA_MEM_DAYS * 86400
     try:
-        rows = q("SELECT sym, ts, buy, sell, part FROM delta5 WHERE ts>=?", (int(time.time()) - DELTA_KEEP_DAYS * 86400,))
+        lo = start
+        while lo < end:
+            rows = q("SELECT sym, ts, buy, sell, part FROM delta5 WHERE ts>=? AND ts<?", (lo, lo + 21600))
+            for r in rows:
+                d = DELTA5.setdefault(r["sym"], {})
+                cur = d.get(r["ts"])
+                if cur:
+                    cur[0] += float(r["buy"]); cur[1] += float(r["sell"]); cur[2] = 1
+                else:
+                    d[r["ts"]] = [float(r["buy"]), float(r["sell"]), int(r["part"])]
+            del rows
+            lo += 21600
     except Exception:
         return
-    for r in rows:
-        d = DELTA5.setdefault(r["sym"], {})
-        cur = d.get(r["ts"])
-        if cur:
-            cur[0] += float(r["buy"]); cur[1] += float(r["sell"]); cur[2] = 1
-        else:
-            d[r["ts"]] = [float(r["buy"]), float(r["sell"]), int(r["part"])]
+
+
+def delta_prune():
+    """Cells older than the in-memory window leave memory (they stay in the database)."""
+    cut = int(time.time()) - DELTA_MEM_DAYS * 86400
+    with LIVE_LOCK:
+        for sym, v in DELTA5.items():
+            for k in [k for k in v if k < cut]:
+                del v[k]
 
 
 def delta_add(sym, now, price, prev_p, prev_v, cum, first):
@@ -710,6 +728,9 @@ def delta_flush():
         x("DELETE FROM delta5 WHERE ts<?", (int(time.time()) - DELTA_KEEP_DAYS * 86400,))
     except Exception:
         pass
+    if time.time() - DELTA_STATE.get("pruned", 0) > 600:
+        DELTA_STATE["pruned"] = time.time()
+        delta_prune()
 
 
 def delta_why(sym, tf):
@@ -803,36 +824,56 @@ def delta_gate(cfg, sym, side, tf, need):
     return ok, f"{sym} {side}: {tf[:-1]}-minute delta {x[1]:+.0f}, needs {'+' if side == 'BUY' else '-'}{need:g}" + ("" if ok else " to enter")
 
 
+DSC_LOCK = threading.Lock()
+
+
 def delta_scores():
-    """{symbol: [delta, score, partial]} for the latest day the live feed collected, the same score the charts show (delta as a share of the traded volume, -100 to +100). Cached for 10 seconds."""
+    """{symbol: [delta, score, partial]} for the latest day the live feed collected, the same score the charts show (delta as a share of the traded volume, -100 to +100). Cached for 10 seconds; one request computes it while the others use the last result."""
     if time.time() - DSC_CACHE["t"] < 10:
         return DSC_CACHE["v"]
-    with LIVE_LOCK:
-        if not DELTA_STATE["loaded"]:
-            delta_load()
-        snap = {s_: dict(v) for s_, v in DELTA5.items()}
-    day = lambda k: pd.Timestamp.fromtimestamp(k, tz=IST).strftime("%Y-%m-%d")
-    last = max((day(max(v)) for v in snap.values() if v), default=None)
-    out, c5, c15 = {}, {}, {}
-    for s_, v in snap.items():
-        b = sl = 0.0
-        part = 0
-        for k, c in v.items():
-            if day(k) == last:
+    if not DSC_LOCK.acquire(blocking=DSC_CACHE["t"] == 0):
+        return DSC_CACHE["v"]
+    try:
+        if time.time() - DSC_CACHE["t"] < 10:
+            return DSC_CACHE["v"]
+        with LIVE_LOCK:
+            if not DELTA_STATE["loaded"]:
+                delta_load()
+            lastk = max((max(v) for v in DELTA5.values() if v), default=None)
+            if lastk is None:
+                lo = hi = 0
+                snap = {}
+            else:
+                lo = (lastk + 19800) // 86400 * 86400 - 19800   # midnight, India time, of the latest day with data
+                hi = lo + 86400
+                snap = {}
+                for s_, v in DELTA5.items():
+                    cells = {k: list(v[k]) for k in range(lo, hi, 300) if k in v}
+                    if cells:
+                        snap[s_] = cells
+        last = pd.Timestamp.fromtimestamp(lo + 60, tz=IST).strftime("%Y-%m-%d") if snap else None
+        day = lambda k: "L" if lo <= k < hi else "x"
+        out, c5, c15 = {}, {}, {}
+        for s_, v in snap.items():
+            b = sl = 0.0
+            part = 0
+            for c in v.values():
                 b += c[0]; sl += c[1]; part = part or c[2]
-        if b + sl > 0:
-            out[s_] = [round(b - sl), round((b - sl) / (b + sl) * 100, 1), part]
-        x5, x15 = delta_candle(v, 300, last, day), delta_candle(v, 900, last, day)
-        if x5:
-            c5[s_] = x5
-        if x15:
-            c15[s_] = x15
-    for s_ in [k for k in out if k.endswith("·F")]:   # an index has no volume of its own: its nearest future stands in for it
-        for dct in (out, c5, c15):
-            if s_ in dct:
-                dct[s_[:-2]] = dct[s_]
-    DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out, "c5": c5, "c15": c15})
-    return DSC_CACHE["v"]
+            if b + sl > 0:
+                out[s_] = [round(b - sl), round((b - sl) / (b + sl) * 100, 1), part]
+            x5, x15 = delta_candle(v, 300, "L", day), delta_candle(v, 900, "L", day)
+            if x5:
+                c5[s_] = x5
+            if x15:
+                c15[s_] = x15
+        for s_ in [k for k in out if k.endswith("·F")]:   # an index has no volume of its own: its nearest future stands in for it
+            for dct in (out, c5, c15):
+                if s_ in dct:
+                    dct[s_[:-2]] = dct[s_]
+        DSC_CACHE.update(t=time.time(), v={"day": last, "scores": out, "c5": c5, "c15": c15})
+        return DSC_CACHE["v"]
+    finally:
+        DSC_LOCK.release()
 
 
 def delta_tick(sym, price, now, cum=None):
@@ -2305,7 +2346,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03e"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03f"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
