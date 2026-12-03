@@ -296,3 +296,12 @@ General approach: check the build 13ftamp, then the Admin page's Data source and
 
 ## Start-up memory (build 2026-12-03g)
 - The big start-up scans now begin 45 seconds after the server starts, one at a time, and are skipped when memory is above 75%. The log prints `[start] memory ...` lines every 30 seconds for the first six minutes, and the emergency cache clearing now starts at 85% of the instance memory (MEM_EMERGENCY). If the host restarts the server, those lines show how much memory it had reached.
+
+## Small servers: CASH_MAX (build 2026-12-03h)
+- `CASH_MAX` (Render, Environment) keeps only the first N cash stocks that are not in F&O, for example `CASH_MAX=100`, or `0` for none. They are scanned, followed on the live feed and given delta, which is most of the memory use on a 512 MB server. Leave it unset on a larger plan.
+
+## Market guard: NIFTY gap and reversal (build 2026-12-03i)
+Two tick boxes at the top of Autopilot, both off until you switch them on, for every autopilot of your account (Paper and Live).
+- **Big NIFTY gap, wait for the opening range** (default 200 points, first 30 minutes; you can change both): on a day NIFTY opens that many points away from yesterday's close, no autopilot enters until the opening range is over. After that a buy is allowed only while NIFTY is above the range high and a sell only while it is below the range low. On other days nothing changes. The log says "Not entered, market: ...".
+- **NIFTY reversal** (default 0.4%): an open autopilot buy is closed when NIFTY falls that share below its day high, and a sell when NIFTY rises that share above its day low (the log says why). New entries on that side wait while the condition lasts. NIFTY is the yardstick for every autopilot, SENSEX and stock ones included.
+- The line next to the boxes shows NIFTY's gap, day high and low as the server sees them. If NIFTY cannot be read, neither rule acts.

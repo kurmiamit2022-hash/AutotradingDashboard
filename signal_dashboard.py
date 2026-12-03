@@ -226,6 +226,10 @@ def _load_cash():
             if sym and sym not in known and sym not in sec_of:
                 names.append(sym)
                 sec_of[sym] = sec
+    cap = os.getenv("CASH_MAX", "")   # a small server: keep only the first CASH_MAX cash stocks (0 = none)
+    if cap.strip().isdigit():
+        names = names[:int(cap)]
+        sec_of = {k: v for k, v in sec_of.items() if k in set(names)}
     return names, sec_of
 
 
@@ -2346,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03i"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4368,6 +4372,10 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
                 if not ok_e:
                     c["status"], c["reason"] = "passed", "event: " + why_e.split(": ", 1)[-1]
                     continue
+                ok_m, why_m = mkt_gate(u["id"], c["side"], c["symbol"])
+                if not ok_m:
+                    c["status"], c["reason"] = "passed", "market: " + why_m.split(": ", 1)[-1]
+                    continue
                 ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
                 if not ok:
                     c["status"], c["reason"] = "passed", "delta: " + why_d.split(": ", 1)[-1]
@@ -4395,6 +4403,11 @@ def auto_enter(u, cfg, kind):
         if not ok_e:
             OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 300
             bot_log(u["id"], f"Not entered, event: {why_e}.", bot=kind)
+            continue
+        ok_m, why_m = mkt_gate(u["id"], c["side"], c["symbol"])
+        if not ok_m:
+            OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 60
+            bot_log(u["id"], f"Not entered, market: {why_m}.", bot=kind)
             continue
         ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
         if not ok:
@@ -4798,6 +4811,9 @@ def bot_manage(u, pos):
     kind = bot_kind(pos.get("bot_strategy"))
     if n >= OPTBOT_SQUAREOFF:
         return bot_exit(u, pos, "end of day")
+    rv = mkt_reversal(u["id"], pos.get("bot_dir"))
+    if rv:
+        return bot_exit(u, pos, rv)
     row, _ = row_for(pos["symbol"], "5m")
     up = pos["bot_dir"] == "BUY"
     if row:
@@ -5272,6 +5288,11 @@ def fut_enter(u, cfg, r, roll=None):
             FUT_SKIP[(uid, sym)] = time.time() + 300
             fut_log(uid, f"Not entered, event: {why_e}.")
             return "skip"
+        ok_m, why_m = mkt_gate(uid, side, sym)
+        if not ok_m:
+            FUT_SKIP[(uid, sym)] = time.time() + 60
+            fut_log(uid, f"Not entered, market: {why_m}.")
+            return "skip"
     if not intra and roll is None:
         ok, why_d = delta_gate(cfg, sym, side, "15m", DELTA_NEED_FUT)
         if not ok:
@@ -5416,6 +5437,9 @@ def fut_manage(u, pos, cfg):
     intra = (pos.get("fbot_kind") or "swing") == "intraday"
     if ist_now().time() >= OPTBOT_SQUAREOFF or pos.get("date") != ist_now().strftime("%Y-%m-%d"):
         return fut_exit(u, pos, "end of day")   # every autopilot position, swing futures included, is closed at the square-off time and never carried into the next day
+    rv = mkt_reversal(u["id"], pos.get("side"))
+    if rv:
+        return fut_exit(u, pos, rv)
     if cfg["mode"] == "off" or ist_now().time() < (OPTBOT_FIRST_ENTRY if intra else FUT_FIRST_ENTRY):
         return
     ptf = pos.get("fbot_tf") or "1d"
@@ -7740,6 +7764,137 @@ def api_delta_summary(request: Request):
                    "latest": max((pd.Timestamp.fromtimestamp(v[3], tz=IST).strftime("%H:%M") for v in c.values()), default=None)}
     out["today"] = ist_now().strftime("%Y-%m-%d")
     return out
+
+
+# ── Market guard: a big NIFTY gap waits for the opening range, and a NIFTY reversal closes positions that are on the wrong side ──
+MKT_DEFAULT = {"gap_on": False, "gap_pts": 200.0, "or_min": 30, "rev_on": False, "rev_pct": 0.4}
+MKTGUARD = {}
+MKT_STATE = {"t": 0.0, "v": None}
+
+
+def mkt_cfg(uid):
+    if uid not in MKTGUARD:
+        cfg = dict(MKT_DEFAULT)
+        try:
+            r = q("SELECT data FROM botcfg WHERE user_id=? AND kind=?", (uid, "mktguard"))
+            if r:
+                cfg.update(json.loads(r[0]["data"]))
+        except Exception:
+            pass
+        MKTGUARD[uid] = cfg
+    return MKTGUARD[uid]
+
+
+def mkt_set(uid, d):
+    cur = dict(mkt_cfg(uid))
+    try:
+        if "gap_on" in d: cur["gap_on"] = bool(d["gap_on"])
+        if "rev_on" in d: cur["rev_on"] = bool(d["rev_on"])
+        if "gap_pts" in d: cur["gap_pts"] = min(2000.0, max(20.0, float(d["gap_pts"])))
+        if "rev_pct" in d: cur["rev_pct"] = min(5.0, max(0.1, float(d["rev_pct"])))
+        if "or_min" in d: cur["or_min"] = int(d["or_min"]) if int(d["or_min"]) in (15, 30, 45, 60) else 30
+    except (TypeError, ValueError):
+        return None
+    MKTGUARD[uid] = cur
+    x("DELETE FROM botcfg WHERE user_id=? AND kind=?", (uid, "mktguard"))
+    x("INSERT INTO botcfg(user_id, kind, data) VALUES(?,?,?)", (uid, "mktguard", json.dumps(cur)))
+    return cur
+
+
+def mkt_state():
+    """NIFTY today: previous close, open, gap, day high and low, live price, today's 5 minute candles. None when it cannot be read. Cached for 20 seconds."""
+    if time.time() - MKT_STATE["t"] < 20:
+        return MKT_STATE["v"]
+    st = None
+    try:
+        df, _ = nc_live_data("NIFTY")
+        if df is not None and not df.empty:
+            idx = df.index.tz_convert(IST) if df.index.tz is not None else df.index
+            days = idx.strftime("%Y-%m-%d")
+            today = ist_now().strftime("%Y-%m-%d")
+            prev, cur = df[days < today], df[days == today]
+            if not prev.empty:
+                pc = float(prev["Close"].iloc[-1])
+                px = None
+                try:
+                    row, _r = row_for("NIFTY", "5m")
+                    px = float(live_price(row)) if row else None
+                except Exception:
+                    px = None
+                if not px:
+                    px = float(cur["Close"].iloc[-1]) if len(cur) else pc
+                op = float(cur["Open"].iloc[0]) if len(cur) else px
+                hi = max([px] + ([float(cur["High"].max())] if len(cur) else []))
+                lo = min([px] + ([float(cur["Low"].min())] if len(cur) else []))
+                cur = cur.copy()
+                if len(cur):
+                    cur.index = idx[days == today]
+                st = {"pc": pc, "open": op, "gap": op - pc, "px": px, "hi": hi, "lo": lo, "cur": cur}
+    except Exception as e:
+        print("market guard:", repr(e), flush=True)
+    MKT_STATE.update(t=time.time(), v=st)
+    return st
+
+
+def mkt_gate(uid, side, sym):
+    """(ok, text): on a day NIFTY gapped by the set number of points, no entry until the opening range is done, then only in the direction it broke; and no entry on the side NIFTY has reversed against."""
+    cfg = mkt_cfg(uid)
+    if not (cfg["gap_on"] or cfg["rev_on"]):
+        return True, None
+    st = mkt_state()
+    if st is None:
+        return True, None
+    now = ist_now()
+    px = st["px"]
+    if cfg["gap_on"] and abs(st["gap"]) >= cfg["gap_pts"]:
+        end = now.replace(hour=9, minute=15, second=0, microsecond=0) + timedelta(minutes=cfg["or_min"])
+        if now < end:
+            return False, f"{sym} {side}: NIFTY gapped {st['gap']:+.0f} points, no entries until {end:%H:%M}"
+        cur = st["cur"]
+        if len(cur):
+            w = cur[[ts.time() < end.time() for ts in cur.index]]
+            if len(w):
+                orh, orl = float(w["High"].max()), float(w["Low"].min())
+                if side == "BUY" and px <= orh:
+                    return False, f"{sym} BUY: NIFTY gapped {st['gap']:+.0f} and is not above its opening range high {orh:.0f} yet"
+                if side == "SELL" and px >= orl:
+                    return False, f"{sym} SELL: NIFTY gapped {st['gap']:+.0f} and is not below its opening range low {orl:.0f} yet"
+    if cfg["rev_on"]:
+        r = mkt_reversal(uid, side)
+        if r:
+            return False, f"{sym} {side}: {r}"
+    return True, None
+
+
+def mkt_reversal(uid, side):
+    """Text when NIFTY has turned against a position on this side by the set percentage from its day's high (for a buy) or low (for a sell), else None."""
+    cfg = mkt_cfg(uid)
+    if not cfg["rev_on"]:
+        return None
+    st = mkt_state()
+    if st is None or not st["px"]:
+        return None
+    px = st["px"]
+    if side == "BUY" and st["hi"] > 0 and (st["hi"] - px) / px * 100 >= cfg["rev_pct"]:
+        return f"NIFTY is {(st['hi'] - px) / px * 100:.2f}% below its day high of {st['hi']:.0f}"
+    if side == "SELL" and st["lo"] > 0 and (px - st["lo"]) / px * 100 >= cfg["rev_pct"]:
+        return f"NIFTY is {(px - st['lo']) / px * 100:.2f}% above its day low of {st['lo']:.0f}"
+    return None
+
+
+@app.get("/api/mktguard")
+def api_mktguard_get(request: Request):
+    u = request.state.user
+    st = mkt_state()
+    return {**mkt_cfg(u["id"]), "now": None if st is None else {"gap": round(st["gap"]), "px": round(st["px"]), "hi": round(st["hi"]), "lo": round(st["lo"])}}
+
+
+@app.post("/api/mktguard")
+def api_mktguard_set(request: Request, payload: dict = Body(...)):
+    u = request.state.user
+    if mkt_set(u["id"], payload) is None:
+        return {"error": "Those numbers are not valid."}
+    return api_mktguard_get(request)
 
 
 @app.get("/api/eventguard")
@@ -13275,6 +13430,13 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <section id="view-autopilot" hidden>
 <div class="botrow" style="margin-bottom:8px"><label class="chk" title="No new autopilot entries in a stock on the day of its results or board meeting, or the day before. Also off on market-wide event days you list in MACRO_EVENTS."><input type="checkbox" id="egOn"> Skip stocks with results or a board meeting today or tomorrow (all autopilots)</label><span class="sub" id="egNote"></span></div>
 <div class="sub" id="dsNote" style="margin:-2px 0 8px"></div>
+<div class="botrow" id="mgRow" style="margin-bottom:8px;gap:12px;flex-wrap:wrap;align-items:center">
+ <label class="chk" title="On a day NIFTY opens this many points away from yesterday's close, no autopilot enters until the opening range is done, then only in the direction NIFTY breaks out of it."><input type="checkbox" id="mgGap"> Big NIFTY gap: wait for the opening range when it opens</label>
+ <input type="number" id="mgPts" min="20" max="2000" step="10" style="width:80px" aria-label="Gap in points"> points,
+ <select id="mgOr" aria-label="Opening range minutes"><option value="15">first 15 min</option><option value="30">first 30 min</option><option value="45">first 45 min</option><option value="60">first 60 min</option></select>
+ <label class="chk" title="Closes autopilot positions when NIFTY turns against them by this share from its day's high (buys) or low (sells), and stops new entries on that side."><input type="checkbox" id="mgRev"> NIFTY reversal: close when it turns against a trade by</label>
+ <input type="number" id="mgPct" min="0.1" max="5" step="0.1" style="width:70px" aria-label="Reversal percent"> %
+ <span class="sub" id="mgNote"></span></div>
 <div id="apTabs" class="botrow" role="tablist" aria-label="Autopilots" style="margin-bottom:10px;gap:8px"></div>
 <div id="botHost"></div>
 </section>
@@ -14488,7 +14650,13 @@ async function chNewsLoad(){const sy=chSym;if(!sy||sy===chNewsSym||chSec)return;
   const all=mc+ev+it;el.innerHTML="<b>News and events</b>"+(all||"<span class='sub'>"+(d.error?esc(d.error):"No recent headlines found.")+"</span>");el.hidden=false}catch(e){}}
 async function dsNoteLoad(){const n=$("dsNote");if(!n)return;try{const d=await (await api("/api/delta/summary")).json();const a=d["5m"],b=d["15m"];
  n.textContent=!d.symbols?"Delta: the live feed has not collected any delta yet today, so entries that need it wait.":`Delta now: ${a.ready} stocks have a finished 5-minute candle${a.latest?" (latest "+a.latest+")":""}, ${a.buy} at +${a.need} or more, ${a.sell} at -${a.need} or less. 15-minute: ${b.ready} ready, ${b.buy} at +${b.need} or more, ${b.sell} at -${b.need} or less.`+(d.day&&d.day!==d.today?` Latest data is from ${d.day}, not today.`:"")}catch(e){}}
-async function egInit(){dsNoteLoad();setInterval(()=>{if(!document.hidden)dsNoteLoad()},30000);const c=$("egOn"),n=$("egNote");if(!c)return;
+async function mgInit(){const g=$("mgGap");if(!g)return;
+ const paint=d=>{g.checked=!!d.gap_on;$("mgPts").value=d.gap_pts;$("mgOr").value=String(d.or_min);$("mgRev").checked=!!d.rev_on;$("mgPct").value=d.rev_pct;
+  $("mgNote").textContent=d.now?`NIFTY now ${d.now.px}, gap ${d.now.gap>0?"+":""}${d.now.gap}, day high ${d.now.hi}, low ${d.now.lo}`:""};
+ try{paint(await (await api("/api/mktguard")).json())}catch(e){}
+ const save=async()=>{try{const r=await (await api("/api/mktguard",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({gap_on:g.checked,gap_pts:+$("mgPts").value||200,or_min:+$("mgOr").value,rev_on:$("mgRev").checked,rev_pct:+$("mgPct").value||0.4})})).json();if(r.error){$("mgNote").textContent=r.error}else paint(r)}catch(e){}};
+ ["mgGap","mgPts","mgOr","mgRev","mgPct"].forEach(i=>$(i).onchange=save)}
+async function egInit(){mgInit();dsNoteLoad();setInterval(()=>{if(!document.hidden)dsNoteLoad()},30000);const c=$("egOn"),n=$("egNote");if(!c)return;
  const paint=d=>{c.checked=!!d.on;n.textContent=(d.today&&d.today.length)?"Today: "+d.today.join(", ")+(d.on?" (no new entries)":""):""};
  try{paint(await (await api("/api/eventguard")).json())}catch(e){}
  c.onchange=async()=>{try{paint(await (await api("/api/eventguard",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({on:c.checked})})).json())}catch(e){}}}
