@@ -305,3 +305,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - **Big NIFTY gap, wait for the opening range** (default 200 points, first 30 minutes; you can change both): on a day NIFTY opens that many points away from yesterday's close, no autopilot enters until the opening range is over. After that a buy is allowed only while NIFTY is above the range high and a sell only while it is below the range low. On other days nothing changes. The log says "Not entered, market: ...".
 - **NIFTY reversal** (default 0.4%): an open autopilot buy is closed when NIFTY falls that share below its day high, and a sell when NIFTY rises that share above its day low (the log says why). New entries on that side wait while the condition lasts. NIFTY is the yardstick for every autopilot, SENSEX and stock ones included.
 - The line next to the boxes shows NIFTY's gap, day high and low as the server sees them. If NIFTY cannot be read, neither rule acts.
+
+## Portfolio matches the futures autopilot (build 2026-12-03j)
+- In Paper mode, a futures autopilot trade that is closed is now always netted off in Portfolio, even if its closing order is missing from today's order list. Before, the autopilot could show a trade as closed while Portfolio still listed it as open.

@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03i"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03j"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10612,6 +10612,19 @@ def portfolio_data(u):
     else:
         with ORDER_LOCK:
             recs = [o for o in ORDERS if o.get("user") == u["id"] and o["mode"] == "paper" and o["status"] == "complete" and o.get("date") == ist_now().strftime("%Y-%m-%d") and (not o.get("is_exit") or o.get("bot_exit"))]
+        have = {r["id"] for r in recs}
+        extra = []
+        with ORDER_LOCK:
+            fb = [o for o in ORDERS if o.get("user") == u["id"] and o.get("fbot") and o["mode"] == "paper" and o["status"] == "complete" and o.get("fbot_state") == "closed"
+                  and o.get("fbot_closed_date") == ist_now().strftime("%Y-%m-%d")]
+        for e in fb:   # a futures autopilot trade it has closed is always netted off here, even when its sell order is missing from today's list
+            if e["id"] not in have:
+                extra.append(e)
+                have.add(e["id"])
+            px = fut_exit_price(e)
+            if px and (not e.get("fbot_exit_id") or e["fbot_exit_id"] not in have):
+                extra.append({**e, "id": "x:" + str(e["id"]), "side": "SELL" if e["side"] == "BUY" else "BUY", "avg_price": px, "is_exit": True, "bot_exit": True})
+        recs = recs + extra
         groups = {}
         held = {}
         for o in recs:
