@@ -287,3 +287,6 @@ General approach: check the build 13ftamp, then the Admin page's Data source and
 
 ## Clear journal (build 2026-12-03d)
 - Performance, Journal: a **Clear journal** button next to the trade count removes every trade, note and tag after a confirmation. The cleared trades do not come back from the order log. Orders and Portfolio are not touched. Trades closed after the clearing appear as usual.
+
+## Delta check line (build 2026-12-03e)
+- Autopilot shows a line under the tick boxes with what the delta rule can see right now: how many stocks have a finished 5-minute candle and a finished 15-minute candle, and how many are at or above the entry level on the buy side or at or below it on the sell side. It refreshes every 30 seconds. The same numbers are at /api/delta/summary.

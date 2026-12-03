@@ -2305,7 +2305,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-03e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -7683,6 +7683,19 @@ def event_gate(uid, sym):
             when = "today" if e["d"] == today else "tomorrow" if e["d"] == nt else e["d"].isoformat()
             return False, f"{sym}: {e['kind'].lower()} {when}"
     return True, None
+
+
+@app.get("/api/delta/summary")
+def api_delta_summary(request: Request):
+    """What the delta rule can see right now: how many stocks have a finished 5 and 15 minute candle, and how many pass the autopilot thresholds."""
+    d = delta_scores()
+    out = {"day": d.get("day"), "symbols": len(d.get("scores") or {})}
+    for tf, key, need in (("5m", "c5", DELTA_NEED_OPT), ("15m", "c15", DELTA_NEED_FUT)):
+        c = d.get(key) or {}
+        out[tf] = {"ready": len(c), "buy": sum(1 for v in c.values() if v[1] >= need), "sell": sum(1 for v in c.values() if v[1] <= -need), "need": need,
+                   "latest": max((pd.Timestamp.fromtimestamp(v[3], tz=IST).strftime("%H:%M") for v in c.values()), default=None)}
+    out["today"] = ist_now().strftime("%Y-%m-%d")
+    return out
 
 
 @app.get("/api/eventguard")
@@ -13210,6 +13223,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 </section>
 <section id="view-autopilot" hidden>
 <div class="botrow" style="margin-bottom:8px"><label class="chk" title="No new autopilot entries in a stock on the day of its results or board meeting, or the day before. Also off on market-wide event days you list in MACRO_EVENTS."><input type="checkbox" id="egOn"> Skip stocks with results or a board meeting today or tomorrow (all autopilots)</label><span class="sub" id="egNote"></span></div>
+<div class="sub" id="dsNote" style="margin:-2px 0 8px"></div>
 <div id="apTabs" class="botrow" role="tablist" aria-label="Autopilots" style="margin-bottom:10px;gap:8px"></div>
 <div id="botHost"></div>
 </section>
@@ -14421,7 +14435,9 @@ async function chNewsLoad(){const sy=chSym;if(!sy||sy===chNewsSym||chSec)return;
   const mc=(d.macro||[]).map(m=>`<span class="ne nw">Market-wide event today: ${esc(m)}</span>`).join("");
   const it=(d.items||[]).map(n=>`<span class="ne">${n.link?`<a href="${esc(n.link)}" target="_blank" rel="noopener noreferrer">${esc(n.title)}</a>`:esc(n.title)}<span class="nm">${esc(n.source||"")}${n.mins!=null?" · "+age(n.mins):""}</span></span>`).join("");
   const all=mc+ev+it;el.innerHTML="<b>News and events</b>"+(all||"<span class='sub'>"+(d.error?esc(d.error):"No recent headlines found.")+"</span>");el.hidden=false}catch(e){}}
-async function egInit(){const c=$("egOn"),n=$("egNote");if(!c)return;
+async function dsNoteLoad(){const n=$("dsNote");if(!n)return;try{const d=await (await api("/api/delta/summary")).json();const a=d["5m"],b=d["15m"];
+ n.textContent=!d.symbols?"Delta: the live feed has not collected any delta yet today, so entries that need it wait.":`Delta now: ${a.ready} stocks have a finished 5-minute candle${a.latest?" (latest "+a.latest+")":""}, ${a.buy} at +${a.need} or more, ${a.sell} at -${a.need} or less. 15-minute: ${b.ready} ready, ${b.buy} at +${b.need} or more, ${b.sell} at -${b.need} or less.`+(d.day&&d.day!==d.today?` Latest data is from ${d.day}, not today.`:"")}catch(e){}}
+async function egInit(){dsNoteLoad();setInterval(()=>{if(!document.hidden)dsNoteLoad()},30000);const c=$("egOn"),n=$("egNote");if(!c)return;
  const paint=d=>{c.checked=!!d.on;n.textContent=(d.today&&d.today.length)?"Today: "+d.today.join(", ")+(d.on?" (no new entries)":""):""};
  try{paint(await (await api("/api/eventguard")).json())}catch(e){}
  c.onchange=async()=>{try{paint(await (await api("/api/eventguard",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({on:c.checked})})).json())}catch(e){}}}
