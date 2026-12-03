@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-03j"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2466,6 +2466,7 @@ ALERT_DDL = [
     "CREATE TABLE IF NOT EXISTS kill(scope TEXT PRIMARY KEY, day TEXT NOT NULL, reason TEXT NOT NULL, auto INTEGER NOT NULL DEFAULT 0, ts TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS kill_cfg(user_id INTEGER PRIMARY KEY, daily_loss REAL NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS botcfg(user_id INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(user_id, kind))",
+    "CREATE TABLE IF NOT EXISTS pf_day(user_id INTEGER NOT NULL, day TEXT NOT NULL, mode TEXT NOT NULL, realized REAL NOT NULL DEFAULT 0, unrealized REAL NOT NULL DEFAULT 0, pnl REAL NOT NULL DEFAULT 0, trades INTEGER NOT NULL DEFAULT 0, open_pos INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, day, mode))",
     "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, day TEXT NOT NULL, data TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS journal_user_day ON journal(user_id, day)",
 ]
@@ -3859,7 +3860,7 @@ def start_engine():
     engine_start("autopilot_loop", autopilot_loop)
     engine_start("kill_loop", kill_loop)
     engine_start("quote_loop", quote_loop)
-    engine_start("journal_loop", journal_loop)
+    engine_start("pf_loop", pf_loop)
     if DATA_BROKER in ("angel", "dhan"):
         FEED["source"] = DATA_BROKER
         engine_start("feed_loop", feed_loop)
@@ -10590,12 +10591,25 @@ def paper_option_prices(u, orders):
 
 @app.get("/api/portfolio")
 def api_portfolio(request: Request):
-    return portfolio_data(request.state.user)
+    u = request.state.user
+    d = portfolio_data(u)
+    try:
+        if d["positions"] and not d["errors"]:
+            n = ist_now()
+            if n.weekday() < 5 and 9 * 60 + 10 <= n.hour * 60 + n.minute <= 15 * 60 + 50 and time.time() - PF_LAST.get((u["id"], d["mode"]), 0) > 120:
+                PF_LAST[(u["id"], d["mode"])] = time.time()
+                threading.Thread(target=lambda: pf_snapshot(u, d["mode"]), daemon=True).start()
+    except Exception:
+        pass
+    return d
 
 
-def portfolio_data(u):
+PF_LAST = {}
+
+
+def portfolio_data(u, mode=None):
     """Positions with live profit and loss, and the broker balance. Live mode reads the broker; paper mode is worked out from paper orders."""
-    mode = user_mode(u)[0]
+    mode = mode or user_mode(u)[0]
     pos, funds, errors = [], [], []
     if mode == "live":
         for b in u["brokers"]:
@@ -10662,6 +10676,85 @@ def portfolio_data(u):
     tot = {"realized": round(sum(r["realized"] or 0 for r in pos), 2), "unrealized": round(sum(r["unrealized"] or 0 for r in pos), 2)}
     tot["pnl"] = round(tot["realized"] + tot["unrealized"], 2)
     return {"mode": mode, "positions": pos, "totals": tot, "funds": funds, "errors": errors}
+
+
+PF_KEEP_DAYS = 400   # a year of daily results plus a margin
+
+
+def pf_snapshot(u, mode):
+    """Save today's profit and loss for one person and one mode. Paper and live are kept as separate rows."""
+    day = ist_now().strftime("%Y-%m-%d")
+    d = portfolio_data(u, mode)
+    pos = d["positions"]
+    with ORDER_LOCK:
+        n = sum(1 for o in ORDERS if o.get("user") == u["id"] and o["mode"] == mode and o["status"] == "complete" and o.get("date") == day and not o.get("is_exit"))
+    if not pos and not n:
+        return None
+    if d["errors"] and not pos:
+        return None   # the broker could not be read: keep what was saved earlier
+    t = d["totals"]
+    rows = [{"label": r["label"], "qty": r["qty"], "realized": r["realized"], "unrealized": r["unrealized"], "pnl": r["pnl"]} for r in pos]
+    x("INSERT INTO pf_day(user_id, day, mode, realized, unrealized, pnl, trades, open_pos, data, ts) VALUES(?,?,?,?,?,?,?,?,?,?) "
+      "ON CONFLICT(user_id, day, mode) DO UPDATE SET realized=excluded.realized, unrealized=excluded.unrealized, pnl=excluded.pnl, trades=excluded.trades, open_pos=excluded.open_pos, data=excluded.data, ts=excluded.ts",
+      (u["id"], day, mode, t["realized"], t["unrealized"], t["pnl"], n, sum(1 for r in pos if r["qty"]), json.dumps(rows), ist_now().strftime("%H:%M:%S")))
+    return d
+
+
+def pf_modes(u):
+    """The modes worth saving for this person now: the one they are in, and paper too when paper orders exist today."""
+    day = ist_now().strftime("%Y-%m-%d")
+    modes = [user_mode(u)[0]]
+    if "paper" not in modes:
+        with ORDER_LOCK:
+            if any(o.get("user") == u["id"] and o["mode"] == "paper" and o.get("date") == day for o in ORDERS):
+                modes.append("paper")
+    return modes
+
+
+def pf_loop():
+    """Every 5 minutes on trading days, and once more after the close, save each person's day result."""
+    last_prune = ""
+    while True:
+        time.sleep(300)
+        try:
+            n = ist_now()
+            if n.weekday() >= 5 or not (9 * 60 + 10 <= n.hour * 60 + n.minute <= 15 * 60 + 50):
+                continue
+            for r in q("SELECT id FROM users WHERE active=1"):
+                u = user_by_id(r["id"])
+                if not u:
+                    continue
+                for m in pf_modes(u):
+                    try:
+                        pf_snapshot(u, m)
+                    except Exception as e:
+                        print("pf snapshot:", e, flush=True)
+            day = n.strftime("%Y-%m-%d")
+            if last_prune != day:
+                last_prune = day
+                cut = (n - timedelta(days=PF_KEEP_DAYS)).strftime("%Y-%m-%d")
+                x("DELETE FROM pf_day WHERE day<?", (cut,))
+        except Exception as e:
+            print("pf loop:", e, flush=True)
+
+
+@app.get("/api/pfhistory")
+def api_pfhistory(request: Request, mode: str = "paper", days: int = 30, fmt: str = ""):
+    u = request.state.user
+    mode = "live" if mode == "live" else "paper"
+    days = max(1, min(int(days), PF_KEEP_DAYS))
+    cut = (ist_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    rows = q("SELECT day, realized, unrealized, pnl, trades, open_pos, data FROM pf_day WHERE user_id=? AND mode=? AND day>=? ORDER BY day DESC", (u["id"], mode, cut))
+    out = [{"day": r["day"], "realized": r["realized"], "unrealized": r["unrealized"], "pnl": r["pnl"], "trades": r["trades"], "open": r["open_pos"],
+            "rows": json.loads(r["data"] or "[]")} for r in rows]
+    if fmt == "csv":
+        lines = ["Date,Mode,Realised,Unrealised,Total P&L,Trades,Instrument,Net qty,Instrument P&L"]
+        for r in out:
+            for i in (r["rows"] or [{"label": "", "qty": "", "pnl": ""}]):
+                lines.append(",".join(str(v) for v in (r["day"], mode, r["realized"], r["unrealized"], r["pnl"], r["trades"], '"' + str(i["label"]).replace('"', "") + '"', i["qty"], i["pnl"])))
+        return Response("\n".join(lines), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=portfolio_{mode}_daily.csv"})
+    tot = round(sum(r["pnl"] for r in out), 2)
+    return {"mode": mode, "days": out, "total": tot, "up": sum(1 for r in out if r["pnl"] > 0), "down": sum(1 for r in out if r["pnl"] < 0)}
 
 
 # ── Kill switch: stops new orders for the rest of the day, by hand, by a daily loss limit, or for everyone (admin). Exits stay open. ──
@@ -13453,7 +13546,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div id="apTabs" class="botrow" role="tablist" aria-label="Autopilots" style="margin-bottom:10px;gap:8px"></div>
 <div id="botHost"></div>
 </section>
-<div id="perfBar" class="botrow" style="margin-bottom:10px;gap:8px" hidden><button class="btn" data-pf="journal">Journal</button> <button class="btn" data-pf="history">History</button> <button class="btn" data-pf="backtest">Backtest</button></div>
+<div id="perfBar" class="botrow" style="margin-bottom:10px;gap:8px" hidden><button class="btn" data-pf="journal">Kill switch</button> <button class="btn" data-pf="history">History</button> <button class="btn" data-pf="backtest">Backtest</button></div>
 <section id="view-history" hidden>
 <div class="hbar">
  <input id="hSym" placeholder="Search symbol" aria-label="Search symbol">
@@ -13536,20 +13629,6 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <button class="btn" id="kzTrip" style="background:var(--sell);color:#fff">Stop trading for today</button>
   <input id="kzPin" type="password" placeholder="Order PIN" size="8" autocomplete="off" hidden><button class="btn go" id="kzReset" hidden>Resume trading</button></div>
  <div class="sub" id="kzMsg" style="margin-top:6px"></div></div>
-<div class="botrow" style="margin:12px 0 8px;gap:10px;flex-wrap:wrap"><label>Period <select id="jPeriod"><option value="today">Today</option><option value="7d">7 days</option><option value="30d" selected>30 days</option><option value="90d">90 days</option><option value="all">All</option></select></label>
- <label>Trades <select id="jMode"><option value="all">All</option><option value="paper">Paper</option><option value="live">Live</option><option value="hand">By hand</option></select></label></div>
-<div class="hkpi" id="jKpi"></div>
-<div class="card"><h3>Result over time <span class="sub">running total, trade by trade</span></h3><div id="jCurve"></div></div>
-<div id="jGroups" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:12px;margin:12px 0"></div>
-<h3 style="margin:14px 0 6px">Trades <span class="sub" id="jCount"></span> <button class="mini" id="jClear" title="Remove every trade, note and tag from this journal">Clear journal</button></h3>
-<div class="wrap"><table id="jTable"></table></div>
-<datalist id="jTags"><option>followed plan</option><option>chased</option><option>early exit</option><option>held too long</option><option>moved stop</option><option>revenge trade</option><option>good patience</option></datalist>
-<div class="card" style="margin-top:14px"><h3>Add a trade made elsewhere</h3>
- <div class="sub">For a trade this dashboard could not see, such as shares bought here and sold in your broker app. Charges are not included in any figure here.</div>
- <div class="botrow" style="flex-wrap:wrap;gap:8px;margin-top:8px"><label>Date <input id="jaDay" type="date"></label><label>Instrument <input id="jaLabel" size="16" placeholder="BHEL"></label>
-  <label>Side <select id="jaDir"><option>LONG</option><option>SHORT</option></select></label><label>Quantity <input id="jaQty" size="6" inputmode="numeric"></label>
-  <label>Entry <input id="jaIn" size="8" inputmode="decimal"></label><label>Exit <input id="jaOut" size="8" inputmode="decimal"></label><label>Note <input id="jaNote" size="22"></label><button class="btn go" id="jaAdd">Add</button></div>
- <div class="sub" id="jaMsg"></div></div>
 </section>
 <section id="view-levels" hidden>
 <div class="note" id="lvNote" style="margin:0 0 10px">Stocks at a turning point: near a 52 week high or low, through last month's high or low, or a recent signal with one of those levels behind it.</div>
@@ -13599,6 +13678,13 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <h3 style="margin:18px 0 6px">Orders today</h3>
 <div class="note" id="ordNote" style="margin:0 0 10px">Orders placed from this dashboard today.</div>
 <div class="wrap"><table id="ordTable"></table></div>
+<h3 style="margin:18px 0 6px">Daily history</h3>
+<div class="botrow" style="margin:0 0 8px;gap:10px;flex-wrap:wrap"><label>Account <select id="phMode"><option value="paper">Paper</option><option value="live">Live</option></select></label>
+ <label>Period <select id="phDays"><option value="30">30 days</option><option value="90">90 days</option><option value="180">6 months</option><option value="365" selected>1 year</option></select></label>
+ <button class="mini" id="phCsv">Download CSV</button></div>
+<div class="hkpi" id="phKpi"></div>
+<div class="note" id="phNote" style="margin:0 0 10px"></div>
+<div class="wrap"><table id="phTable"></table></div>
 <div style="margin-top:12px"><button class="mini" id="chk">Check broker connection</button> <span class="sub" id="chkMsg"></span></div>
 </section>
 <section id="view-account" hidden>
@@ -14143,7 +14229,7 @@ function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m
  ["stocks","charts","commodities","autopilot","levels","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
  if(m!=="levels")clearTimeout(btstTimer);
  if(m==="levels")lvLoad();else clearTimeout(lvTimer);
- if(m==="journal"){kzLoad();jLoad()}
+ if(m==="journal"){kzLoad()}
  if(m==="admin")akLoad();
  if(m==="charts")cwShow();
  if(m==="commodities"){cmPaint();cmLoad()}else clearTimeout(cmTimer);
@@ -14920,7 +15006,7 @@ $("otable").onclick=e=>{const kb=e.target.closest(".kb");if(kb&&lastChain){if(mo
 $("chk").onclick=async()=>{$("chkMsg").textContent="Checking…";const bs=(tradeInfo.brokers||[]).length?tradeInfo.brokers:[""];const out=[];
  try{for(const b of bs){out.push((await (await api("/api/trading/check?which="+b)).json()).message)}$("chkMsg").textContent=out.join(" ")}catch(e){$("chkMsg").textContent="Cannot reach the server."}};
 const cancelable=new Set(["open","trigger pending","open pending","validation pending","put order req received","modified","after market order req received"]);
-async function loadOrders(){try{renderOrders(await (await api("/api/orders")).json())}catch(e){}loadPortfolio()}
+async function loadOrders(){try{renderOrders(await (await api("/api/orders")).json())}catch(e){}loadPortfolio();if(Date.now()-phLast>60000){phLast=Date.now();phLoad()}}
 const pnlCls=v=>v>0?"pnlup":v<0?"pnldn":"";const money=v=>(v<0?"-":v>0?"+":"")+"₹"+Math.abs(v).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
 async function loadPortfolio(){try{const d=await (await api("/api/portfolio")).json(),t=d.totals;
  const bal=(d.funds||[]).map(f=>`<div><span class="l">${esc(f.broker)} balance</span><span class="v">${f.balance==null?"–":"₹"+Number(f.balance).toLocaleString("en-IN",{maximumFractionDigits:0})}</span></div>`).join("");
@@ -15010,27 +15096,17 @@ async function akLoad(){try{const d=await (await api("/api/admin/kill")).json();
 $("akTrip").onclick=async()=>{await post("/api/admin/kill",{action:"trip_all"});akLoad();killPoll()};
 $("akReset").onclick=async()=>{await post("/api/admin/kill",{action:"reset_all"});akLoad();killPoll()};
 $("akNote").onclick=async e=>{const b=e.target.closest("[data-aku]");if(b){await post("/api/admin/kill",{action:"reset_user",user_id:+b.dataset.aku});akLoad()}};
-// ── journal ──
-async function jLoad(){try{const d=await (await api(`/api/journal?period=${$("jPeriod").value}&mode=${$("jMode").value}`)).json();if(d.error)throw new Error(d.error);jPaint(d)}catch(e){const m=document.getElementById("jCurve");if(m)m.innerHTML=`<div class="sub">The journal could not load (${esc(String(e.message||e))}). Reload the page; if it stays, tell the administrator.</div>`}}
+// ── daily portfolio history ──
 const jm=v=>v==null?"–":(v<0?"−":"")+"₹"+Math.abs(v).toLocaleString("en-IN",{maximumFractionDigits:2});
-function jPaint(d){const s=d.stats||{n:0},T=d.trades||[];
- $("jKpi").innerHTML=s.n?[["Net result",jm(s.total),s.n+" trades",s.total],["Win rate",s.win_pct+"%",`avg win ${jm(s.avg_win)}, avg loss ${jm(s.avg_loss)}`],["Profit factor",s.pf==null?"–":s.pf,s.pf==null?"no losing trades":s.pf>=1?"profit is more than loss":"loss is more than profit"],
-  ["Average per trade",jm(s.expect),"expectancy",s.expect],["Best / worst",jm(s.best),"worst "+jm(s.worst)],["Biggest drawdown",jm(s.max_dd),"peak to trough"]].map(k=>`<div><span class="l">${k[0]}</span><span class="v ${k[3]==null?"":pnlCls(k[3])}">${k[1]}</span><span class="s">${k[2]}</span></div>`).join(""):"";
- const c=s.curve||[];
- if(c.length>1){const mn=Math.min(0,...c),mx=Math.max(0,...c),W=640,H=130,sy=v=>H-8-(v-mn)/((mx-mn)||1)*(H-16),sx=i=>8+i/(c.length-1)*(W-16),last=c[c.length-1];
-  $("jCurve").innerHTML=`<svg viewBox="0 0 ${W} ${H}" style="width:100%;height:150px" role="img" aria-label="Running result"><line x1="8" x2="${W-8}" y1="${sy(0)}" y2="${sy(0)}" stroke="currentColor" opacity=".25" stroke-dasharray="4 4"/><polyline fill="none" stroke="${last>=0?"var(--buy)":"var(--sell)"}" stroke-width="2.5" stroke-linejoin="round" points="${c.map((v,i)=>sx(i)+","+sy(v)).join(" ")}"/></svg><div class="sub">From ${jm(c[0])} after the first trade to ${jm(last)} after ${c.length}.</div>`}
- else $("jCurve").innerHTML=`<div class="sub">${s.n?"Needs at least two trades to draw.":"No finished trades yet. A trade appears here once it is closed: bought and sold from the order ticket, or closed by the autopilot."}</div>`;
- const gt=(t,a)=>a&&a.length?`<div class="card"><h3>${t}</h3><div class="wrap"><table><thead><tr><th></th><th>Trades</th><th>Win %</th><th>Result</th></tr></thead><tbody>${a.map(r=>`<tr><td>${esc(r.k)}</td><td>${r.n}</td><td>${r.win}%</td><td class="${pnlCls(r.pnl)}">${jm(r.pnl)}</td></tr>`).join("")}</tbody></table></div></div>`:"";
- const OP=d.open||[],opc=OP.length?`<div class="card"><h3>Still open <span class="sub">${OP.length} position${OP.length>1?"s":""}, not in the totals above</span></h3><div class="sub">Profit or loss so far: <b class="${pnlCls(d.open_pnl)}">${jm(d.open_pnl)}</b>${s.n?` · finished trades ${jm(s.total)} · together <b class="${pnlCls(s.total+d.open_pnl)}">${jm(s.total+d.open_pnl)}</b>`:""}</div><div class="wrap"><table><thead><tr><th>Instrument</th><th>Qty</th><th>Avg</th><th>Last</th><th>So far</th></tr></thead><tbody>${OP.map(r=>`<tr><td>${esc(r.label)}</td><td>${r.qty}</td><td>${r.avg==null?"–":r.avg}</td><td>${r.ltp==null?"–":r.ltp}</td><td class="${pnlCls(r.pnl)}">${jm(r.pnl)}</td></tr>`).join("")}</tbody></table></div></div>`:"";
- $("jGroups").innerHTML=opc+(s.n?gt("By source",s.by_source)+gt("By tag",s.by_tag)+gt("By weekday",s.by_day):"");
- $("jCount").textContent=(d.total>T.length?`showing the latest ${T.length} of ${d.total}`:d.total?d.total+" trades":"")+(d.missing?` · ${d.missing} without a recorded price are left out of the totals`:"");
- $("jTable").innerHTML=T.length?`<thead><tr><th>Date</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Result</th><th>Source</th><th>Tag</th><th>Note</th><th></th></tr></thead><tbody>`+T.map(t=>`<tr data-j="${esc(t.id)}"><td>${esc(t.day)}<br><span class="sub">${esc(t.time||"")}</span></td><td><b>${esc(t.label)}</b>${t.mode==="live"?' <span class="tag">Live</span>':""}</td><td>${t.dir}</td><td>${t.qty}</td><td>${t.entry==null?"–":t.entry}</td><td>${t.exit==null?"–":t.exit}</td><td class="${pnlCls(t.pnl)}"><b>${jm(t.pnl)}</b><br><span class="sub">${t.price_missing?"price not recorded":t.pnl_pct==null?"":(t.pnl_pct>0?"+":"")+t.pnl_pct+"%"}</span></td><td>${esc(t.source)}</td><td><input data-jt list="jTags" size="12" maxlength="30" value="${esc(t.tag||"")}"></td><td><input data-jn size="24" maxlength="500" value="${esc(t.note||"")}"></td><td>${t.id.startsWith("h:")?`<button class="btn" data-jd="${esc(t.id)}">Delete</button>`:""}</td></tr>`).join("")+"</tbody>":""}
-$("jTable").onchange=async e=>{const tr=e.target.closest("tr[data-j]");if(!tr)return;await api("/api/journal/note",{method:"PUT",headers:{"Content-Type":"application/json"},body:JSON.stringify({id:tr.dataset.j,tag:tr.querySelector("[data-jt]").value,note:tr.querySelector("[data-jn]").value})})};
-$("jClear").onclick=async()=>{if(!confirm("Clear the whole journal? Every trade, note and tag in it is removed and does not come back. Your orders and the Portfolio are not touched."))return;const r=await (await api("/api/journal/clear",{method:"POST"})).json();if(r.error)alert(r.error);jLoad()};
-$("jTable").onclick=async e=>{const b=e.target.closest("[data-jd]");if(b){await api("/api/journal/"+encodeURIComponent(b.dataset.jd),{method:"DELETE"});jLoad()}};
-$("jPeriod").onchange=$("jMode").onchange=jLoad;
-$("jaAdd").onclick=async()=>{const r=await post("/api/journal/add",{day:$("jaDay").value,label:$("jaLabel").value,dir:$("jaDir").value,qty:$("jaQty").value,entry:$("jaIn").value,exit:$("jaOut").value,note:$("jaNote").value});
- $("jaMsg").textContent=r.error||"Added.";if(!r.error){["jaLabel","jaQty","jaIn","jaOut","jaNote"].forEach(i=>$(i).value="");jLoad()}};
+let phLast=0;
+async function phLoad(){try{const d=await (await api(`/api/pfhistory?mode=${$("phMode").value}&days=${$("phDays").value}`)).json();phPaint(d)}catch(e){}}
+function phPaint(d){const D=d.days||[];
+ const best=D.length?D.reduce((a,r)=>r.pnl>a.pnl?r:a):null,worst=D.length?D.reduce((a,r)=>r.pnl<a.pnl?r:a):null;
+ $("phKpi").innerHTML=D.length?[["Total",jm(d.total),D.length+" day"+(D.length>1?"s":""),d.total],["Winning days",d.up,d.down+" losing"],["Best day",jm(best.pnl),best.day,best.pnl],["Worst day",jm(worst.pnl),worst.day,worst.pnl]].map(k=>`<div><span class="l">${k[0]}</span><span class="v ${k[3]==null?"":pnlCls(k[3])}">${k[1]}</span><span class="s">${esc(String(k[2]))}</span></div>`).join(""):"";
+ $("phTable").innerHTML=D.length?`<thead><tr><th>Date</th><th>Closed</th><th>Open</th><th>Day P&amp;L</th><th>Trades</th><th>Open positions</th><th></th></tr></thead><tbody>`+D.map(r=>`<tr><td>${esc(r.day)}</td><td class="${pnlCls(r.realized)}">${jm(r.realized)}</td><td class="${pnlCls(r.unrealized)}">${jm(r.unrealized)}</td><td class="${pnlCls(r.pnl)}"><b>${jm(r.pnl)}</b></td><td>${r.trades}</td><td>${r.open}</td><td><details><summary class="sub">Instruments</summary>${r.rows.map(i=>`<div class="sub">${esc(i.label)} <span class="${pnlCls(i.pnl)}">${jm(i.pnl)}</span></div>`).join("")}</details></td></tr>`).join("")+"</tbody>":"";
+ $("phNote").textContent=D.length?"Saved while the server runs during market hours, and kept for a year. Paper and Live are separate.":"Nothing saved yet for "+($("phMode").value==="live"?"Live":"Paper")+" in this period. Each trading day is saved automatically from now on."}
+$("phMode").onchange=$("phDays").onchange=phLoad;
+$("phCsv").onclick=()=>{location.href=`/api/pfhistory?mode=${$("phMode").value}&days=${$("phDays").value}&fmt=csv`};
 let lvTimer=null,lvTab="bo",lvData=null,btstN=null;
 const LV_TABS=[["bo","Breakouts (day · week · month · 52 week)"],["pb","Near a breakout (about to break)"],["sl","Signal + level"],["bs","BTST (buy today, sell tomorrow)"]];
 const LV_TXT={hi:["52 week high","Below the high"],lo:["52 week low","Above the low"],up:["Last month's high","Above it"],dn:["Last month's low","Below it"],sl:["Why it is listed","Signal"]};

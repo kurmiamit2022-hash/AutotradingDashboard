@@ -308,3 +308,9 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Portfolio matches the futures autopilot (build 2026-12-03j)
 - In Paper mode, a futures autopilot trade that is closed is now always netted off in Portfolio, even if its closing order is missing from today's order list. Before, the autopilot could show a trade as closed while Portfolio still listed it as open.
+
+## Daily portfolio history (2026-12-04a)
+- The Journal screen is removed. The Kill switch stays, under Performance > Kill switch.
+- Portfolio has a new Daily history section: one row per trading day with closed profit, open profit, day total, trades and a per-instrument breakdown, plus a CSV download.
+- Paper and Live are saved separately (pick the account in the section). Each day is saved every 5 minutes while the server runs between 9:10 and 15:50 on weekdays, and whenever the Portfolio page is open. Rows are kept 400 days.
+- Days before this build are not backfilled. Live days are saved only while the account is in Live mode and the broker can be read.
