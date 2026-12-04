@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2785,6 +2785,11 @@ DHAN_STATUS = {"TRADED": "complete", "PENDING": "open", "TRANSIT": "open pending
                "REJECTED": "rejected", "CANCELLED": "cancelled", "EXPIRED": "expired"}
 
 
+ANGEL_READS_VIA_PROXY = os.getenv("ANGEL_READS_VIA_PROXY", "0") == "1"   # 1 sends every Angel One call through the proxy, as before
+_ANGEL_FALLBACK = {"on": False}   # set when Angel One refuses a direct read because of the address: reads then use the proxy again
+_IP_WORDS = re.compile(r"\bip\b|static|whitelist|not allowed|ip address", re.I)
+
+
 class AngelAccount:
     """One person's Angel One session. Reads retry once; order writes are never retried, so an order cannot be sent twice."""
 
@@ -2810,14 +2815,30 @@ class AngelAccount:
             raise RuntimeError("Angel One login failed: " + str((res or {}).get("message", "no response")))
         self.obj = obj
 
+    def _route(self, via_proxy):
+        """Which way the next call leaves: through the fixed-IP proxy (orders, login) or straight out (reads)."""
+        if ORDER_PROXY and self.obj is not None:
+            self.obj.proxies = {"http": ORDER_PROXY, "https": ORDER_PROXY} if via_proxy else {}
+
     def _read(self, fn, *a):
         with self.lock:
             for i in (1, 2):
+                direct = bool(ORDER_PROXY) and not ANGEL_READS_VIA_PROXY and not _ANGEL_FALLBACK["on"]
                 try:
                     if self.obj is None:
                         self._login()
-                    return getattr(self.obj, fn)(*a)
-                except Exception:
+                    self._route(not direct)
+                    res = getattr(self.obj, fn)(*a)
+                    if direct and isinstance(res, dict) and res.get("status") is False and _IP_WORDS.search(str(res.get("message") or "")):
+                        _ANGEL_FALLBACK["on"] = True   # Angel One wants the registered address on reads too: use the proxy from now on
+                        print("angel: a direct read was refused over the address; reads now use the proxy", flush=True)
+                        self._route(True)
+                        res = getattr(self.obj, fn)(*a)
+                    return res
+                except Exception as e:
+                    if direct and _IP_WORDS.search(str(e)):
+                        _ANGEL_FALLBACK["on"] = True
+                        print("angel: a direct read was refused over the address; reads now use the proxy", flush=True)
                     self.obj = None
                     if i == 2:
                         raise
@@ -2826,6 +2847,7 @@ class AngelAccount:
         with self.lock:
             if self.obj is None:
                 self._login()
+            self._route(True)   # orders always leave through the fixed-IP proxy
             fn = next((getattr(self.obj, n) for n in names if hasattr(self.obj, n)), None)
             if fn is None:
                 raise RuntimeError("Installed SmartApi library has no " + names[-1])

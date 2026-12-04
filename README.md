@@ -329,3 +329,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - During the trial nothing is due. When it ends, a person keeps only the views the admin saved for them in Billing (admin); with none saved they have Performance, Portfolio, Billing and Account only. Set each person's plan before their trial ends.
 - Billing (admin) has a Trial column: enter a number of days from today and press Set (0 ends the trial today). "Expected" leaves out people still on trial. Billing (person) shows the trial end date and the monthly price after it.
 - The trial is not tied to a broker or device. Changing a person's trial days only affects that person.
+
+## Angel One through the proxy: orders only (2026-12-04e)
+- With a proxy set, Angel One login and order calls (place, change, cancel) go through it. Reading calls (positions, funds, order status, prices) now go straight out, so they no longer use up proxy requests. Dhan already worked this way.
+- If Angel One refuses a direct read because of the address, the server logs "angel: a direct read was refused over the address", then sends reads through the proxy again until it restarts. Nothing is lost; those reads just count against the proxy.
+- `ANGEL_READS_VIA_PROXY=1` in Render → Environment puts everything back through the proxy, as before.
