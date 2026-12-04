@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04e"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04h"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4142,7 +4142,7 @@ def cont_window_open():
 AUTO_MOVE_MIN = float(os.getenv("AUTO_MOVE_MIN", "1.8"))   # the scanner autopilot only trades stocks whose move today (up or down) is between these percentages
 AUTO_MOVE_MAX = float(os.getenv("AUTO_MOVE_MAX", "3.6"))
 AUTO_MOM = os.getenv("AUTO_MOM", "1") != "0"   # extra OR entry for the stock autopilot: a big mover early in the day, with no indicator signal needed
-AUTO_MOM_END = os.getenv("AUTO_MOM_END", "10:00")   # such entries are only taken before this time
+AUTO_MOM_END = os.getenv("AUTO_MOM_END", "10:30")   # such entries are only taken before this time
 AUTO_MOM_PCT = float(os.getenv("AUTO_MOM_PCT", "1.8"))   # a stock must have moved at least this percent either way ...
 AUTO_MOM_MAX = float(os.getenv("AUTO_MOM_MAX", "3.6"))   # ... and not more than this (a stock that has run further is not chased)
 AUTO_MOM_TOP = int(os.getenv("AUTO_MOM_TOP", "2"))   # sectors traded WITH the NIFTY trend: the best ones while NIFTY is up, the worst ones while it is down
@@ -4284,6 +4284,93 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
     return out
 
 
+MS_A_END = os.getenv("MS_A_END", "14:00")        # the trend list runs from AUTO_MOM_END to here, the reversal list from here to MS_B_END
+MS_B_END = os.getenv("MS_B_END", "15:15")
+MS_A_MOVE = float(os.getenv("MS_A_MOVE", "1.8"))   # trend list: the stock must have moved between these percentages the way of the signal
+MS_A_MAX = float(os.getenv("MS_A_MAX", "3.5"))
+MS_B_MIN = float(os.getenv("MS_B_MIN", "1.0"))     # reversal list: the stock must have moved between these percentages the way of the signal
+MS_B_MAX = float(os.getenv("MS_B_MAX", "3.0"))
+MS_REV_PCT = float(os.getenv("MS_REV_PCT", "0.4"))  # NIFTY counts as reversing once it is this far off its day low (when the low came after the high) or off its day high (when the high came after the low)
+MS_REV_BOTH = os.getenv("MS_REV_BOTH", "0") == "1"  # 1 lists reversal trades on both sides whenever NIFTY is reversing
+MS_TYPES = ("trend", "reversal")
+
+
+def ms_nifty_reversal():
+    """(side, text) from today's own NIFTY candles, with no comparison to yesterday. BUY when NIFTY fell to a day low that came after its day high and is now at least MS_REV_PCT up from that low;
+    SELL when it rose to a day high that came after its day low and is now at least MS_REV_PCT down from it. (None, text) otherwise."""
+    st = mkt_state()
+    if st is None or not st.get("px"):
+        return None, "NIFTY is not available"
+    px, hi, lo, cur = st["px"], st["hi"], st["lo"], st.get("cur")
+    up = (px - lo) / px * 100
+    dn = (hi - px) / px * 100
+    t_hi = t_lo = None
+    try:
+        if cur is not None and len(cur):
+            t_hi, t_lo = cur["High"].idxmax(), cur["Low"].idxmin()
+    except Exception:
+        pass
+    low_last = t_hi is None or t_lo is None or t_lo > t_hi    # the low came after the high: the day was falling
+    high_last = t_hi is None or t_lo is None or t_hi > t_lo
+    if low_last and up >= MS_REV_PCT and up >= dn:
+        return "BUY", f"NIFTY is {up:.2f}% up from today's low"
+    if high_last and dn >= MS_REV_PCT and dn > up:
+        return "SELL", f"NIFTY is {dn:.2f}% down from today's high"
+    return None, f"NIFTY is not reversing (up from low {up:.2f}%, off high {dn:.2f}%)"
+
+
+def ms_candidates(u, rows, today, no):
+    """Trades for the manual list only; the autopilot never enters them.
+    Trend, from AUTO_MOM_END to MS_A_END: NIFTY negative lists SELL signals on the 5 minute chart for stocks down MS_A_MOVE to MS_A_MAX; NIFTY positive the BUY signals on stocks up that much.
+    Reversal, from MS_A_END to MS_B_END: with NIFTY reversing, the 5 minute BUY signals on stocks up MS_B_MIN to MS_B_MAX, or the SELL signals on stocks down that much."""
+    out = []
+    hm = ist_now().strftime("%H:%M")
+    if not rows or hm < AUTO_MOM_END or hm >= MS_B_END:
+        return out
+    trend = hm < MS_A_END
+    if trend:
+        nside, nchg = nifty_sentiment()
+        if nside is None:
+            no("trend", "NIFTY is flat or not available")
+            return out
+        allowed, head = {nside}, f"NIFTY {nchg:+.2f}%"
+    else:
+        rside, rtxt = ms_nifty_reversal()
+        if rside is None:
+            no("reversal", rtxt)
+            return out
+        allowed, head = ({"BUY", "SELL"} if MS_REV_BOTH else {rside}), rtxt
+    for r in rows:
+        sym, side, sig = r["symbol"], r.get("side"), r.get("signal") or "–"
+        m = r.get("ltp_chg", r.get("chg"))
+        if sig == "–" or side not in allowed or m is None or not r.get("entry") or not r.get("sl") or r.get("signal_date") != today:
+            continue
+        if trend and not ((side == "BUY" and MS_A_MOVE <= m <= MS_A_MAX) or (side == "SELL" and -MS_A_MAX <= m <= -MS_A_MOVE)):
+            continue
+        if not trend and not ((side == "BUY" and MS_B_MIN <= m <= MS_B_MAX) or (side == "SELL" and -MS_B_MAX <= m <= -MS_B_MIN)):
+            continue
+        px = float(r.get("ltp") or r["close"])
+        lv = {k: r.get(k) for k in ("sl", "tp1", "tp2", "tp3", "tp4")}
+        passed = None
+        if r.get("sl_hit"):
+            passed = "the stop was hit"
+        elif r.get("hits"):
+            passed = f"already reached T{r['hits']}"
+        elif (side == "BUY" and not (lv["sl"] < px < lv["tp1"])) or (side == "SELL" and not (lv["tp1"] < px < lv["sl"])):
+            passed = "the price is already past T1 or the stop"
+        skey = f"ms 5m {r.get('signal_time')} {side}"
+        key = (u["id"], "scanner", sym, "ms", today, side)
+        with ORDER_LOCK:
+            done = any(o.get("user") == u["id"] and o.get("bot") and o["symbol"] == sym and o.get("date") == today and o.get("bot_sigkey") == skey for o in ORDERS)
+        cf = r.get("conf") or {}
+        out.append({"symbol": sym, "side": side, "px": px, "levels": lv, "tf": "5m", "etype": "trend" if trend else "reversal", "grade": cf.get("g"), "score": cf.get("s"),
+                    "dist": 0.0, "key": key, "sigkey": skey, "taken": bool(done), "time": r.get("signal_time"), "status": "taken" if done else "passed" if passed else "open",
+                    "reason": passed, "chg": round(m, 2), "sector": r.get("sector") or sector_of(sym),
+                    "note": f"{'trend' if trend else 'reversal'} trade, {head}, stock {m:+.2f}%"})
+    out.sort(key=lambda c: -abs(c["chg"]))
+    return out
+
+
 def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=False):
     """Signals that qualify right now, fresh ones first and then by grade and closeness to the trend line. `why` collects the reason a live signal was left out.
     With day=True (the list for manual trading) every signal from today that fits the rules is returned, with a status: taken, open or passed."""
@@ -4399,6 +4486,12 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
         out += sorted(extra, key=lambda c: c["mom"], reverse=True)   # a signal entry always comes first; then the movers whose own move agrees with NIFTY, biggest first
     except Exception as e:
         no("momentum", f"could not be checked ({type(e).__name__})")
+    if kind == "scanner" and (manual or day):   # these two lists are for trading by hand: the autopilot never enters them
+        try:
+            have = {(c["symbol"], c["side"]) for c in out}
+            out += [c for c in ms_candidates(u, tfrows.get("5m"), today, no) if (c["symbol"], c["side"]) not in have]
+        except Exception as e:
+            no("manual lists", f"could not be checked ({type(e).__name__})")
     if day:   # the list for manual trading follows the same delta rule as the autopilot, so a signal that would not be entered shows as passed
         for c in out:
             if c.get("status") == "open":
@@ -4406,6 +4499,8 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
                 if not ok_e:
                     c["status"], c["reason"] = "passed", "event: " + why_e.split(": ", 1)[-1]
                     continue
+                if c.get("etype") in MS_TYPES:
+                    continue   # the two manual lists are not held back by the autopilot's market and delta rules
                 ok_m, why_m = mkt_gate(u["id"], c["side"], c["symbol"])
                 if not ok_m:
                     c["status"], c["reason"] = "passed", "market: " + why_m.split(": ", 1)[-1]
@@ -12361,7 +12456,7 @@ def manual_signals(u, kind, old=False):
         if mvs and mvs[0] is not None:
             row["chg"] = round(float(mvs[0]), 2)
         row["sector"] = (mvs[1] if mvs and mvs[1] else None) or row.get("sector") or sector_of(row["symbol"])
-    show = [r for r in rows.values() if old or r.get("type") == "momentum" or r.get("taken") or kind in BOT_INDEX or AUTO_OLD_RULES or not AUTO_MOM]
+    show = [r for r in rows.values() if old or r.get("type") in ("momentum",) + MS_TYPES or r.get("taken") or kind in BOT_INDEX or AUTO_OLD_RULES or not AUTO_MOM]
     out = sorted(show, key=lambda r: (0 if r.get("pos") else 1 + MANUAL_ORDER.get(r["status"], 9), -r["ts"]))   # trades that are still open come first
     MANUAL_SIG[k] = (time.time(), out)
     return out
@@ -14717,7 +14812,7 @@ function sigPaint(p){window.sigP=p;const d=window.botD[p]||{},all=d.signals||[],
  if(col){const f=col[2];sg=[...sg].sort((a,b)=>{const x=f(a),y=f(b);if(x==null&&y==null)return 0;if(x==null)return 1;if(y==null)return -1;return (typeof x==="string"?x.localeCompare(y):x-y)*so.d})}
  const pc=v=>v==null?"–":`<span class="${v>0?"up":v<0?"dn":""}">${v>0?"+":""}${(+v).toFixed(2)}%</span>`;
  const th=SIG_COLS.map(([k,n])=>k?`<th data-sk="${k}" class="sortable" aria-sort="${so&&so.k===k?(so.d>0?"ascending":"descending"):"none"}" style="cursor:pointer" title="Click to sort">${n}${so&&so.k===k?(so.d>0?" ▲":" ▼"):""}</th>`:"<th></th>").join("");
- $(p+"Sig").innerHTML=sg.length?`<thead><tr>${th}</tr></thead><tbody>`+sg.map(x=>`<tr class="${x.status==="passed"||x.status==="earlier"||(x.status==="taken"&&!x.pos)?"past":""}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td>${pc(x.chg)}</td><td>${x.grade?`<span class="cg cg${x.grade}">${x.grade}</span>`:"–"}</td><td class="act"><button class="mini" data-ap="chart" data-s="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button> <button class="mini" data-ap="ochart" data-s="${esc(x.symbol)}" data-r="${x.right}" data-tf="${x.tf}">Option chart</button> <button class="mini go" data-ap="trade" data-s="${esc(x.symbol)}" data-r="${x.right}" data-tf="${x.tf}">Trade ${x.right}</button></td><td>${x.status==="open"||x.pos?"<b>"+sigStat(x)+"</b>":sigStat(x)}</td><td>${x.type==="fresh"?"Fresh "+esc(x.time||""):x.type==="momentum"?"Early mover "+esc(x.time||""):"Continuation"}</td><td>${x.px}</td><td>${x.sl}</td><td>${x.t1}</td><td>${x.t2}</td><td>${x.t3}</td><td>${x.t4}</td><td class="sub" style="min-width:220px">${esc(sigRemark(x))}</td></tr>`).join("")+"</tbody>":`<tbody><tr><td class="sub">${all.length?"No signal in this sector.":"No signals yet today."}</td></tr></tbody>`}
+ $(p+"Sig").innerHTML=sg.length?`<thead><tr>${th}</tr></thead><tbody>`+sg.map(x=>`<tr class="${x.status==="passed"||x.status==="earlier"||(x.status==="taken"&&!x.pos)?"past":""}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td>${pc(x.chg)}</td><td>${x.grade?`<span class="cg cg${x.grade}">${x.grade}</span>`:"–"}</td><td class="act"><button class="mini" data-ap="chart" data-s="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button> <button class="mini" data-ap="ochart" data-s="${esc(x.symbol)}" data-r="${x.right}" data-tf="${x.tf}">Option chart</button> <button class="mini go" data-ap="trade" data-s="${esc(x.symbol)}" data-r="${x.right}" data-tf="${x.tf}">Trade ${x.right}</button></td><td>${x.status==="open"||x.pos?"<b>"+sigStat(x)+"</b>":sigStat(x)}</td><td>${x.type==="fresh"?"Fresh "+esc(x.time||""):x.type==="momentum"?"Early mover "+esc(x.time||""):x.type==="trend"?"Trend trade "+esc(x.time||""):x.type==="reversal"?"Reversal "+esc(x.time||""):"Continuation"}</td><td>${x.px}</td><td>${x.sl}</td><td>${x.t1}</td><td>${x.t2}</td><td>${x.t3}</td><td>${x.t4}</td><td class="sub" style="min-width:220px">${esc(sigRemark(x))}</td></tr>`).join("")+"</tbody>":`<tbody><tr><td class="sub">${all.length?"No signal in this sector.":"No signals yet today."}</td></tr></tbody>`}
 window.botD={};
 function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
  <div class="ixrow"><b>${k==="swing"?"Autopilot 4: Futures swing":"Autopilot 5: Intraday stocks"}</b><span class="sub" id="${p}State"></span></div>
@@ -14916,7 +15011,7 @@ function rpByTf(r){const o={};for(const t of r.trades){const k=o[t.tf]=o[t.tf]||
 function rpShow(p,r){window.rpLast=window.rpLast||{};window.rpLast[p]=r;const cap=Math.max(1000,+$(p+"RCap").value||100000),fee=+$(p+"RFee").value||0,sim=rpSim(r,cap,fee),sc=sim.c,sf=sim.f,pc=(sc.end/cap-1)*100,when=r.mode==="range"?"by the end of the month":"by the end of the day";
  const money=`<div class="rpcap"><div class="rpbig"><span class="sub">Starting with ${rpInr(cap)}, buying the at-the-money call (CE) or put (PE), sharing the account between trades that are open at the same time (the whole account when only one is open), exiting at the stop-loss or target the system sets${fee?`, less ${fee}% charges and slippage per trade`:""}</span><div>${rpInr(cap)} → <b class="${sc.end>=cap?"up":"dn"}">${rpInr(sc.end)}</b> <span class="${pc>=0?"up":"dn"}">${pc>=0?"+":""}${pc.toFixed(1)}%</span> <span class="sub">${when}</span></div></div>
   <div class="sub">Profit ${rpInr(sc.end-cap)} · biggest fall from a peak ${rpInr(-sc.dd)} (${sc.ddp.toFixed(1)}%) · without compounding (${rpInr(cap)} shared out each time): ${rpInr(sf.end)} (${((sf.end/cap-1)*100).toFixed(1)}%)</div></div>`;
- const s=r.summary,rg=r.mode==="range",R=x=>`<span class="${x>0?"up":x<0?"dn":""}">${x>0?"+":""}${x}R</span>`,why=t=>t==="fresh"?"Fresh":t==="momentum"?"Early mover":"Continuation",pill=(sd,rt)=>`<span class="pill ${sd}">${rt==="CE"?"CALL (CE)":"PUT (PE)"}</span>`,cb=(x)=>`<button class="mini" data-rc="${esc(x.symbol)}|${x.tf}|${x.ts}">Chart</button>`;
+ const s=r.summary,rg=r.mode==="range",R=x=>`<span class="${x>0?"up":x<0?"dn":""}">${x>0?"+":""}${x}R</span>`,why=t=>t==="fresh"?"Fresh":t==="momentum"?"Early mover":t==="trend"?"Trend trade":t==="reversal"?"Reversal":"Continuation",pill=(sd,rt)=>`<span class="pill ${sd}">${rt==="CE"?"CALL (CE)":"PUT (PE)"}</span>`,cb=(x)=>`<button class="mini" data-rc="${esc(x.symbol)}|${x.tf}|${x.ts}">Chart</button>`;
  const dy=x=>rg?`<td>${x.day.slice(5)}</td>`:"",dh=rg?"<th>Day</th>":"";
  const tr=r.trades.length?`<div class="wrap rpscroll"><table><thead><tr>${dh}<th>Stock</th><th>Buy</th><th>Chart</th><th>In</th><th>Price</th><th>Stop</th><th>T1</th><th>T4</th><th>Out</th><th>Price</th><th>Result</th><th>Targets</th><th>Stock moved</th><th>Option bought</th><th>Option sold</th><th>Option P&amp;L</th><th>R</th><th></th></tr></thead><tbody>`+r.trades.map(t=>`<tr>${dy(t)}<td><b>${esc(t.symbol)}</b></td><td>${pill(t.side,t.right)}</td><td>${t.tf==="5m"?"5 min":"15 min"}</td><td>${t.entered}</td><td>${t.entry}</td><td>${t.sl}</td><td>${t.t1}</td><td>${t.t4}</td><td>${t.exit_at}</td><td>${t.exit}</td><td>${esc(t.reason)}</td><td>${t.targets}</td><td class="${t.pct>=0?"up":"dn"}">${t.pct>0?"+":""}${t.pct}%</td>${t.opt_pct==null?"<td>–</td><td>–</td><td>–</td>":`<td>${t.opt_in}</td><td>${t.opt_out}</td><td class="${t.opt_pct>=0?"up":"dn"}">${t.opt_pct>0?"+":""}${t.opt_pct}%</td>`}<td>${R(t.r)}</td><td>${cb(t)}</td></tr>`).join("")+"</tbody></table></div>":`<div class="sub">The rules would not have taken any trade on ${esc(r.day)}.</div>`;
  const shown=r.signals.slice(0,300),tot=r.signals_total||r.signals.length;
@@ -15535,7 +15630,7 @@ async function loadHistAp(){
   const m=v=>v==null?"–":`<span class="${v>=0?"up":"dn"}">${v>=0?"+":"-"}₹${Math.abs(Math.round(v)).toLocaleString("en-IN")}</span>`,t=(id,h,rows,f,empty)=>{$(id).className="gt";$(id).innerHTML=rows.length?`<thead><tr>${h.map(x=>`<th>${x}</th>`).join("")}</tr></thead><tbody>${rows.map(f).join("")}</tbody>`:`<tbody><tr><td class="empty" style="text-align:left">${empty}</td></tr></tbody>`};
   t("hApType",["Autopilot","Trades","Win rate","P&amp;L"],d.by_type,r=>`<tr><td><b>${esc(r.key)}</b></td><td>${r.n}</td><td>${r.win_rate}%</td><td>${m(r.pnl)}</td></tr>`,"No closed Autopilot trades yet.");
   t("hApDay",["Day","Trades","Win rate","P&amp;L"],d.by_day.slice(0,15),r=>`<tr><td>${esc(r.key)}</td><td>${r.n}</td><td>${r.win_rate}%</td><td>${m(r.pnl)}</td></tr>`,"Nothing to show yet.");
-  const nm={momentum:"Early mover",fresh:"Fresh signal",continuation:"Continuation",signal:"Signal"};
+  const nm={trend:"Trend trade",reversal:"Reversal",momentum:"Early mover",fresh:"Fresh signal",continuation:"Continuation",signal:"Signal"};
   t("hApList",["Day","Time","Instrument","Autopilot","Mode","In","Out","P&amp;L","How it ended"],d.trades,r=>`<tr><td>${esc(r.date||"")}</td><td>${esc(r.time||"")}</td><td><b>${esc(r.label||"")}</b></td><td>${esc(r.bot_name||"")}${r.etype==="momentum"?' <span class="sub">early mover</span>':""}</td><td>${esc(r.mode||"")}</td><td>${r.entry==null?"–":(+r.entry).toFixed(2)}</td><td>${r.exit==null?"–":(+r.exit).toFixed(2)}</td><td>${m(r.pnl)}</td><td class="sub">${esc(r.state==="open"?"still open":(r.reason||r.state||""))}</td></tr>`,"No Autopilot trades yet.");
   $("hApMore").textContent=d.total>d.trades.length?`Showing the latest ${d.trades.length} of ${d.total}.`:""}catch(e){}}
 async function loadHistory(){clearTimeout(hTimer);const my=++hReq;loadHistAp();

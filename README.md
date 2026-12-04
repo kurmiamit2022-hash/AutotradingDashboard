@@ -334,3 +334,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - With a proxy set, Angel One login and order calls (place, change, cancel) go through it. Reading calls (positions, funds, order status, prices) now go straight out, so they no longer use up proxy requests. Dhan already worked this way.
 - If Angel One refuses a direct read because of the address, the server logs "angel: a direct read was refused over the address", then sends reads through the proxy again until it restarts. Nothing is lost; those reads just count against the proxy.
 - `ANGEL_READS_VIA_PROXY=1` in Render → Environment puts everything back through the proxy, as before.
+
+## Early movers until 10:30, then two manual lists (2026-12-04f)
+- The F&O stock autopilot's early-mover entries now stop at 10:30 (`AUTO_MOM_END`, was 10:00).
+- Two lists for trading by hand are added to the F&O stocks signal list on the Autopilot page. The autopilot never enters them; use the Trade button.
+  - Trend trade, 10:30 to 2:00 pm (`AUTO_MOM_END` to `MS_A_END`): NIFTY negative lists the 5 minute SELL signals on stocks down between 1.8% and 3.5% today (`MS_A_MOVE`, `MS_A_MAX`); NIFTY positive lists the BUY signals on stocks up between 1.8% and 3.5%. NIFTY flat lists nothing.
+  - Reversal, 2:00 to 3:15 pm (`MS_A_END` to `MS_B_END`): with NIFTY reversing, the 5 minute BUY signals on stocks up between 1% and 3% (`MS_B_MIN`, `MS_B_MAX`), or the SELL signals on stocks down between 1% and 3%. NIFTY reversing is judged from today's own candles only, with no comparison to yesterday: its day low came after its day high and it is now at least 0.4% up from that low (BUY side), or its day high came after its day low and it is now at least 0.4% down from that high (SELL side) (`MS_REV_PCT`). Only that side is listed; `MS_REV_BOTH=1` lists both sides whenever NIFTY is reversing.
+  - Only signals formed today are listed. A signal whose stop was hit, or whose price is already past T1, shows as passed.
+  - These two lists are not held back by the market guard or the delta rule.
