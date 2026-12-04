@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04l"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04n"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -8043,11 +8043,11 @@ NEWS = {}   # symbol -> (time, items)
 NEWS_TTL = 900
 
 
-def fetch_news(sym):
+def fetch_news(sym, query=None):
     import xml.etree.ElementTree as ET
     from email.utils import parsedate_to_datetime
     from urllib.parse import quote
-    url = f"https://news.google.com/rss/search?q={quote(chr(34) + sym + chr(34) + ' NSE share when:3d')}&hl=en-IN&gl=IN&ceid=IN:en"
+    url = f"https://news.google.com/rss/search?q={quote(query or (chr(34) + sym + chr(34) + ' NSE share when:3d'))}&hl=en-IN&gl=IN&ceid=IN:en"
     r = requests.get(url, timeout=8, headers={"User-Agent": "Mozilla/5.0"})
     r.raise_for_status()
     root = ET.fromstring(r.content)
@@ -11059,6 +11059,9 @@ def api_admin_bill_unpay(request: Request, pid: str):
 # ── Money flow: where buying and selling pressure is building, from what the other tabs already collect ──
 FLOW_CACHE = {}   # sector (None for all) -> (time, result)
 FLOW_TOP = 18
+FLOW_MIN_PCT = float(os.getenv("FLOW_MIN_PCT", "25"))     # stocks traded less than this share of the list are left out of the money in and out boards
+FLOW_HEAVY_PCT = float(os.getenv("FLOW_HEAVY_PCT", "70"))   # top gainers and losers must be in the busiest part of the list by traded value
+FLOW_MOVERS = 8
 
 
 def _clamp(v, lo=-100.0, hi=100.0):
@@ -11117,14 +11120,18 @@ def flow_build(sector=None):
         f = _clamp(0.40 * dscore + 0.30 * _clamp(m / 3.0 * 100) + 0.20 * sg + 0.10 * sign * pct_of(val))
         cf = r.get("conf") or {}
         out.append({"symbol": sym, "sector": r.get("sector") or sector_of(sym), "chg": round(float(m), 2), "ltp": round(float(r.get("ltp") or r.get("close") or 0), 2),
-                    "flow": round(f), "delta": None if not d else round(dscore), "val": round(val), "s5": s5, "s15": s15, "grade": cf.get("g") if s5 else None,
+                    "flow": round(f), "delta": None if not d else round(dscore), "val": round(val), "vp": round(pct_of(val)), "s5": s5, "s15": s15, "grade": cf.get("g") if s5 else None,
                     "entry": r.get("entry") if s5 else None, "sl": r.get("sl") if s5 else None, "t1": r.get("tp1") if s5 else None})
     known = {c["sector"] for c in out}
     sector = sector if sector in known else None
     shown = [c for c in out if not sector or c["sector"] == sector]   # the sector strip below always covers every sector; the cards and the count follow the chosen one
-    ins = sorted([c for c in shown if c["flow"] > 0], key=lambda c: -c["flow"])[:FLOW_TOP]
-    outs = sorted([c for c in shown if c["flow"] < 0], key=lambda c: c["flow"])[:FLOW_TOP]
-    for c in ins + outs:
+    liquid = [c for c in shown if c["vp"] >= FLOW_MIN_PCT]
+    ins = sorted([c for c in liquid if c["flow"] > 0], key=lambda c: -c["flow"])[:FLOW_TOP]
+    outs = sorted([c for c in liquid if c["flow"] < 0], key=lambda c: c["flow"])[:FLOW_TOP]
+    heavy = [c for c in shown if c["vp"] >= FLOW_HEAVY_PCT and c["val"] >= 1]
+    gain = sorted([c for c in heavy if c["chg"] > 0], key=lambda c: -c["chg"])[:FLOW_MOVERS]
+    lose = sorted([c for c in heavy if c["chg"] < 0], key=lambda c: c["chg"])[:FLOW_MOVERS]
+    for c in ins + outs + gain + lose:
         c["ladder"] = flow_ladder(c["symbol"])
     sec = {}
     for c in out:
@@ -11148,7 +11155,7 @@ def flow_build(sector=None):
             pass
     return {"asof": ist_now().strftime("%H:%M:%S"), "day": ds.get("day"), "today": ist_now().strftime("%Y-%m-%d"), "indices": idx,
             "sector": sector, "breadth": {"in": sum(1 for c in shown if c["flow"] >= 20), "out": sum(1 for c in shown if c["flow"] <= -20), "total": len(shown)},
-            "sectors": sectors, "in": ins, "out": outs}
+            "sectors": sectors, "in": ins, "out": outs, "gainers": gain, "losers": lose}
 
 
 @app.get("/api/flow")
@@ -11166,6 +11173,100 @@ def api_flow(request: Request, sector: str = ""):
     except Exception as e:
         print("flow:", repr(e), flush=True)
         return (hit[1] if hit else None) or {"error": "Money flow is not ready yet. Try again in a few seconds."}
+
+
+# ── Money flow: flash headlines, results and events ──
+FLOWNEWS = {}   # sector (None for all) -> (time, result)
+FLOWNEWS_LOCK = threading.Lock()
+EV_ORDER = {"Results": 0, "Board meeting": 1, "Dividend meeting": 2, "Merger or demerger": 3}
+
+
+def _news_cached(sym):
+    hit = NEWS.get(sym)
+    if hit and time.time() - hit[0] < NEWS_TTL:
+        return hit[1]
+    try:
+        items = fetch_news(sym)
+        if len(NEWS) > 300:
+            NEWS.clear()
+        NEWS[sym] = (time.time(), items)
+        return items
+    except Exception:
+        return hit[1] if hit else []
+
+
+def flow_news_build(sector=None):
+    from concurrent.futures import ThreadPoolExecutor
+    ensure_events()
+    today = ist_now().date()
+    chg = {}
+    try:
+        with LOCK:
+            rows5 = [dict(r) for r in STATES["5m"]["rows"]]
+        for r in apply_live(rows5):
+            m = r.get("ltp_chg", r.get("chg"))
+            if m is not None:
+                chg[r["symbol"]] = round(float(m), 2)
+    except Exception:
+        pass
+    events = []
+    for sym, evs in events_view(EVENTS["by"], today).items():
+        sec = sector_of(sym)
+        if sector and sec != sector:
+            continue
+        for e in evs:
+            events.append({"symbol": sym, "sector": sec, "kind": e["kind"], "date": e["date"], "days": e["days"], "soon": e["soon"], "note": e["note"], "chg": chg.get(sym)})
+    events.sort(key=lambda e: (e["days"], EV_ORDER.get(e["kind"], 9), e["symbol"]))
+    market, movers = [], []
+    try:
+        market = _market_news()
+    except Exception:
+        pass
+    fv = FLOW_CACHE.get(sector)
+    flow = fv[1] if fv and time.time() - fv[0] < 60 else flow_build(sector)
+    top = sorted((flow.get("in") or []) + (flow.get("out") or []), key=lambda c: -abs(c["flow"]))[:8]
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        got = list(ex.map(lambda c: _news_cached(c["symbol"]), top))
+    for c, items in zip(top, got):
+        if items:
+            movers.append({"symbol": c["symbol"], "sector": c["sector"], "flow": c["flow"], "chg": c["chg"], "items": items[:3]})
+    flash = sorted([dict(i, symbol=m["symbol"]) for m in movers for i in m["items"] if i.get("mins") is not None and i["mins"] <= 360] +
+                   [dict(i, symbol="MARKET") for i in market if i.get("mins") is not None and i["mins"] <= 360], key=lambda i: i["mins"])[:24]
+    return {"asof": ist_now().strftime("%H:%M:%S"), "sector": sector, "flash": flash, "market": market[:8], "movers": movers, "events": events[:80],
+            "events_ok": EVENTS["ok"], "macro": macro_today()}
+
+
+def _market_news():
+    hit = NEWS.get("__MARKET__")
+    if hit and time.time() - hit[0] < 300:
+        return hit[1]
+    try:
+        items = fetch_news("", 'Nifty OR Sensex OR "Indian stock market" when:1d')
+        NEWS["__MARKET__"] = (time.time(), items)
+        return items
+    except Exception:
+        return hit[1] if hit else []
+
+
+@app.get("/api/flow/news")
+def api_flow_news(request: Request, sector: str = ""):
+    sector = sector.strip()[:40] or None
+    hit = FLOWNEWS.get(sector)
+    if hit and time.time() - hit[0] < 120:
+        return hit[1]
+    if not FLOWNEWS_LOCK.acquire(blocking=False):
+        return hit[1] if hit else {"error": "Loading headlines. Try again in a few seconds."}
+    try:
+        v = flow_news_build(sector)
+        if len(FLOWNEWS) > 40:
+            FLOWNEWS.clear()
+        FLOWNEWS[sector] = (time.time(), v)
+        return v
+    except Exception as e:
+        print("flow news:", repr(e), flush=True)
+        return hit[1] if hit else {"error": "Headlines could not be loaded right now."}
+    finally:
+        FLOWNEWS_LOCK.release()
 
 
 PF_KEEP_DAYS = 400   # a year of daily results plus a margin
@@ -14053,6 +14154,31 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .fl-lad i.n:after{bottom:auto;top:50%;background:linear-gradient(rgba(255,60,110,.35),rgba(255,60,110,.95));box-shadow:0 0 8px rgba(255,60,110,.55)}
 .fl.first .fl-lad i:after{animation:flg .8s both}@keyframes flg{from{height:0}}
 .fl-card .ft{display:flex;justify-content:space-between;gap:6px;font-size:10.5px;color:#9fb2d6;border-top:1px solid rgba(255,255,255,.08);padding-top:6px}.fl-card .ft b{color:#e8f0ff;font-weight:600}
+
+.fl-mv{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:4px 0 18px}@media(max-width:900px){.fl-mv{grid-template-columns:1fr}}
+.fl-mvr{display:grid;grid-template-columns:22px 1fr auto auto;gap:4px 10px;align-items:center;padding:8px 12px;margin-bottom:6px;border-radius:11px;cursor:pointer;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.1);border-left:3px solid var(--k)}
+.fl-mvr.g{--k:#3dffc0}.fl-mvr.r{--k:#ff5c8a}.fl-mvr:hover{background:rgba(255,255,255,.08)}
+.fl-mvr i{font-style:normal;color:var(--k);font-size:11px;font-weight:800}.fl-mvr b{color:#fff}.fl-mvr small{color:#8fa3c7;font-size:11px;margin-left:6px}
+.fl-mvr .c{font:800 16px ui-monospace,Menlo,monospace;color:var(--k);text-align:right}.fl-mvr .v{font-size:11.5px;color:#cfdcf5;text-align:right;min-width:78px}
+.fl-mvr .t{grid-column:2/5;display:flex;gap:6px;flex-wrap:wrap}.fl-mvr .t span{font-size:10.5px;padding:1px 7px;border-radius:99px;border:1px solid rgba(255,255,255,.18);color:#dbe7ff}
+.fl-mvr .t span.hv{border-color:#ff9f1a;color:#ffb84d;background:rgba(255,159,26,.12)}
+.fl-tick{display:flex;align-items:stretch;margin:0 0 14px;border-radius:12px;overflow:hidden;background:rgba(255,45,110,.07);border:1px solid rgba(255,92,138,.32)}
+.fl-tick .bdg{flex:none;display:flex;align-items:center;gap:7px;padding:9px 14px;font-weight:800;font-size:11px;letter-spacing:.2em;color:#fff;background:linear-gradient(135deg,#ff2d6e,#ff9f1a);box-shadow:0 0 22px -2px rgba(255,60,110,.8)}
+.fl-tick .bdg i{width:8px;height:8px;border-radius:50%;background:#fff;animation:flb 1s steps(2,start) infinite}@keyframes flb{50%{opacity:.2}}
+.fl-tick .win{overflow:hidden;flex:1;display:flex;align-items:center;mask-image:linear-gradient(90deg,transparent,#000 4%,#000 96%,transparent)}
+.fl-tick .trk{display:flex;gap:34px;white-space:nowrap;padding-left:20px;animation:fltk var(--d,80s) linear infinite}.fl-tick:hover .trk{animation-play-state:paused}
+@keyframes fltk{to{transform:translateX(-50%)}}
+.fl-tick a,.fl-tick span.it{color:#dbe7ff;text-decoration:none;font-size:13px}.fl-tick a:hover{color:#fff;text-decoration:underline}
+.fl-tick b{color:#3dffc0;margin-right:6px;font-size:12px;letter-spacing:.05em}.fl-tick em{font-style:normal;color:#8fa3c7;margin-left:6px;font-size:11px}.fl-tick .nw{color:#ff9f1a;font-size:10px;font-weight:800;margin-left:6px}
+.fl-ev{display:flex;flex-wrap:wrap;gap:8px 18px}.fl-evg{flex:1 1 280px}.fl-evg h4{margin:0 0 6px;font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:#8fa3c7}.fl-evg h4.hot{color:#ff9f1a;text-shadow:0 0 12px rgba(255,159,26,.5)}
+.fl-evc{display:inline-flex;align-items:center;gap:6px;margin:0 6px 6px 0;padding:5px 10px;border-radius:99px;font-size:12px;cursor:pointer;color:#e8f0ff;background:rgba(255,255,255,.05);border:1px solid rgba(255,255,255,.12);transition:transform .15s}
+.fl-evc:hover{transform:translateY(-1px)}.fl-evc b{font-weight:700}.fl-evc small{font-size:10.5px;opacity:.85}
+.fl-evc.res{border-color:rgba(255,159,26,.55);background:rgba(255,159,26,.12)}.fl-evc.bm{border-color:rgba(79,157,255,.5);background:rgba(79,157,255,.12)}.fl-evc.ex{border-color:rgba(160,120,255,.5);background:rgba(160,120,255,.12)}
+.fl-macro{margin:0 0 12px;padding:9px 12px;border-radius:10px;font-size:13px;background:linear-gradient(90deg,rgba(255,159,26,.18),transparent);border:1px solid rgba(255,159,26,.4);color:#ffd9a0}
+.fl-news{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:10px}
+.fl-nc{border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-left:3px solid var(--k,#3dffc0)}.fl-nc.r{--k:#ff5c8a}
+.fl-nc .h{display:flex;align-items:baseline;gap:8px;margin-bottom:4px}.fl-nc .h b{cursor:pointer;color:#fff}.fl-nc .h span{font:700 12px ui-monospace,Menlo,monospace;color:var(--k)}
+.fl-nc a{display:block;color:#cfdcf5;text-decoration:none;font-size:12.5px;line-height:1.4;padding:3px 0}.fl-nc a:hover{color:#fff}.fl-nc a small{display:block;color:#7f93b8;font-size:11px}
 .fl-note{margin-top:16px;font-size:11px;color:#6f84a9;line-height:1.5}
 .fl-empty{padding:30px;text-align:center;color:#8fa3c7}
 @media(prefers-reduced-motion:reduce){.fl *,.fl{animation:none!important;transition:none!important}}
@@ -14219,10 +14345,16 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 </section>
 <section id="view-flow" hidden>
  <div class="fl first" id="flBox"><div class="fl-top"><div><div class="fl-title">Smart Money Flow</div><div class="fl-live"><span class="fl-dot"></span><span id="flAsof">Loading</span></div></div><div class="fl-orbs" id="flOrbs"></div></div>
+  <div class="fl-tick" id="flTick" hidden><div class="bdg"><i></i>FLASH</div><div class="win"><div class="trk" id="flTrk"></div></div></div>
+  <div class="fl-macro" id="flMacro" hidden></div>
   <div class="fl-breadth" id="flBreadth"></div>
   <div class="fl-h" id="flSecTitle">Sectors</div><div class="fl-sec" id="flSec"></div>
+  <div class="fl-mv"><div><div class="fl-ch g">&#9650; Top gainers <span class="sub">heavy volume</span></div><div id="flGain"></div></div>
+  <div><div class="fl-ch r">&#9660; Top losers <span class="sub">heavy volume</span></div><div id="flLose"></div></div></div>
+  <div class="fl-h" id="flEvT">Results and events</div><div class="fl-ev" id="flEv"><span class="sub">Loading</span></div>
   <div class="fl-cols"><div><div class="fl-ch g">&#9650; Money flowing in</div><div class="fl-grid" id="flIn"></div></div>
    <div><div class="fl-ch r">&#9660; Money flowing out</div><div class="fl-grid" id="flOut"></div></div></div>
+  <div class="fl-h">In the news</div><div class="fl-news" id="flNews"></div>
   <div class="fl-note">Flow is worked out on this site from price moves, buying and selling volume, signals on the 5 and 15 minute charts and traded value. It is not exchange-reported institutional data. Tap a card to open its chart.</div></div>
 </section>
 <section id="view-levels" hidden>
@@ -14883,10 +15015,28 @@ function flPaint(d){if(d.error){$("flAsof").textContent=d.error;return}
  $("flBreadth").innerHTML=`<div class="bar"><i class="in" style="width:${b.in/t*100}%"></i><i style="width:${fl/t*100}%"></i><i class="out" style="width:${b.out/t*100}%"></i></div><div class="lab"><span><b>${b.in}</b> stocks seeing money come in</span><span>${fl} balanced</span><span><b>${b.out}</b> seeing money go out</span></div>`;
  $("flSec").innerHTML=(d.sectors||[]).map(x=>{const a=(.1+.5*Math.abs(x.flow)/100).toFixed(2),c=flc(x.flow);return `<div class="fl-st${x.name===flSector?" on":""}" data-fsec="${esc(x.name)}" style="background:linear-gradient(150deg,rgba(${c},${a}),rgba(8,12,24,.9));border-color:rgba(${c},.4)"><b>${esc(x.name)}</b><span style="color:rgb(${c})">${x.flow>0?"+":""}${x.flow}</span><small>${x.chg>0?"+":""}${x.chg.toFixed(2)}% avg · ${x.n} stocks</small></div>`}).join("");
  $("flSecTitle").innerHTML=d.sector?`${esc(d.sector)} only <button class="mini" id="flClear">Show all sectors</button>`:"Sectors <span class=\"sub\">tap one to filter</span>";
+ $("flGain").innerHTML=(d.gainers||[]).length?d.gainers.map(c=>flMvRow(c,true)).join(""):'<div class="fl-empty">No gainer with heavy volume yet.</div>';
+ $("flLose").innerHTML=(d.losers||[]).length?d.losers.map(c=>flMvRow(c,false)).join(""):'<div class="fl-empty">No loser with heavy volume yet.</div>';
+ flMv=(d.gainers||[]).slice(0,4).concat((d.losers||[]).slice(0,4));flTickPaint();
  $("flIn").innerHTML=d.in.length?d.in.map(c=>flCard(c,false)).join(""):'<div class="fl-empty">No stock shows strong buying yet.</div>';
  $("flOut").innerHTML=d.out.length?d.out.map(c=>flCard(c,true)).join(""):'<div class="fl-empty">No stock shows strong selling yet.</div>';
  if(flowFirst){flowFirst=false;setTimeout(()=>$("flBox").classList.remove("first"),1500)}}
-async function flowLoad(){clearTimeout(flowTimer);try{flPaint(await (await api("/api/flow"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}
+let flNewsAt=0,flNewsSec="";
+const flAgo=m=>m==null?"":m<60?m+"m":m<1440?Math.floor(m/60)+"h":Math.floor(m/1440)+"d";
+let flFlash=[],flMv=[];
+function flTickPaint(){const tk=$("flTick"),mv=flMv.map(c=>`<span class="it"><b style="color:${c.chg>=0?"#3dffc0":"#ff5c8a"}">${c.chg>=0?"&#9650;":"&#9660;"} ${esc(c.symbol)}</b>${c.chg>0?"+":""}${c.chg.toFixed(2)}% on heavy volume<em>&#8377;${c.val.toLocaleString("en-IN")} Cr traded</em></span>`),
+  nw=flFlash.map(i=>`<span class="it"><b>${i.symbol==="MARKET"?"MARKET":esc(i.symbol)}</b>${i.link?`<a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">${esc(i.title)}</a>`:esc(i.title)}<em>${esc(i.source||"")} · ${flAgo(i.mins)}</em>${i.mins<=60?'<span class="nw">NEW</span>':""}</span>`),all=mv.concat(nw);
+ tk.hidden=!all.length;if(!all.length)return;const one=all.join("");$("flTrk").style.setProperty("--d",Math.max(40,all.length*8)+"s");$("flTrk").innerHTML=one+one}
+function flMvRow(c,g){return `<div class="fl-mvr ${g?"g":"r"}" data-fs="${esc(c.symbol)}"><i>${g?"&#9650;":"&#9660;"}</i><span><b>${esc(c.symbol)}</b><small>${esc(c.sector||"")}</small></span><span class="c">${c.chg>0?"+":""}${c.chg.toFixed(2)}%</span><span class="v">&#8377;${c.val.toLocaleString("en-IN")} Cr</span><span class="t">${c.vp>=90?'<span class="hv">Very heavy volume</span>':'<span class="hv">Heavy volume</span>'}${c.s5?`<span>5m ${c.s5}</span>`:""}${c.s15?`<span>15m ${c.s15}</span>`:""}<span>&#8377;${c.ltp}</span></span></div>`}
+function flNewsPaint(d){if(d.error)return;
+ flFlash=d.flash||[];flTickPaint();
+ const mc=$("flMacro");mc.hidden=!(d.macro&&d.macro.length);if(!mc.hidden)mc.textContent="Market-wide event today: "+d.macro.join(", ");
+ const ev=d.events||[],by={};ev.forEach(e=>{const k=e.days===0?"Today":e.days===1?"Tomorrow":e.date;(by[k]=by[k]||[]).push(e)});
+ const cls=k=>k==="Results"?"res":k==="Board meeting"||k==="Dividend meeting"?"bm":"ex";
+ $("flEv").innerHTML=ev.length?Object.keys(by).map(k=>`<div class="fl-evg"><h4 class="${k==="Today"||k==="Tomorrow"?"hot":""}">${esc(k)}</h4>${by[k].map(e=>`<span class="fl-evc ${cls(e.kind)}" data-fs="${esc(e.symbol)}" title="${esc(e.note||e.kind)}"><b>${esc(e.symbol)}</b><small>${esc(e.kind)}</small>${e.chg==null?"":`<small class="${e.chg>=0?"up":"dn"}">${e.chg>0?"+":""}${e.chg.toFixed(2)}%</small>`}</span>`).join("")}</div>`).join(""):`<span class="sub">${d.events_ok?"No results, board meetings or ex-dates in the next 10 days for these stocks.":"The exchange calendar could not be read from the server right now."}</span>`;
+ const mv=d.movers||[];$("flNews").innerHTML=mv.length?mv.map(m=>`<div class="fl-nc${m.flow<0?" r":""}"><div class="h"><b data-fs="${esc(m.symbol)}">${esc(m.symbol)}</b><span>${m.chg>0?"+":""}${m.chg.toFixed(2)}%</span><small class="sub">${esc(m.sector||"")}</small></div>${m.items.map(i=>`${i.link?`<a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">`:"<a>"}${esc(i.title)}<small>${esc(i.source||"")} · ${flAgo(i.mins)}</small></a>`).join("")}</div>`).join(""):`<span class="sub">No headlines for the leading stocks right now.</span>`}
+async function flNewsLoad(force){if(!force&&Date.now()-flNewsAt<60000&&flNewsSec===flSector)return;flNewsAt=Date.now();flNewsSec=flSector;try{flNewsPaint(await (await api("/api/flow/news"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}}
+async function flowLoad(){clearTimeout(flowTimer);flNewsLoad();try{flPaint(await (await api("/api/flow"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}
  if(mode==="flow")flowTimer=setTimeout(flowLoad,15000)}
 document.getElementById("view-flow").onclick=e=>{if(e.target.id==="flClear"){flSector="";flowLoad();return}const t=e.target.closest("[data-fsec]");if(t){flSector=flSector===t.dataset.fsec?"":t.dataset.fsec;flowLoad();return}const c=e.target.closest("[data-fs]");if(c)openChart(c.dataset.fs,"15m")};
 const PERF=["journal","history","backtest"];let perfLast="journal";

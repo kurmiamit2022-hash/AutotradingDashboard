@@ -360,3 +360,15 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Price line and next chart everywhere (2026-12-04l)
 - Every chart now shows a line under its title: current price, the change on the day in rupees and percent, day high and low, and the previous close. It covers the chart popup (from Swing, Money Flow, Scanner, Autopilot, Commodities and the rest) and the Trade Desk chart, for stocks, futures and options. It follows the live price while the chart is open. On Daily it shows that day; on Weekly, that week.
 - ▼ or ↓ (and J) opens the next chart and ▲ or ↑ (and K) the previous one, in every tab, going down the list you opened the chart from (for example Money Flow's cards, the Scanner table, an autopilot's list, Commodities). Sector charts have no next chart.
+
+## Money Flow: flash news, results and events (build 2026-12-04m)
+- Flash ticker across the top of Money Flow: headlines from the last 6 hours for the market and for the stocks with the strongest money moving in or out. Hover to pause, click a headline to open it.
+- Results and events strip: results, board meetings, dividend and other ex-dates in the next 10 days (exchange calendar), grouped Today / Tomorrow / date, with each stock's move today. Tap a chip to open its chart. Follows the sector filter.
+- In the news: latest headlines for the top eight stocks on the board. Market-wide event days from `MACRO_EVENTS` show as a banner.
+- Endpoint `/api/flow/news` is cached for 2 minutes and headlines for 15 minutes, so it adds few outside requests. If the exchange calendar is blocked from the server, set `EVENTS_EXTRA` as before.
+
+## Money Flow: top gainers and losers on heavy volume (build 2026-12-04n)
+- New Top gainers and Top losers lists at the top of Money Flow. Only stocks in the busiest part of the list by traded value appear (marked Heavy volume, or Very heavy volume for the top 10%), so thinly traded stocks do not show. Each row shows the move, traded value, the latest 5 and 15 minute signal and price.
+- The leading gainers and losers also run in the flash ticker with the news.
+- Money flowing in and out boards now leave out the least traded stocks.
+- Optional env: `FLOW_HEAVY_PCT` (default 70, how busy a gainer or loser must be), `FLOW_MIN_PCT` (default 25, floor for the in and out boards).
