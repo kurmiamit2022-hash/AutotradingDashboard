@@ -352,3 +352,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Neon theme (2026-12-04j)
 - The whole app, including the sign-in and sign-up pages, now uses the dark neon look of the Money Flow tab: glass panels with glowing edges, a faint grid backdrop, green and pink for gains and losses, and blue-to-teal buttons and tabs.
 - Dark is the default for everyone. The theme button now switches between Dark and Light (Auto is gone); anyone who had picked Light keeps it.
+
+## Money Flow first, with sector filter (2026-12-04k)
+- Money Flow is now the first tab and the screen the app opens on at sign-in. A person without the Scanner view opens on their first available tab instead.
+- Tap a sector tile to filter the cards, the in/out count and the gauges row stays for the whole market. Tap the tile again, or Show all sectors, to clear it.
+
+## Price line and next chart everywhere (2026-12-04l)
+- Every chart now shows a line under its title: current price, the change on the day in rupees and percent, day high and low, and the previous close. It covers the chart popup (from Swing, Money Flow, Scanner, Autopilot, Commodities and the rest) and the Trade Desk chart, for stocks, futures and options. It follows the live price while the chart is open. On Daily it shows that day; on Weekly, that week.
+- ▼ or ↓ (and J) opens the next chart and ▲ or ↑ (and K) the previous one, in every tab, going down the list you opened the chart from (for example Money Flow's cards, the Scanner table, an autopilot's list, Commodities). Sector charts have no next chart.

@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04j"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04l"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -11057,7 +11057,7 @@ def api_admin_bill_unpay(request: Request, pid: str):
 
 
 # ── Money flow: where buying and selling pressure is building, from what the other tabs already collect ──
-FLOW_CACHE = {"t": 0.0, "v": None}
+FLOW_CACHE = {}   # sector (None for all) -> (time, result)
 FLOW_TOP = 18
 
 
@@ -11082,7 +11082,7 @@ def flow_ladder(sym, n=26):
     return [round(b / top, 2) for b in bars]
 
 
-def flow_build():
+def flow_build(sector=None):
     for tf in ("5m", "15m"):
         ensure_fresh(tf)
     with LOCK:
@@ -11119,8 +11119,11 @@ def flow_build():
         out.append({"symbol": sym, "sector": r.get("sector") or sector_of(sym), "chg": round(float(m), 2), "ltp": round(float(r.get("ltp") or r.get("close") or 0), 2),
                     "flow": round(f), "delta": None if not d else round(dscore), "val": round(val), "s5": s5, "s15": s15, "grade": cf.get("g") if s5 else None,
                     "entry": r.get("entry") if s5 else None, "sl": r.get("sl") if s5 else None, "t1": r.get("tp1") if s5 else None})
-    ins = sorted([c for c in out if c["flow"] > 0], key=lambda c: -c["flow"])[:FLOW_TOP]
-    outs = sorted([c for c in out if c["flow"] < 0], key=lambda c: c["flow"])[:FLOW_TOP]
+    known = {c["sector"] for c in out}
+    sector = sector if sector in known else None
+    shown = [c for c in out if not sector or c["sector"] == sector]   # the sector strip below always covers every sector; the cards and the count follow the chosen one
+    ins = sorted([c for c in shown if c["flow"] > 0], key=lambda c: -c["flow"])[:FLOW_TOP]
+    outs = sorted([c for c in shown if c["flow"] < 0], key=lambda c: c["flow"])[:FLOW_TOP]
     for c in ins + outs:
         c["ladder"] = flow_ladder(c["symbol"])
     sec = {}
@@ -11144,21 +11147,25 @@ def flow_build():
         except Exception:
             pass
     return {"asof": ist_now().strftime("%H:%M:%S"), "day": ds.get("day"), "today": ist_now().strftime("%Y-%m-%d"), "indices": idx,
-            "breadth": {"in": sum(1 for c in out if c["flow"] >= 20), "out": sum(1 for c in out if c["flow"] <= -20), "total": len(out)},
+            "sector": sector, "breadth": {"in": sum(1 for c in shown if c["flow"] >= 20), "out": sum(1 for c in shown if c["flow"] <= -20), "total": len(shown)},
             "sectors": sectors, "in": ins, "out": outs}
 
 
 @app.get("/api/flow")
-def api_flow(request: Request):
-    if FLOW_CACHE["v"] is not None and time.time() - FLOW_CACHE["t"] < 8:
-        return FLOW_CACHE["v"]
+def api_flow(request: Request, sector: str = ""):
+    sector = sector.strip()[:40] or None
+    hit = FLOW_CACHE.get(sector)
+    if hit and time.time() - hit[0] < 8:
+        return hit[1]
     try:
-        v = flow_build()
-        FLOW_CACHE.update(t=time.time(), v=v)
+        v = flow_build(sector)
+        if len(FLOW_CACHE) > 40:
+            FLOW_CACHE.clear()
+        FLOW_CACHE[sector] = (time.time(), v)
         return v
     except Exception as e:
         print("flow:", repr(e), flush=True)
-        return FLOW_CACHE["v"] or {"error": "Money flow is not ready yet. Try again in a few seconds."}
+        return (hit[1] if hit else None) or {"error": "Money flow is not ready yet. Try again in a few seconds."}
 
 
 PF_KEEP_DAYS = 400   # a year of daily results plus a margin
@@ -13760,6 +13767,7 @@ dialog::backdrop{background:rgba(0,0,0,.45)}
 .dpt tfoot td{border-top:1px solid var(--line,#ddd);font-weight:600;color:var(--ink)}.dpt tfoot td.lab{color:var(--mute);font-weight:500}
 .dpt .st{display:flex;flex-wrap:wrap;gap:4px 14px;color:var(--mute);margin:4px 0}.dpt .st b{color:var(--ink)}.dpt .bar{height:6px;border-radius:3px;background:rgba(192,57,43,.55);overflow:hidden;margin:4px 0}.dpt .bar i{display:block;height:100%;background:rgba(10,125,90,.7)}
 .chnews{margin-top:8px;font-size:12.5px;border-top:1px solid var(--line,#2a3140);padding-top:6px;max-height:150px;overflow:auto}.chnews a{color:inherit;text-decoration:none}.chnews a:hover{text-decoration:underline}.chnews .ne{display:block;padding:2px 0}.chnews .nw{color:#ff9f43;font-weight:600}.chnews .nm{color:var(--mute);margin-left:6px}
+.chstat{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 18px;font-size:13px;margin:2px 0 8px;color:var(--mute)}.chstat b{color:var(--ink);font-variant-numeric:tabular-nums}.chstat .csp b{font-size:20px;margin-left:4px}.chstat .cs{font-weight:700;font-size:15px}
 .chleg{display:flex;flex-wrap:wrap;gap:6px 14px;font-size:12.5px;color:var(--mute);margin-bottom:6px}.chleg i{display:inline-block;width:14px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
 #chart{height:min(62vh,560px);width:100%}
 .cwrap{display:grid;grid-template-columns:316px minmax(0,1fr);gap:12px;align-items:start}
@@ -14024,7 +14032,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .fl-breadth .lab{display:flex;flex-wrap:wrap;gap:4px 14px;justify-content:space-between;font-size:12px;margin-top:6px;color:#8fa3c7}.fl-breadth .lab b{color:#fff}
 .fl-h{font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:#8fa3c7;margin:14px 0 8px}
 .fl-sec{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:8px}
-.fl-st{border-radius:12px;padding:9px 11px;border:1px solid rgba(255,255,255,.07);transition:transform .2s}.fl-st:hover{transform:translateY(-2px)}
+.fl-st{cursor:pointer;border-radius:12px;padding:9px 11px;border:1px solid rgba(255,255,255,.07);transition:transform .2s}.fl-st:hover{transform:translateY(-2px)}.fl-st.on{box-shadow:0 0 0 2px #4f9dff,0 0 22px -4px rgba(79,157,255,.8)}.fl-h .mini{margin-left:10px;letter-spacing:0;text-transform:none}
 .fl-st b{display:block;font-size:12px;color:#e8f0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fl-st span{font:700 15px ui-monospace,Menlo,monospace}.fl-st small{display:block;color:#9fb2d6;font-size:11px}
 .fl-cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:6px}@media(max-width:900px){.fl-cols{grid-template-columns:1fr}}
 .fl-ch{font-size:13px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;margin:0 0 10px;display:flex;align-items:center;gap:8px}
@@ -14058,7 +14066,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="banner paper" id="banner"></div>
 <div class="banner live" id="dpBanner" hidden>You are signed in with the default admin password. Change it under Account now. Anyone who knows it can sign in as admin.</div>
 <div class="note" id="killBar" hidden style="margin:0 0 10px;border-color:var(--sell);color:var(--sell)"></div>
-<nav class="mode" id="mode" aria-label="View"><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="flow">Money Flow</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
+<nav class="mode" id="mode" aria-label="View"><button data-m="flow">Money Flow</button><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
 <section id="view-stocks">
 <div class="idx" id="idxTiles"></div>
 <div class="sechead"><b>Sectors</b><span class="sub" id="secnote"></span></div>
@@ -14087,7 +14095,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <div id="cwOpt" hidden><label class="sub">Expiry <select id="cwExp"></select></label><label class="sub">Strike <select id="cwStrike"></select></label>
    <div class="seg" id="cwSide" role="group" aria-label="Call or put"><button data-r="CE">Call (CE)</button><button data-r="PE">Put (PE)</button></div>
    <div class="seg" id="cwDays" role="group" aria-label="Days"><button data-d="1">1 day</button><button data-d="3">3 days</button></div></div>
-  <div class="chleg" id="cwLeg"></div><div id="cwMsg" class="tkmsg" role="status"></div><div class="dpt" id="cwDepth" hidden></div>
+  <div class="chstat" id="cwStat"></div><div class="chleg" id="cwLeg"></div><div id="cwMsg" class="tkmsg" role="status"></div><div class="dpt" id="cwDepth" hidden></div>
   <div id="cwChart"></div>
   <div id="cwBaseW" hidden><div class="sub" id="cwBaseT" style="margin:8px 0 2px"></div><div id="cwChart2"></div></div>
   <p class="sub">Press ↑ or ↓ to move to the previous or next symbol, ← or → to change the timeframe.</p>
@@ -14212,7 +14220,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <section id="view-flow" hidden>
  <div class="fl first" id="flBox"><div class="fl-top"><div><div class="fl-title">Smart Money Flow</div><div class="fl-live"><span class="fl-dot"></span><span id="flAsof">Loading</span></div></div><div class="fl-orbs" id="flOrbs"></div></div>
   <div class="fl-breadth" id="flBreadth"></div>
-  <div class="fl-h">Sectors</div><div class="fl-sec" id="flSec"></div>
+  <div class="fl-h" id="flSecTitle">Sectors</div><div class="fl-sec" id="flSec"></div>
   <div class="fl-cols"><div><div class="fl-ch g">&#9650; Money flowing in</div><div class="fl-grid" id="flIn"></div></div>
    <div><div class="fl-ch r">&#9660; Money flowing out</div><div class="fl-grid" id="flOut"></div></div></div>
   <div class="fl-note">Flow is worked out on this site from price moves, buying and selling volume, signals on the 5 and 15 minute charts and traded value. It is not exchange-reported institutional data. Tap a card to open its chart.</div></div>
@@ -14398,6 +14406,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 </div></dialog>
 <dialog id="chartDlg"><div class="chbox">
  <div class="chhead"><b id="chTitle"></b><span class="chnav" id="chNav" hidden><button class="btn ghost" id="chPrev" title="Previous stock (↑ or K)" aria-label="Previous stock">▲</button><button class="btn ghost" id="chNext" title="Next stock (↓ or J)" aria-label="Next stock">▼</button><span class="sub" id="chPos"></span></span><span class="sub chlive" id="chLive" aria-live="off"></span><label class="sub" id="chDtL" title="Volume bought minus volume sold in each candle, from the live feed"><input type="checkbox" id="chDlt"> Delta</label><div class="chtfs" id="chTfs"></div><button class="btn ghost" id="chClose">Close</button></div>
+ <div class="chstat" id="chStat"></div>
  <div class="chleg" id="chLeg"></div>
  <div class="sub" id="chHint" hidden>↑ ↓ next or previous stock in your list · ← → timeframe · Esc closes</div>
  <div class="chtrade" id="chTrade"></div>
@@ -14547,7 +14556,7 @@ function render(){
  document.getElementById("note").textContent=(swUni!=="fo"&&mode==="stocks"?(cash.refreshing?(cash.progress?`Scanning cash stocks: ${cash.progress[0]} of ${cash.progress[1]}. `:"Scanning cash stocks. "):cash.n?`${cash.n} cash stocks (not in F&O) are included. `:""):"")+(data.errors.length?`${data.errors.length} symbol(s) skipped: ${data.errors.slice(0,3).join("; ")}${data.errors.length>3?"…":""}. `:"")+`BUY and SELL show for ${data.fresh_bars} candles after a signal. Open trades are older signals whose stop and T4 have not been reached. Entry, SL and targets come from the latest signal for each symbol.`+(fut?" Futures signals come from the same indicator on the stock's or index's own candles (spot prices). The lot size and expiry shown are for the nearest-month contract, from Angel One's instrument list.":"");
 }
 // ── Options tab ──
-let mode="stocks",osym="",oexp="",oreq=0;
+let mode="flow",osym="",oexp="",oreq=0;
 async function loadCash(){clearTimeout(cashT);if(mode!=="stocks"||swUni==="fo")return;const asked=tf;
  try{const d=await (await api("/api/cash?tf="+asked)).json();if(asked!==tf||mode!=="stocks")return;cash=d;cashSet=new Set((d.rows||[]).map(r=>r.symbol));render();cashT=setTimeout(loadCash,(d.refreshing||!d.updated)?4000:30000)}catch(e){cashT=setTimeout(loadCash,10000)}}
 let optOverride="";
@@ -14555,7 +14564,7 @@ const optTf=()=>mode==="charts"?cw.tf:(optOverride||tf||"");
 const chainMem={};
 function chainFetch(sym,exp,tfv){const u=`/api/options/chain?symbol=${encodeURIComponent(sym)}&tf=${tfv}`+(exp?`&expiry=${encodeURIComponent(exp)}`:"");const h=chainMem[u];
  if(h&&Date.now()-h.at<15000)return h.p;const p=api(u).then(r=>r.json());chainMem[u]={at:Date.now(),p};p.catch(()=>{delete chainMem[u]});return p}
-try{mode=localStorage.getItem("mode")||"stocks"}catch(e){}
+
 function moodPaint(d){const b=$("mood");if(!b)return;const ix=d&&d.idx&&d.idx.items&&d.idx.items.length;if(!d||(!d.n&&!ix)){b.hidden=true;return}
  const sg=n=>(n>0?"+":"")+n.toFixed(2)+"%",cl=n=>n>=0?"up":"dn",tot=d.adv+d.dec||1,pa=d.adv/tot*100;
  const mc=d.mood==="Bullish"?"up":d.mood==="Bearish"?"dn":"";
@@ -14726,7 +14735,7 @@ async function cwLoad(silent){const my=++cw.my,sym=cw.sym;if(!sym)return;if(!sil
  cw.obj=ch;
  if(lines){const sp=ch.addLineSeries({lineWidth:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});sp.setData(lines.stop.map(([t,v,dr])=>({time:t,value:v,color:dr===1?up:dn})));
   if(lines.ema&&lines.ema.length){const ep=ch.addLineSeries({color:ink,lineWidth:1,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});ep.setData(lines.ema.map(([t,v])=>({time:t,value:v})))}}
- const cs=ch.addCandlestickSeries({upColor:up,downColor:dn,borderUpColor:up,borderDownColor:dn,wickUpColor:up,wickDownColor:dn});cs.setData(padTo(candles));cw.cs=cs;cw.k2=null;cw.bar=Object.assign({},candles[candles.length-1]);cw.bar2=null;if(markers.length)cs.setMarkers(markers);
+ const cs=ch.addCandlestickSeries({upColor:up,downColor:dn,borderUpColor:up,borderDownColor:dn,wickUpColor:up,wickDownColor:dn});cs.setData(padTo(candles));cw.cs=cs;cwS=csStat(candles,cw.tf);csPaint(cwS,"cwStat");cw.k2=null;cw.bar=Object.assign({},candles[candles.length-1]);cw.bar2=null;if(markers.length)cs.setMarkers(markers);
  if(levels){const lastT=candles[candles.length-1].time,lv=(price,color,title,style)=>{const s=ch.addLineSeries({color,lineWidth:2,lineStyle:style,priceLineVisible:false,lastValueVisible:true,crosshairMarkerVisible:false,title,autoscaleInfoProvider:()=>null});s.setData([{time:levels.from,value:price},{time:lastT,value:price}])};
   lv(levels.entry,ink,"Entry",0);lv(levels.sl,dn,"SL"+(levels.sl_hit?" ✖":""),0);levels.tps.forEach((p,i)=>lv(p,up,"T"+(i+1)+(levels.hits>i?" ✓":""),2))}
  $("cwLeg").innerHTML=legend.join("")+'<span class="cwlive" id="cwLive"></span>';ch.timeScale().setVisibleLogicalRange({from:Math.max(-1,NB-120),to:NB+7})   /* the latest candles sit clear of the price scale */
@@ -14783,7 +14792,7 @@ function cwDepthUrl(){if(!cw.sym||!cw.obj)return "";let u=`/api/depth?symbol=${e
  if(cw.inst==="opt"){if(cw.strike==null||!cw.exp)return "";u+=`&expiry=${encodeURIComponent(cw.exp)}&strike=${cw.strike}&side=${cw.side}&iv=${cw.iv||0}`}return u}
 function cwApply(d,inst){   // a new quote, from the stream or from a poll: paint the depth, move the forming candles, redraw the level lines
  cw.dp=d;if(!dpRaf)dpRaf=requestAnimationFrame(()=>{dpRaf=0;const el=$("cwDepth");if(el&&cw.dp){const h=dpHtml(cw.dp);el.hidden=!h;if(h)el.innerHTML=h}});
- if(d.ltp){cwTick(cw.cs,cw.bar,d.ltp);if(inst==="opt"&&d.und)cwTick(cw.k2,cw.bar2,d.und);const lv=$("cwLive");if(lv)lv.textContent="● live "+new Date(Date.now()+19800000).toISOString().slice(11,19)+" · "+d.ltp.toFixed(2)}
+ if(d.ltp){if(cwTick(cw.cs,cw.bar,d.ltp))csLive(cwS,d.ltp,"cwStat");if(inst==="opt"&&d.und)cwTick(cw.k2,cw.bar2,d.und);const lv=$("cwLive");if(lv)lv.textContent="● live "+new Date(Date.now()+19800000).toISOString().slice(11,19)+" · "+d.ltp.toFixed(2)}
  if(inst==="opt")cwDrawLevels()}
 function cwStream(){   // one live connection for the contract on screen; it is reopened when the contract changes and closed when the chart is not in view
  const u=(document.hidden||mode!=="charts"||!cwOpenNow()||!window.EventSource)?"":cwDepthUrl();
@@ -14829,7 +14838,7 @@ async function cwLiveTick(){if(cwTickBusy||document.hidden||mode!=="charts"||!cw
  catch(e){}finally{cwTickBusy=false}}
 setInterval(cwLiveTick,3000);
 setInterval(()=>{if(mode==="charts"&&cw.ready&&!document.hidden&&cw.sym&&cwOpenNow())cwLoad(true)},cw_REFRESH_MS);
-function cwClear(){cw.pl=[];cw.plKey="";if(cw.obj){cw.obj.remove();cw.obj=null}if(cw.obj2){cw.obj2.remove();cw.obj2=null}$("cwBaseW").hidden=true;document.querySelector(".cwm").classList.remove("cwopt")}
+function cwClear(){cwS=null;{const e=$("cwStat");if(e)e.innerHTML=""}cw.pl=[];cw.plKey="";if(cw.obj){cw.obj.remove();cw.obj=null}if(cw.obj2){cw.obj2.remove();cw.obj2=null}$("cwBaseW").hidden=true;document.querySelector(".cwm").classList.remove("cwopt")}
 // ── plans and billing ──
 const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",flow:"levels",commodities:"commodities",autopilot:"autopilot"};
 function planGate(m){if(!me||me.user.role==="admin"||!PLAN_MAP[m])return m;const v=me.user.views||[];if(v.includes(PLAN_MAP[m]))return m;return ["stocks","charts","commodities","autopilot","levels"].find(x=>v.includes(x))||"billing"}
@@ -14860,7 +14869,7 @@ document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(
  if(!mods.includes("autopilot")&&b.dataset.bm==="autopilot"&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){b.checked=true;return}
  const r=await send("POST","/api/admin/billing/modules",{user_id:b.dataset.bu,modules:mods});if(r.error)alert(r.error);abLoad()};
 // ── money flow ──
-let flowTimer=null,flowFirst=true;
+let flowTimer=null,flowFirst=true,flSector="";
 const flc=v=>v>=0?"61,255,192":"255,60,110";
 function flOrb(i){const c=i.flow>=0?"#3dffc0":"#ff5c8a",p=Math.round(50+i.flow/2);return `<div class="fl-orb" style="--c:${c};--p:${p}"><div class="ring"><i>${i.flow>0?"+":""}${i.flow}</i></div><div><b>${esc(i.symbol)}</b><span>${i.chg>0?"+":""}${i.chg.toFixed(2)}%</span></div></div>`}
 function flCard(c,neg){const lad=(c.ladder||[]).map(v=>`<i class="${v<0?"n":""}" style="--h:${Math.max(4,Math.abs(v)*46)}%"></i>`).join("");
@@ -14872,13 +14881,14 @@ function flPaint(d){if(d.error){$("flAsof").textContent=d.error;return}
  $("flOrbs").innerHTML=(d.indices||[]).map(flOrb).join("");
  const b=d.breadth,t=b.total||1,fl=t-b.in-b.out;
  $("flBreadth").innerHTML=`<div class="bar"><i class="in" style="width:${b.in/t*100}%"></i><i style="width:${fl/t*100}%"></i><i class="out" style="width:${b.out/t*100}%"></i></div><div class="lab"><span><b>${b.in}</b> stocks seeing money come in</span><span>${fl} balanced</span><span><b>${b.out}</b> seeing money go out</span></div>`;
- $("flSec").innerHTML=(d.sectors||[]).map(x=>{const a=(.1+.5*Math.abs(x.flow)/100).toFixed(2),c=flc(x.flow);return `<div class="fl-st" style="background:linear-gradient(150deg,rgba(${c},${a}),rgba(8,12,24,.9));border-color:rgba(${c},.4)"><b>${esc(x.name)}</b><span style="color:rgb(${c})">${x.flow>0?"+":""}${x.flow}</span><small>${x.chg>0?"+":""}${x.chg.toFixed(2)}% avg · ${x.n} stocks</small></div>`}).join("");
+ $("flSec").innerHTML=(d.sectors||[]).map(x=>{const a=(.1+.5*Math.abs(x.flow)/100).toFixed(2),c=flc(x.flow);return `<div class="fl-st${x.name===flSector?" on":""}" data-fsec="${esc(x.name)}" style="background:linear-gradient(150deg,rgba(${c},${a}),rgba(8,12,24,.9));border-color:rgba(${c},.4)"><b>${esc(x.name)}</b><span style="color:rgb(${c})">${x.flow>0?"+":""}${x.flow}</span><small>${x.chg>0?"+":""}${x.chg.toFixed(2)}% avg · ${x.n} stocks</small></div>`}).join("");
+ $("flSecTitle").innerHTML=d.sector?`${esc(d.sector)} only <button class="mini" id="flClear">Show all sectors</button>`:"Sectors <span class=\"sub\">tap one to filter</span>";
  $("flIn").innerHTML=d.in.length?d.in.map(c=>flCard(c,false)).join(""):'<div class="fl-empty">No stock shows strong buying yet.</div>';
  $("flOut").innerHTML=d.out.length?d.out.map(c=>flCard(c,true)).join(""):'<div class="fl-empty">No stock shows strong selling yet.</div>';
  if(flowFirst){flowFirst=false;setTimeout(()=>$("flBox").classList.remove("first"),1500)}}
-async function flowLoad(){clearTimeout(flowTimer);try{flPaint(await (await api("/api/flow")).json())}catch(e){}
+async function flowLoad(){clearTimeout(flowTimer);try{flPaint(await (await api("/api/flow"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}
  if(mode==="flow")flowTimer=setTimeout(flowLoad,15000)}
-document.getElementById("view-flow").onclick=e=>{const c=e.target.closest("[data-fs]");if(c)openChart(c.dataset.fs,"15m")};
+document.getElementById("view-flow").onclick=e=>{if(e.target.id==="flClear"){flSector="";flowLoad();return}const t=e.target.closest("[data-fsec]");if(t){flSector=flSector===t.dataset.fsec?"":t.dataset.fsec;flowLoad();return}const c=e.target.closest("[data-fs]");if(c)openChart(c.dataset.fs,"15m")};
 const PERF=["journal","history","backtest"];let perfLast="journal";
 function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m==="btst"){m="levels";lvTab="bs"}if(m==="index"||m==="options"||m==="scanner")m="charts";if(m==="futures")m="stocks";if(m==="admin"&&!(me&&me.user.role==="admin"))m="stocks";m=planGate(m);mode=m;try{localStorage.setItem("mode",m)}catch(e){}
  ensureTf();
@@ -15360,12 +15370,29 @@ function feedBadge(){const f=feedInfo;if(!f||!f.source)return ' · <span class="
  const why=f.ws_error||f.error||(f.age==null?"no price has arrived since the server started":"the last price was "+f.age+"s ago");
  return ` · <span class="fdb off" title="Prices shown are the last candle close until the feed returns. Check Admin, Data source.">○ Prices NOT live: ${esc(String(why).slice(0,110))}</span>`}
 let chList=[],swView=[],cashSet=new Set(),chCs=null,chBar=null,chBusy=false;
+// ── price line on every chart: current price, change on the day, day high and low ──
+let chS=null,cwS=null;
+function csStat(c,tfv){if(!c||!c.length)return null;const k=t=>typeof t==="string"?t.slice(0,10):typeof t==="object"&&t?t.year+"-"+String(t.month).padStart(2,"0")+"-"+String(t.day).padStart(2,"0"):new Date(t*1000).toISOString().slice(0,10),n=c.length,l=c[n-1];
+ let hi,lo,prev=null,label="Day",open=null;
+ if(tfv==="1d"||tfv==="1w"){hi=l.high;lo=l.low;prev=n>1?c[n-2].close:null;open=l.open;label=tfv==="1w"?"Week":"Day"}
+ else{const dk=k(l.time);let i=n-1;while(i>=0&&k(c[i].time)===dk)i--;const sess=c.slice(i+1);hi=Math.max(...sess.map(x=>x.high));lo=Math.min(...sess.map(x=>x.low));prev=i>=0?c[i].close:null;open=sess[0].open}
+ return {cmp:l.close,hi,lo,prev,open,label}}
+function csPaint(st,id){const el=$(id);if(!el)return;if(!st){el.innerHTML="";return}const f=v=>v==null?"–":Number(v).toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2}),base=st.prev!=null?st.prev:st.open,pct=base?(st.cmp/base-1)*100:null,ch=base?st.cmp-base:null,cl=pct==null?"":pct>=0?"up":"dn";
+ el.innerHTML=`<span class="csp">CMP <b>${f(st.cmp)}</b></span>`+(pct==null?"":`<span class="cs ${cl}">${pct>=0?"▲":"▼"} ${pct>=0?"+":""}${f(ch)} (${pct>=0?"+":""}${pct.toFixed(2)}%)</span>`)+`<span>${st.label} high <b>${f(st.hi)}</b></span><span>${st.label} low <b>${f(st.lo)}</b></span>`+(st.prev!=null?`<span>Prev close <b>${f(st.prev)}</b></span>`:`<span>Open <b>${f(st.open)}</b></span>`)}
+function csLive(st,p,id){if(!st||!(p>0))return;st.cmp=p;st.hi=Math.max(st.hi,p);st.lo=Math.min(st.lo,p);csPaint(st,id)}
+// ── the next chart: every list of charts in every tab ──
+let chLastEl=null,chLastT=0;document.addEventListener("click",e=>{chLastEl=e.target;chLastT=Date.now()},true);
+const CH_SEL="[data-chart],[data-lvc],[data-bsc],[data-boc],[data-cmchart],[data-fs],[data-ap=chart],[data-sc=chart]";
+function chSymOf(n){const d=n.dataset;return d.chart||d.lvc||d.bsc||d.boc||d.cmchart||d.fs||((d.ap==="chart"||d.sc==="chart")?d.s:"")||""}
+function chDerive(sym){if(!chLastEl||Date.now()-chLastT>2000||!chLastEl.closest)return [];const el=chLastEl.closest(CH_SEL);if(!el)return [];const box=el.closest("table,.fl,section[id^=view-]");if(!box)return [];
+ const out=[];box.querySelectorAll(CH_SEL).forEach(n=>{if(n.offsetParent===null)return;const y=chSymOf(n);if(y&&!out.includes(y))out.push(y)});return out.includes(sym)?out:[]}
+
 async function chLiveTick(){const dlg=$("chartDlg");if(chBusy||document.hidden||!dlg||!dlg.open||!chCs||!chBar||chSec||chAt)return;const el=$("chLive");
  if(chTf==='1w'){el.textContent='';return}
  if(!cwOpenNow()){el.textContent='market closed';return}
  chBusy=true;const sym=chSym;
  try{const d=await (await api('/api/ltp?symbol='+encodeURIComponent(sym))).json();if(sym!==chSym||!chCs)return;
-  if(d.p&&cwTick(chCs,chBar,d.p,chTf))el.textContent='● live '+new Date(Date.now()+19800000).toISOString().slice(11,19)+' · '+d.p.toFixed(2);else if(!d.p)el.textContent='no live price right now'}
+  if(d.p&&cwTick(chCs,chBar,d.p,chTf)){csLive(chS,d.p,'chStat');el.textContent='● live '+new Date(Date.now()+19800000).toISOString().slice(11,19)+' · '+d.p.toFixed(2)}else if(!d.p)el.textContent='no live price right now'}
  catch(e){}finally{chBusy=false}}
 setInterval(chLiveTick,3000);const chMem=new Map();
 function chFetch(sym,t,at){const k=sym+"|"+t+"|"+(at||0),h=chMem.get(k);if(h&&Date.now()-h.at<90000)return h.p;
@@ -15379,7 +15406,7 @@ function loadLW(){if(window.LightweightCharts)return Promise.resolve();
  return lwPromise||(lwPromise=new Promise((ok,no)=>{const s=document.createElement("script");s.src="/lw.js";s.onload=ok;s.onerror=()=>{lwPromise=null;no()};document.head.appendChild(s)}))}
 function paintSecDir(){document.querySelectorAll("#sectors button[data-sec]").forEach(b=>{const d=secDir[b.dataset.sec],sn=b.querySelector(".sn");if(!d||!sn||sn.querySelector(".dir"))return;const i=document.createElement("i");i.className="dir "+d.direction;i.textContent=d.direction==="Up"?"▲":d.direction==="Down"?"▼":"◆";i.title="Sector direction: "+d.direction+", "+d.above_pct+"% of stocks above their trend line";sn.append(" ",i)})}
 let chSec=false;
-function openChart(sym,t,at,isSec){chSec=!!isSec;chList=(!isSec&&mode==="stocks"&&swView.includes(sym))?swView.slice():[];chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
+function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
  if(!$("chartDlg").open)$("chartDlg").showModal();chPaintNav();drawChart()}
 function chTradeBar(d){if(d.commodity){$("chTrade").innerHTML='<span class="sub">Commodities are view-only here. Orders are not available yet.</span>';$("chTrade").onclick=null;return}
  const last=d.candles[d.candles.length-1].close,idx=d.index,sy=d.symbol,bt=(c,a,t)=>`<button class="${c}" data-ct2="${a}">${t}</button>`;
@@ -15393,7 +15420,7 @@ function initChart(){
  $("chClose").onclick=()=>$("chartDlg").close();
  {const dc=$("chDlt");try{dc.checked=localStorage.getItem("cwdelta")==="1"}catch(e){}dc.onchange=()=>{try{localStorage.setItem("cwdelta",dc.checked?"1":"0")}catch(e){}drawChart()}}
  $("chPrev").onclick=()=>chGo(-1);$("chNext").onclick=()=>chGo(1);
- $("chartDlg").addEventListener("keydown",e=>{if(e.target.closest("input,select,textarea")||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key;
+ $("chartDlg").addEventListener("keydown",e=>{if(e.target.closest("select,textarea,input:not([type=checkbox]):not([type=radio]):not([type=button])")||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key;
   if(k==="ArrowDown"||k==="j"||k==="J"){e.preventDefault();chGo(1)}else if(k==="ArrowUp"||k==="k"||k==="K"){e.preventDefault();chGo(-1)}
   else if(k==="ArrowLeft"||k==="ArrowRight"){const bs=[...$("chTfs").querySelectorAll("button")],i=bs.findIndex(b=>b.dataset.ct===chTf),n=bs[i+(k==="ArrowRight"?1:-1)];if(n){e.preventDefault();n.click()}}});
  $("chartDlg").addEventListener("close",()=>{chCs=null;chBar=null;if(chObj){chObj.remove();chObj=null}})}
@@ -15432,7 +15459,7 @@ async function drawChart(){chNewsLoad();
  chObj=ch;
  if(d.lines){const sp=ch.addLineSeries({lineWidth:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});sp.setData(d.lines.stop.map(([t,v,dr])=>({time:t,value:v,color:dr===1?up:dn})));
   const ep=ch.addLineSeries({color:ink,lineWidth:1,lineStyle:2,priceLineVisible:false,lastValueVisible:false,crosshairMarkerVisible:false});ep.setData(d.lines.ema.map(([t,v])=>({time:t,value:v})))}
- const cs=ch.addCandlestickSeries({upColor:up,downColor:dn,borderUpColor:up,borderDownColor:dn,wickUpColor:up,wickDownColor:dn});cs.setData(d.candles);chCs=(chSec||chAt)?null:cs;chBar=chCs?Object.assign({},d.candles[d.candles.length-1]):null;$("chLive").textContent="";
+ const cs=ch.addCandlestickSeries({upColor:up,downColor:dn,borderUpColor:up,borderDownColor:dn,wickUpColor:up,wickDownColor:dn});cs.setData(d.candles);chS=csStat(d.candles,chTf);csPaint(chS,"chStat");chCs=(chSec||chAt)?null:cs;chBar=chCs?Object.assign({},d.candles[d.candles.length-1]):null;$("chLive").textContent="";
  cs.setMarkers(d.markers.map(m=>m.side==="BUY"?{time:m.time,position:"belowBar",color:up,shape:"arrowUp",text:"BUY"}:{time:m.time,position:"aboveBar",color:dn,shape:"arrowDown",text:"SELL"}));
  const sg=d.signal,last=d.candles[d.candles.length-1].time,leg=[];
  if(sg){const lv=(price,color,title,style)=>{const s=ch.addLineSeries({color,lineWidth:2,lineStyle:style,priceLineVisible:false,lastValueVisible:true,crosshairMarkerVisible:false,title});s.setData([{time:sg.from,value:price},{time:last,value:price}])};
