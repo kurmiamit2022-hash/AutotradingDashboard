@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04h"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04j"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10819,10 +10819,10 @@ def portfolio_data(u, mode=None):
 
 # ── Plans and billing: the admin chooses which views each person has; prices are per month ──
 PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000)}
-PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
+PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "flow": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
 PLAN_FREE_WITH_SWING = ("tradedesk", "scanner")      # included in Swing at no extra charge
 PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
-              ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"))
+              ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"), ("/api/flow", "scanner"))
 PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)"}
 _PLAN_CACHE = {}
 
@@ -11054,6 +11054,111 @@ def api_admin_bill_unpay(request: Request, pid: str):
         return denied
     x("DELETE FROM bill_pay WHERE id=?", (pid,))
     return {"ok": True}
+
+
+# ── Money flow: where buying and selling pressure is building, from what the other tabs already collect ──
+FLOW_CACHE = {"t": 0.0, "v": None}
+FLOW_TOP = 18
+
+
+def _clamp(v, lo=-100.0, hi=100.0):
+    return max(lo, min(hi, v))
+
+
+def flow_ladder(sym, n=26):
+    """Net buying minus selling volume of the day so far, in n steps, scaled -1 to 1 (what the card draws as bars)."""
+    with LIVE_LOCK:
+        v = DELTA5.get(sym)
+        if not v:
+            return []
+        lastk = max(v)
+        lo = (lastk + 19800) // 86400 * 86400 - 19800
+        cells = [v[k][0] - v[k][1] for k in range(lo, lo + 86400, 300) if k in v]
+    if not cells:
+        return []
+    step = max(1, -(-len(cells) // n))
+    bars = [sum(cells[i:i + step]) for i in range(0, len(cells), step)][-n:]
+    top = max(abs(b) for b in bars) or 1.0
+    return [round(b / top, 2) for b in bars]
+
+
+def flow_build():
+    for tf in ("5m", "15m"):
+        ensure_fresh(tf)
+    with LOCK:
+        names = [r["symbol"] for r in STATES["5m"]["rows"] if r.get("type") != "index" and r["symbol"] not in INDICES and r["symbol"] not in SCANNER_EXCLUDE]
+        by5 = {r["symbol"]: r for r in STATES["5m"]["rows"]}
+        by15 = {r["symbol"]: r for r in STATES["15m"]["rows"]}
+    rows = add_conf(apply_live([by5[s_] for s_ in names if s_ in by5]), "5m")
+    ds = delta_scores()
+    sc = ds.get("scores") or {}
+    vals = sorted(float(r.get("val_cr") or 0) for r in rows)
+
+    def pct_of(v):
+        return (sum(1 for x_ in vals if x_ <= v) / len(vals) * 100) if vals else 0.0
+    live15 = {r["symbol"]: r for r in apply_live([by15[s_] for s_ in names if s_ in by15])}
+
+    def sig_side(r):
+        if r and (r.get("signal") or "–") != "–" and r.get("side") in ("BUY", "SELL") and not r.get("sl_hit"):
+            return r["side"]
+        return None
+    out = []
+    for r in rows:
+        sym = r["symbol"]
+        m = r.get("ltp_chg", r.get("chg"))
+        if m is None:
+            continue
+        d = sc.get(sym)
+        dscore = float(d[1]) if d else 0.0
+        s5, s15 = sig_side(r), sig_side(live15.get(sym))
+        sg = (60 if s5 == "BUY" else -60 if s5 == "SELL" else 0) + (40 if s15 == "BUY" else -40 if s15 == "SELL" else 0)
+        val = float(r.get("val_cr") or 0)
+        sign = 1 if (dscore + m * 20) >= 0 else -1
+        f = _clamp(0.40 * dscore + 0.30 * _clamp(m / 3.0 * 100) + 0.20 * sg + 0.10 * sign * pct_of(val))
+        cf = r.get("conf") or {}
+        out.append({"symbol": sym, "sector": r.get("sector") or sector_of(sym), "chg": round(float(m), 2), "ltp": round(float(r.get("ltp") or r.get("close") or 0), 2),
+                    "flow": round(f), "delta": None if not d else round(dscore), "val": round(val), "s5": s5, "s15": s15, "grade": cf.get("g") if s5 else None,
+                    "entry": r.get("entry") if s5 else None, "sl": r.get("sl") if s5 else None, "t1": r.get("tp1") if s5 else None})
+    ins = sorted([c for c in out if c["flow"] > 0], key=lambda c: -c["flow"])[:FLOW_TOP]
+    outs = sorted([c for c in out if c["flow"] < 0], key=lambda c: c["flow"])[:FLOW_TOP]
+    for c in ins + outs:
+        c["ladder"] = flow_ladder(c["symbol"])
+    sec = {}
+    for c in out:
+        a = sec.setdefault(c["sector"], {"n": 0, "chg": 0.0, "flow": 0.0, "val": 0})
+        a["n"] += 1; a["chg"] += c["chg"]; a["flow"] += c["flow"]; a["val"] += c["val"]
+    sectors = sorted(({"name": k, "n": v["n"], "chg": round(v["chg"] / v["n"], 2), "flow": round(v["flow"] / v["n"]), "val": v["val"]} for k, v in sec.items()
+                      if v["n"] >= 2 and k not in ("Others", "Indices")), key=lambda x: -x["flow"])
+    idx = []
+    for name in ("NIFTY", "BANKNIFTY", "FINNIFTY"):
+        try:
+            row = next((dict(r) for r in STATES["5m"]["rows"] if r["symbol"] == name), None)
+            if not row:
+                continue
+            row = apply_live([row])[0]
+            m = row.get("ltp_chg", row.get("chg"))
+            d = sc.get(name)
+            if m is None:
+                continue
+            idx.append({"symbol": name, "chg": round(float(m), 2), "flow": round(_clamp(0.55 * (float(d[1]) if d else 0.0) + 0.45 * _clamp(float(m) / 1.5 * 100))), "ltp": round(float(row.get("ltp") or row.get("close") or 0), 2)})
+        except Exception:
+            pass
+    return {"asof": ist_now().strftime("%H:%M:%S"), "day": ds.get("day"), "today": ist_now().strftime("%Y-%m-%d"), "indices": idx,
+            "breadth": {"in": sum(1 for c in out if c["flow"] >= 20), "out": sum(1 for c in out if c["flow"] <= -20), "total": len(out)},
+            "sectors": sectors, "in": ins, "out": outs}
+
+
+@app.get("/api/flow")
+def api_flow(request: Request):
+    if FLOW_CACHE["v"] is not None and time.time() - FLOW_CACHE["t"] < 8:
+        return FLOW_CACHE["v"]
+    try:
+        v = flow_build()
+        FLOW_CACHE.update(t=time.time(), v=v)
+        return v
+    except Exception as e:
+        print("flow:", repr(e), flush=True)
+        return FLOW_CACHE["v"] or {"error": "Money flow is not ready yet. Try again in a few seconds."}
 
 
 PF_KEEP_DAYS = 400   # a year of daily results plus a margin
@@ -13375,7 +13480,7 @@ def index():
     return brand(PAGE.replace("<head>", "<head>" + pwa_head(), 1)).replace("initial-scale=1\">", "initial-scale=1,viewport-fit=cover\">", 1)
 
 
-EARLY_THEME = '<script>try{var t=localStorage.getItem("theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>'
+EARLY_THEME = '<script>var t="dark";try{if(localStorage.getItem("theme")==="light")t="light"}catch(e){}document.documentElement.setAttribute("data-theme",t)</script>'
 
 AUTH_CSS = """
 :root{--bg:#eef1f4;--panel:#fff;--ink:#16202a;--mute:#6a7783;--line:#d9dfe5;--sell:#b3261e;--buy:#0b7a63}
@@ -13397,8 +13502,8 @@ a{color:var(--ink)}
 .warn{color:var(--sell);font-size:14px}
 :focus-visible{outline:2px solid var(--ink);outline-offset:2px}
 :root{--bg:#f3f1fb;--panel:#fff;--ink:#1c1b33;--mute:#6b6a86;--line:#e3e0f3;--sell:#e0264b;--buy:#00a77a;--acc:#6c4cf5;--g:linear-gradient(135deg,#6c4cf5,#00b8d9)}
-@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0b0b1a;--panel:#15152b;--ink:#ecebff;--mute:#9a98c0;--line:#2a2950;--sell:#ff5c7c;--buy:#27f0b0;--acc:#8b6cff;--g:linear-gradient(135deg,#8b6cff,#2de2ff)}}
-:root[data-theme=dark]{--bg:#0b0b1a;--panel:#15152b;--ink:#ecebff;--mute:#9a98c0;--line:#2a2950;--sell:#ff5c7c;--buy:#27f0b0;--acc:#8b6cff;--g:linear-gradient(135deg,#8b6cff,#2de2ff);color-scheme:dark}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#060912;--panel:#0e1426;--ink:#dbe7ff;--mute:#8fa3c7;--line:#1d2b4d;--sell:#ff5c8a;--buy:#3dffc0;--acc:#4f9dff;--g:linear-gradient(135deg,#2f7bff,#19d3c5)}}
+:root[data-theme=dark]{--bg:#060912;--panel:#0e1426;--ink:#dbe7ff;--mute:#8fa3c7;--line:#1d2b4d;--sell:#ff5c8a;--buy:#3dffc0;--acc:#4f9dff;--g:linear-gradient(135deg,#2f7bff,#19d3c5);color-scheme:dark}
 :root[data-theme=light]{color-scheme:light}
 body{background:radial-gradient(900px 500px at 10% -10%,rgba(108,76,245,.28),transparent 60%),radial-gradient(800px 460px at 100% 100%,rgba(0,184,217,.22),transparent 55%),var(--bg)}
 form,.box{border:0;border-radius:20px;box-shadow:0 20px 60px rgba(60,40,160,.25)}
@@ -13515,7 +13620,7 @@ PAGE = r"""<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>SignalDesk</title>
-<script>try{var t=localStorage.getItem("theme");if(t==="dark"||t==="light")document.documentElement.setAttribute("data-theme",t)}catch(e){}</script>
+<script>var t="dark";try{if(localStorage.getItem("theme")==="light")t="light"}catch(e){}document.documentElement.setAttribute("data-theme",t)</script>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
@@ -13734,12 +13839,12 @@ td.act{white-space:nowrap}
 --buy:#00a77a;--buy-bg:#d3f7ea;--sell:#e0264b;--sell-bg:#ffe0e7;--flat:#ece9f8;
 --acc:#6c4cf5;--acc2:#00b8d9;--hot:#ff9f1a;--glowb:0,196,140;--glows:255,59,95;
 --shadow:0 6px 20px rgba(76,56,180,.09);--g:linear-gradient(135deg,#6c4cf5,#00b8d9)}
-@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#0b0b1a;--panel:#15152b;--ink:#ecebff;--mute:#9a98c0;--line:#2a2950;
---buy:#27f0b0;--buy-bg:#0c3b31;--sell:#ff5c7c;--sell-bg:#451526;--flat:#201f3d;
---acc:#8b6cff;--acc2:#2de2ff;--hot:#ffb347;--shadow:0 6px 24px rgba(0,0,0,.45);--g:linear-gradient(135deg,#8b6cff,#2de2ff)}}
-:root[data-theme=dark]{--bg:#0b0b1a;--panel:#15152b;--ink:#ecebff;--mute:#9a98c0;--line:#2a2950;
---buy:#27f0b0;--buy-bg:#0c3b31;--sell:#ff5c7c;--sell-bg:#451526;--flat:#201f3d;
---acc:#8b6cff;--acc2:#2de2ff;--hot:#ffb347;--shadow:0 6px 24px rgba(0,0,0,.45);--g:linear-gradient(135deg,#8b6cff,#2de2ff);color-scheme:dark}
+@media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#060912;--panel:#0e1426;--ink:#dbe7ff;--mute:#8fa3c7;--line:#1d2b4d;
+--buy:#3dffc0;--buy-bg:#0a3a33;--sell:#ff5c8a;--sell-bg:#3d1230;--flat:#121b33;
+--acc:#4f9dff;--acc2:#3dffc0;--hot:#ffb347;--shadow:0 6px 24px rgba(0,0,0,.45);--g:linear-gradient(135deg,#2f7bff,#19d3c5)}}
+:root[data-theme=dark]{--bg:#060912;--panel:#0e1426;--ink:#dbe7ff;--mute:#8fa3c7;--line:#1d2b4d;
+--buy:#3dffc0;--buy-bg:#0a3a33;--sell:#ff5c8a;--sell-bg:#3d1230;--flat:#121b33;
+--acc:#4f9dff;--acc2:#3dffc0;--hot:#ffb347;--shadow:0 6px 24px rgba(0,0,0,.45);--g:linear-gradient(135deg,#2f7bff,#19d3c5);color-scheme:dark}
 :root[data-theme=light]{color-scheme:light}
 body{background:radial-gradient(1000px 520px at 8% -8%,rgba(108,76,245,.20),transparent 60%),radial-gradient(900px 480px at 100% 0,rgba(0,184,217,.16),transparent 55%),var(--bg);background-attachment:fixed}
 h1{font-size:30px;font-weight:700;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent;display:flex;align-items:center;gap:10px}
@@ -13849,6 +13954,100 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  #chart{height:55vh!important}
 }
 @media(display-mode:standalone){body{-webkit-user-select:none;user-select:none}input,textarea{-webkit-user-select:text;user-select:text}}
+
+/* ── Neon theme (dark): glass panels, glowing edges, grid backdrop ── */
+:root[data-theme=dark]{--shadow:0 10px 30px -14px rgba(0,0,0,.8);--glowb:61,255,192;--glows:255,92,138;color-scheme:dark}
+:root[data-theme=dark] body{background:radial-gradient(900px 480px at 6% -10%,rgba(61,255,192,.10),transparent 60%),radial-gradient(900px 480px at 100% -4%,rgba(255,60,110,.11),transparent 60%),radial-gradient(700px 500px at 50% 110%,rgba(79,157,255,.08),transparent 60%),#060912;background-attachment:fixed}
+:root[data-theme=dark] body:before{content:"";position:fixed;inset:0;pointer-events:none;z-index:0;background:repeating-linear-gradient(0deg,rgba(255,255,255,.022) 0 1px,transparent 1px 36px),repeating-linear-gradient(90deg,rgba(255,255,255,.018) 0 1px,transparent 1px 36px);mask-image:linear-gradient(#000,transparent 75%)}
+:root[data-theme=dark] main{position:relative;z-index:1}
+:root[data-theme=dark] h1{background:linear-gradient(90deg,#3dffc0,#6ab7ff 55%,#ff5c8a);-webkit-background-clip:text;background-clip:text;color:transparent;letter-spacing:.04em;text-shadow:none;filter:drop-shadow(0 0 14px rgba(61,255,192,.25))}
+:root[data-theme=dark] h2,:root[data-theme=dark] h3{letter-spacing:.04em}
+:root[data-theme=dark] .wrap,:root[data-theme=dark] .card,:root[data-theme=dark] .hkpi div,:root[data-theme=dark] .osig,:root[data-theme=dark] .orows,:root[data-theme=dark] .stat,:root[data-theme=dark] .tally,:root[data-theme=dark] .idx,:root[data-theme=dark] .sectors button,:root[data-theme=dark] .idx div{
+ background:linear-gradient(160deg,rgba(79,157,255,.07),rgba(10,15,30,.86) 55%)!important;border:1px solid rgba(120,160,255,.16)!important;box-shadow:0 0 0 1px rgba(255,255,255,.02) inset,0 12px 32px -18px rgba(0,0,0,.9);backdrop-filter:blur(6px)}
+:root[data-theme=dark] .idx div::after{background:linear-gradient(135deg,#3dffc0,#4f9dff);opacity:.16}
+:root[data-theme=dark] .sectors button.pos{background:linear-gradient(160deg,rgba(61,255,192,.20),rgba(8,14,28,.9) 62%)!important;border-color:rgba(61,255,192,.35)!important}
+:root[data-theme=dark] .sectors button.neg{background:linear-gradient(160deg,rgba(255,60,110,.20),rgba(8,14,28,.9) 62%)!important;border-color:rgba(255,92,138,.35)!important}
+:root[data-theme=dark] .sectors button:hover{box-shadow:0 0 22px -4px rgba(79,157,255,.5)}
+:root[data-theme=dark] .sectors button[aria-pressed=true]{box-shadow:0 0 0 2px #4f9dff,0 0 26px -4px rgba(79,157,255,.7)}
+:root[data-theme=dark] thead th{background:rgba(79,157,255,.08);color:#8fa3c7;border-bottom:1px solid rgba(120,160,255,.2);letter-spacing:.12em}
+:root[data-theme=dark] tbody tr:hover td{background:rgba(79,157,255,.09)}
+:root[data-theme=dark] td{border-bottom-color:rgba(120,160,255,.1)}
+:root[data-theme=dark] .mode{background:rgba(10,16,32,.78);border:1px solid rgba(120,160,255,.18);backdrop-filter:blur(10px);box-shadow:0 12px 34px -16px #000}
+:root[data-theme=dark] .mode button:hover{background:rgba(79,157,255,.12)}
+:root[data-theme=dark] .mode button[aria-pressed=true],:root[data-theme=dark] .mode button[aria-pressed=true]:hover{background:linear-gradient(135deg,#1f6bff,#14d3c0);color:#fff;box-shadow:0 0 20px -2px rgba(31,107,255,.7)}
+:root[data-theme=dark] .mode button[data-m=stocks][aria-pressed=true],:root[data-theme=dark] .mode button[data-m=charts][aria-pressed=true],:root[data-theme=dark] .mode button[data-m=autopilot][aria-pressed=true]{background:linear-gradient(135deg,#1f6bff,#14d3c0);color:#fff}
+:root[data-theme=dark] .mode button[data-m=flow]:not([aria-pressed=true]){color:#3dffc0;font-weight:800}
+:root[data-theme=dark] .seg{background:rgba(10,16,32,.78);border:1px solid rgba(120,160,255,.18)}
+:root[data-theme=dark] .seg button[aria-pressed=true],:root[data-theme=dark] .btn,:root[data-theme=dark] .chp,:root[data-theme=dark] .tag,:root[data-theme=dark] #snd[aria-pressed=true],:root[data-theme=dark] .seg.tm button[data-tm=paper][aria-pressed=true]{background:linear-gradient(135deg,#1f6bff,#14d3c0);color:#fff}
+:root[data-theme=dark] .btn{box-shadow:0 6px 22px -6px rgba(31,107,255,.7)}
+:root[data-theme=dark] .btn:hover:not(:disabled){box-shadow:0 10px 28px -6px rgba(20,211,192,.7)}
+:root[data-theme=dark] .btn.go{background:linear-gradient(135deg,#00b37e,#3dffc0);color:#02150e;box-shadow:0 6px 22px -6px rgba(61,255,192,.6)}
+:root[data-theme=dark] .btn.ghost{background:rgba(10,16,32,.7);color:var(--ink);border:1px solid rgba(120,160,255,.25);box-shadow:none}
+:root[data-theme=dark] .mini{border-color:rgba(79,157,255,.6);color:#8dc2ff}:root[data-theme=dark] .mini:hover{background:#2f7bff;color:#fff;box-shadow:0 0 16px -2px rgba(47,123,255,.8)}
+:root[data-theme=dark] .mini.go{background:linear-gradient(135deg,#00b37e,#3dffc0);color:#02150e;border-color:transparent}
+:root[data-theme=dark] button.mini[data-trade]{background:linear-gradient(135deg,#1f6bff,#14d3c0)}
+:root[data-theme=dark] .pill.BUY{background:linear-gradient(135deg,#00a874,#3dffc0);color:#02150e;box-shadow:0 0 16px rgba(61,255,192,.55)}
+:root[data-theme=dark] .pill.SELL{background:linear-gradient(135deg,#ff2d6e,#ff7a9c);color:#fff;box-shadow:0 0 16px rgba(255,60,110,.55)}
+:root[data-theme=dark] input,:root[data-theme=dark] select,:root[data-theme=dark] textarea{background:rgba(6,10,22,.85);color:var(--ink);border:1px solid rgba(120,160,255,.22);border-radius:10px}
+:root[data-theme=dark] input:focus,:root[data-theme=dark] select:focus,:root[data-theme=dark] textarea:focus{outline:0;border-color:#4f9dff;box-shadow:0 0 0 3px rgba(79,157,255,.25),0 0 18px -4px rgba(79,157,255,.6)}
+:root[data-theme=dark] dialog{background:#0a1022;color:var(--ink);border:1px solid rgba(120,160,255,.22);box-shadow:0 30px 90px -10px #000,0 0 40px -10px rgba(79,157,255,.35)}
+:root[data-theme=dark] dialog::backdrop{background:rgba(2,4,12,.72);backdrop-filter:blur(5px)}
+:root[data-theme=dark] .banner.paper{background:linear-gradient(90deg,rgba(79,157,255,.16),rgba(61,255,192,.10));border:1px solid rgba(79,157,255,.25)}
+:root[data-theme=dark] .banner.live{background:linear-gradient(90deg,rgba(255,60,110,.22),rgba(255,159,26,.14));border:1px solid rgba(255,92,138,.35)}
+:root[data-theme=dark] #toast{background:linear-gradient(135deg,#1f6bff,#ff2d6e);box-shadow:0 16px 44px -10px rgba(0,0,0,.9),0 0 30px -6px rgba(79,157,255,.6)}
+:root[data-theme=dark] .tally .buy b{color:#3dffc0;text-shadow:0 0 18px rgba(61,255,192,.6)}:root[data-theme=dark] .tally .sell b{color:#ff5c8a;text-shadow:0 0 18px rgba(255,92,138,.6)}
+:root[data-theme=dark] .up,:root[data-theme=dark] .pnlup{color:#3dffc0;text-shadow:0 0 14px rgba(61,255,192,.35)}:root[data-theme=dark] .dn,:root[data-theme=dark] .pnldn{color:#ff5c8a;text-shadow:0 0 14px rgba(255,92,138,.35)}
+:root[data-theme=dark] .hkpi div .v{font-family:ui-monospace,Menlo,monospace}
+:root[data-theme=dark] tr.dok{background:rgba(61,255,192,.07)}
+:root[data-theme=dark] #themeBtn,:root[data-theme=dark] #snd{background:rgba(10,16,32,.78);border:1px solid rgba(120,160,255,.22)}
+:root[data-theme=dark] ::-webkit-scrollbar{width:10px;height:10px}:root[data-theme=dark] ::-webkit-scrollbar-thumb{background:rgba(79,157,255,.35);border-radius:99px;border:2px solid #060912}:root[data-theme=dark] ::-webkit-scrollbar-track{background:transparent}
+:root[data-theme=dark] ::selection{background:rgba(79,157,255,.4)}
+:root[data-theme=dark] #cwList button[aria-selected=true]:not(.fg):not(.fr){background:linear-gradient(135deg,#1f6bff,#14d3c0);color:#fff;box-shadow:0 0 18px -4px rgba(31,107,255,.8)}
+:root[data-theme=dark] .fl{border-radius:18px}
+@media(max-width:640px){:root[data-theme=dark] .mode{border-radius:16px 16px 0 0;box-shadow:0 -10px 30px -10px #000}}
+
+.fl{position:relative;overflow:hidden;border-radius:18px;padding:18px;color:#dbe7ff;background:radial-gradient(900px 420px at 8% -10%,rgba(0,255,170,.13),transparent 60%),radial-gradient(900px 420px at 100% 0,rgba(255,45,110,.14),transparent 60%),#060912;border:1px solid rgba(120,160,255,.14);font-variant-numeric:tabular-nums}
+.fl:before{content:"";position:absolute;inset:0;pointer-events:none;background:repeating-linear-gradient(0deg,rgba(255,255,255,.025) 0 1px,transparent 1px 34px),repeating-linear-gradient(90deg,rgba(255,255,255,.02) 0 1px,transparent 1px 34px);mask-image:linear-gradient(#000,transparent 85%)}
+.fl>*{position:relative}
+.fl-top{display:flex;flex-wrap:wrap;align-items:center;gap:14px;justify-content:space-between;margin-bottom:14px}
+.fl-title{font-size:22px;font-weight:800;letter-spacing:.14em;text-transform:uppercase;background:linear-gradient(90deg,#3dffc0,#6ab7ff 50%,#ff5c8a);-webkit-background-clip:text;background-clip:text;color:transparent}
+.fl-live{display:flex;align-items:center;gap:8px;font-size:12px;color:#8fa3c7}
+.fl-dot{width:9px;height:9px;border-radius:50%;background:#3dffc0;box-shadow:0 0 0 0 rgba(61,255,192,.7);animation:flp 1.8s infinite}
+@keyframes flp{70%{box-shadow:0 0 0 10px rgba(61,255,192,0)}100%{box-shadow:0 0 0 0 rgba(61,255,192,0)}}
+.fl-orbs{display:flex;flex-wrap:wrap;gap:14px}
+.fl-orb{--c:#3dffc0;--p:50;display:flex;align-items:center;gap:10px;padding:8px 14px 8px 8px;border-radius:999px;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08)}
+.fl-orb .ring{width:54px;height:54px;border-radius:50%;background:conic-gradient(var(--c) calc(var(--p)*1%),rgba(255,255,255,.09) 0);display:grid;place-items:center;filter:drop-shadow(0 0 8px var(--c))}
+.fl-orb .ring i{width:42px;height:42px;border-radius:50%;background:#070c18;display:grid;place-items:center;font:700 13px/1 ui-monospace,Menlo,monospace;font-style:normal;color:var(--c)}
+.fl-orb b{display:block;font-size:12px;letter-spacing:.08em;color:#9fb2d6}.fl-orb span{font:700 16px ui-monospace,Menlo,monospace;color:var(--c)}
+.fl-breadth{margin:6px 0 16px}.fl-breadth .bar{display:flex;height:12px;border-radius:99px;overflow:hidden;background:rgba(255,255,255,.07)}
+.fl-breadth .bar i{display:block;height:100%;transition:width .8s}.fl-breadth .in{background:linear-gradient(90deg,#00c98d,#3dffc0);box-shadow:0 0 14px #3dffc0}.fl-breadth .out{background:linear-gradient(90deg,#ff5c8a,#ff2d6e);box-shadow:0 0 14px #ff2d6e}
+.fl-breadth .lab{display:flex;flex-wrap:wrap;gap:4px 14px;justify-content:space-between;font-size:12px;margin-top:6px;color:#8fa3c7}.fl-breadth .lab b{color:#fff}
+.fl-h{font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:#8fa3c7;margin:14px 0 8px}
+.fl-sec{display:grid;grid-template-columns:repeat(auto-fill,minmax(128px,1fr));gap:8px}
+.fl-st{border-radius:12px;padding:9px 11px;border:1px solid rgba(255,255,255,.07);transition:transform .2s}.fl-st:hover{transform:translateY(-2px)}
+.fl-st b{display:block;font-size:12px;color:#e8f0ff;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.fl-st span{font:700 15px ui-monospace,Menlo,monospace}.fl-st small{display:block;color:#9fb2d6;font-size:11px}
+.fl-cols{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:6px}@media(max-width:900px){.fl-cols{grid-template-columns:1fr}}
+.fl-ch{font-size:13px;font-weight:800;letter-spacing:.18em;text-transform:uppercase;margin:0 0 10px;display:flex;align-items:center;gap:8px}
+.fl-ch.g{color:#3dffc0;text-shadow:0 0 14px rgba(61,255,192,.6)}.fl-ch.r{color:#ff5c8a;text-shadow:0 0 14px rgba(255,92,138,.6)}
+.fl-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:10px}
+.fl-card{--c:61,255,192;position:relative;border-radius:14px;padding:12px 12px 10px;cursor:pointer;background:linear-gradient(160deg,rgba(var(--c),.16),rgba(8,12,24,.92) 55%);border:1px solid rgba(var(--c),.35);box-shadow:0 0 0 1px rgba(var(--c),.06) inset,0 8px 26px -12px rgba(var(--c),.55);transition:transform .2s,box-shadow .2s;overflow:hidden}
+.fl-card.r{--c:255,60,110}.fl-card:hover{transform:translateY(-3px);box-shadow:0 0 0 1px rgba(var(--c),.3) inset,0 14px 34px -10px rgba(var(--c),.8)}
+.fl.first .fl-card{animation:flin .5s both}@keyframes flin{from{opacity:0;transform:translateY(10px)}}
+.fl-card .hd{display:flex;align-items:center;gap:9px}.fl-card .bd{width:30px;height:30px;border-radius:9px;display:grid;place-items:center;font-weight:800;font-size:12px;color:#fff;background:linear-gradient(135deg,rgba(var(--c),.9),rgba(var(--c),.35))}
+.fl-card .nm{flex:1;min-width:0}.fl-card .nm b{display:block;font-size:14px;color:#fff}.fl-card .nm small{display:block;font-size:11px;color:#9fb2d6;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fl-card .sc{--p:50;width:40px;height:40px;border-radius:50%;background:conic-gradient(rgb(var(--c)) calc(var(--p)*1%),rgba(255,255,255,.1) 0);display:grid;place-items:center}.fl-card .sc i{width:31px;height:31px;border-radius:50%;background:#070c18;display:grid;place-items:center;font:700 11px ui-monospace,Menlo,monospace;font-style:normal;color:rgb(var(--c))}
+.fl-card .big{font:800 30px/1.1 ui-monospace,Menlo,monospace;margin:8px 0 2px;color:rgb(var(--c));text-shadow:0 0 18px rgba(var(--c),.7)}
+.fl-card .px{font-size:11px;color:#9fb2d6}
+.fl-card .chips{display:flex;flex-wrap:wrap;gap:5px;margin:7px 0}.fl-card .chips span{font-size:10px;font-weight:700;letter-spacing:.06em;padding:2px 7px;border-radius:99px;background:rgba(var(--c),.15);color:rgb(var(--c));border:1px solid rgba(var(--c),.35)}
+.fl-card .chips span.mute{background:rgba(255,255,255,.05);border-color:rgba(255,255,255,.12);color:#9fb2d6}
+.fl-lad{display:flex;align-items:center;gap:2px;height:44px;margin:4px 0 6px}.fl-lad i{flex:1;position:relative;height:100%}
+.fl-lad i:after{content:"";position:absolute;left:0;right:0;border-radius:2px;height:var(--h);background:linear-gradient(rgba(61,255,192,.95),rgba(61,255,192,.35));box-shadow:0 0 8px rgba(61,255,192,.55);bottom:50%}
+.fl-lad i.n:after{bottom:auto;top:50%;background:linear-gradient(rgba(255,60,110,.35),rgba(255,60,110,.95));box-shadow:0 0 8px rgba(255,60,110,.55)}
+.fl.first .fl-lad i:after{animation:flg .8s both}@keyframes flg{from{height:0}}
+.fl-card .ft{display:flex;justify-content:space-between;gap:6px;font-size:10.5px;color:#9fb2d6;border-top:1px solid rgba(255,255,255,.08);padding-top:6px}.fl-card .ft b{color:#e8f0ff;font-weight:600}
+.fl-note{margin-top:16px;font-size:11px;color:#6f84a9;line-height:1.5}
+.fl-empty{padding:30px;text-align:center;color:#8fa3c7}
+@media(prefers-reduced-motion:reduce){.fl *,.fl{animation:none!important;transition:none!important}}
 </style></head><body><main>
 <header>
  <div><h1>SignalDesk</h1><div class="sub" id="meta">Loading first scan…</div></div>
@@ -13859,7 +14058,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="banner paper" id="banner"></div>
 <div class="banner live" id="dpBanner" hidden>You are signed in with the default admin password. Change it under Account now. Anyone who knows it can sign in as admin.</div>
 <div class="note" id="killBar" hidden style="margin:0 0 10px;border-color:var(--sell);color:var(--sell)"></div>
-<nav class="mode" id="mode" aria-label="View"><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
+<nav class="mode" id="mode" aria-label="View"><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="flow">Money Flow</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
 <section id="view-stocks">
 <div class="idx" id="idxTiles"></div>
 <div class="sechead"><b>Sectors</b><span class="sub" id="secnote"></span></div>
@@ -14009,6 +14208,14 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <button class="btn" id="kzTrip" style="background:var(--sell);color:#fff">Stop trading for today</button>
   <input id="kzPin" type="password" placeholder="Order PIN" size="8" autocomplete="off" hidden><button class="btn go" id="kzReset" hidden>Resume trading</button></div>
  <div class="sub" id="kzMsg" style="margin-top:6px"></div></div>
+</section>
+<section id="view-flow" hidden>
+ <div class="fl first" id="flBox"><div class="fl-top"><div><div class="fl-title">Smart Money Flow</div><div class="fl-live"><span class="fl-dot"></span><span id="flAsof">Loading</span></div></div><div class="fl-orbs" id="flOrbs"></div></div>
+  <div class="fl-breadth" id="flBreadth"></div>
+  <div class="fl-h">Sectors</div><div class="fl-sec" id="flSec"></div>
+  <div class="fl-cols"><div><div class="fl-ch g">&#9650; Money flowing in</div><div class="fl-grid" id="flIn"></div></div>
+   <div><div class="fl-ch r">&#9660; Money flowing out</div><div class="fl-grid" id="flOut"></div></div></div>
+  <div class="fl-note">Flow is worked out on this site from price moves, buying and selling volume, signals on the 5 and 15 minute charts and traded value. It is not exchange-reported institutional data. Tap a card to open its chart.</div></div>
 </section>
 <section id="view-levels" hidden>
 <div class="note" id="lvNote" style="margin:0 0 10px">Stocks at a turning point: near a 52 week high or low, through last month's high or low, or a recent signal with one of those levels behind it.</div>
@@ -14624,7 +14831,7 @@ setInterval(cwLiveTick,3000);
 setInterval(()=>{if(mode==="charts"&&cw.ready&&!document.hidden&&cw.sym&&cwOpenNow())cwLoad(true)},cw_REFRESH_MS);
 function cwClear(){cw.pl=[];cw.plKey="";if(cw.obj){cw.obj.remove();cw.obj=null}if(cw.obj2){cw.obj2.remove();cw.obj2=null}$("cwBaseW").hidden=true;document.querySelector(".cwm").classList.remove("cwopt")}
 // ── plans and billing ──
-const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",commodities:"commodities",autopilot:"autopilot"};
+const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",flow:"levels",commodities:"commodities",autopilot:"autopilot"};
 function planGate(m){if(!me||me.user.role==="admin"||!PLAN_MAP[m])return m;const v=me.user.views||[];if(v.includes(PLAN_MAP[m]))return m;return ["stocks","charts","commodities","autopilot","levels"].find(x=>v.includes(x))||"billing"}
 function planNav(){if(!me)return;const adm=me.user.role==="admin",v=me.user.views||[];document.querySelectorAll("#mode button").forEach(b=>{const k=PLAN_MAP[b.dataset.m];if(k&&!adm)b.hidden=!v.includes(k)});if(mode&&planGate(mode)!==mode)setMode(mode)}
 const rs=v=>v==null?"–":"₹"+Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
@@ -14652,13 +14859,34 @@ document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
 document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(!b.dataset.bu)return;const mods=[...document.querySelectorAll(`#abTable [data-bu="${b.dataset.bu}"]`)].filter(i=>i.checked).map(i=>i.dataset.bm);
  if(!mods.includes("autopilot")&&b.dataset.bm==="autopilot"&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){b.checked=true;return}
  const r=await send("POST","/api/admin/billing/modules",{user_id:b.dataset.bu,modules:mods});if(r.error)alert(r.error);abLoad()};
+// ── money flow ──
+let flowTimer=null,flowFirst=true;
+const flc=v=>v>=0?"61,255,192":"255,60,110";
+function flOrb(i){const c=i.flow>=0?"#3dffc0":"#ff5c8a",p=Math.round(50+i.flow/2);return `<div class="fl-orb" style="--c:${c};--p:${p}"><div class="ring"><i>${i.flow>0?"+":""}${i.flow}</i></div><div><b>${esc(i.symbol)}</b><span>${i.chg>0?"+":""}${i.chg.toFixed(2)}%</span></div></div>`}
+function flCard(c,neg){const lad=(c.ladder||[]).map(v=>`<i class="${v<0?"n":""}" style="--h:${Math.max(4,Math.abs(v)*46)}%"></i>`).join("");
+ const chips=[`<span>${neg?"Selling pressure":"Buying pressure"}</span>`,c.s5?`<span>5m ${c.s5}</span>`:"",c.s15?`<span>15m ${c.s15}</span>`:"",c.grade?`<span>Grade ${esc(c.grade)}</span>`:""].join("");
+ const lv=c.entry?`<span>In <b>${c.entry}</b></span><span>Stop <b>${c.sl}</b></span><span>T1 <b>${c.t1}</b></span>`:`<span>Traded <b>&#8377;${Number(c.val).toLocaleString("en-IN")} Cr</b></span><span>Buy vs sell <b>${c.delta==null?"–":(c.delta>0?"+":"")+c.delta}</b></span>`;
+ return `<div class="fl-card${neg?" r":""}" data-fs="${esc(c.symbol)}"><div class="hd"><div class="bd">${esc(c.symbol.slice(0,2))}</div><div class="nm"><b>${esc(c.symbol)}</b><small>${esc(c.sector||"")}</small></div><div class="sc" style="--p:${Math.abs(c.flow)}"><i>${Math.abs(c.flow)}</i></div></div><div class="big">${c.chg>0?"+":""}${c.chg.toFixed(2)}%</div><div class="px">&#8377;${Number(c.ltp).toLocaleString("en-IN")}</div><div class="chips">${chips}</div><div class="fl-lad">${lad}</div><div class="ft">${lv}</div></div>`}
+function flPaint(d){if(d.error){$("flAsof").textContent=d.error;return}
+ $("flAsof").textContent=(d.day&&d.day!==d.today?"Last session "+d.day+" · ":"Live · ")+d.asof;
+ $("flOrbs").innerHTML=(d.indices||[]).map(flOrb).join("");
+ const b=d.breadth,t=b.total||1,fl=t-b.in-b.out;
+ $("flBreadth").innerHTML=`<div class="bar"><i class="in" style="width:${b.in/t*100}%"></i><i style="width:${fl/t*100}%"></i><i class="out" style="width:${b.out/t*100}%"></i></div><div class="lab"><span><b>${b.in}</b> stocks seeing money come in</span><span>${fl} balanced</span><span><b>${b.out}</b> seeing money go out</span></div>`;
+ $("flSec").innerHTML=(d.sectors||[]).map(x=>{const a=(.1+.5*Math.abs(x.flow)/100).toFixed(2),c=flc(x.flow);return `<div class="fl-st" style="background:linear-gradient(150deg,rgba(${c},${a}),rgba(8,12,24,.9));border-color:rgba(${c},.4)"><b>${esc(x.name)}</b><span style="color:rgb(${c})">${x.flow>0?"+":""}${x.flow}</span><small>${x.chg>0?"+":""}${x.chg.toFixed(2)}% avg · ${x.n} stocks</small></div>`}).join("");
+ $("flIn").innerHTML=d.in.length?d.in.map(c=>flCard(c,false)).join(""):'<div class="fl-empty">No stock shows strong buying yet.</div>';
+ $("flOut").innerHTML=d.out.length?d.out.map(c=>flCard(c,true)).join(""):'<div class="fl-empty">No stock shows strong selling yet.</div>';
+ if(flowFirst){flowFirst=false;setTimeout(()=>$("flBox").classList.remove("first"),1500)}}
+async function flowLoad(){clearTimeout(flowTimer);try{flPaint(await (await api("/api/flow")).json())}catch(e){}
+ if(mode==="flow")flowTimer=setTimeout(flowLoad,15000)}
+document.getElementById("view-flow").onclick=e=>{const c=e.target.closest("[data-fs]");if(c)openChart(c.dataset.fs,"15m")};
 const PERF=["journal","history","backtest"];let perfLast="journal";
 function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m==="btst"){m="levels";lvTab="bs"}if(m==="index"||m==="options"||m==="scanner")m="charts";if(m==="futures")m="stocks";if(m==="admin"&&!(me&&me.user.role==="admin"))m="stocks";m=planGate(m);mode=m;try{localStorage.setItem("mode",m)}catch(e){}
  ensureTf();
- const vm={stocks:"stocks",futures:"stocks",charts:"charts",commodities:"commodities",autopilot:"autopilot",levels:"levels",billing:(me&&me.user.role==="admin"?"abilling":"billing"),journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
- ["stocks","charts","commodities","autopilot","levels","billing","abilling","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
+ const vm={stocks:"stocks",futures:"stocks",charts:"charts",commodities:"commodities",autopilot:"autopilot",levels:"levels",flow:"flow",billing:(me&&me.user.role==="admin"?"abilling":"billing"),journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
+ ["stocks","charts","commodities","autopilot","levels","flow","billing","abilling","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
  if(m!=="levels")clearTimeout(btstTimer);
  if(m==="levels")lvLoad();else clearTimeout(lvTimer);
+ if(m==="flow")flowLoad();else clearTimeout(flowTimer);
  if(m==="journal"){kzLoad()}
  if(m==="billing")billLoad();
  if(m==="admin")akLoad();
@@ -14700,13 +14928,13 @@ function initFlash(){const b=$("snd");const paint=()=>{b.setAttribute("aria-pres
  $("toast").onclick=()=>$("toast").classList.remove("show");
  document.addEventListener("visibilitychange",()=>{if(!document.hidden){newCount=0;document.title="SignalDesk"}})}
 // ── theme (auto / light / dark) and paper / live switch ──
-let themePref="auto";try{themePref=localStorage.getItem("theme")||"auto"}catch(e){}
-function paintTheme(){const r=document.documentElement;if(themePref==="auto")r.removeAttribute("data-theme");else r.setAttribute("data-theme",themePref);
- $("themeBtn").textContent=themePref==="dark"?"🌙 Dark":themePref==="light"?"☀️ Light":"◐ Auto";if($("chartDlg").open&&chSym)drawChart()}
+let themePref="dark";try{themePref=localStorage.getItem("theme")==="light"?"light":"dark"}catch(e){}
+function paintTheme(){const r=document.documentElement;if(themePref==="auto")r.setAttribute("data-theme","dark");else r.setAttribute("data-theme",themePref);
+ $("themeBtn").textContent=themePref==="dark"?"🌙 Dark":"☀️ Light";if($("chartDlg").open&&chSym)drawChart()}
 function paintMode(){const live=tradeInfo&&tradeInfo.mode==="live";$("modeSw").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",String((b.dataset.tm==="live")===!!live)));
  const lb=$("modeSw").querySelector('[data-tm=live]');lb.title=tradeInfo&&tradeInfo.live_blocker?tradeInfo.live_blocker:"Send real orders to your broker";lb.classList.toggle("off",!!(tradeInfo&&tradeInfo.live_blocker))}
 function initModes(){paintTheme();
- $("themeBtn").onclick=()=>{themePref=themePref==="auto"?"dark":themePref==="dark"?"light":"auto";try{localStorage.setItem("theme",themePref)}catch(e){}paintTheme()};
+ $("themeBtn").onclick=()=>{themePref=themePref==="dark"?"light":"dark";try{localStorage.setItem("theme",themePref)}catch(e){}paintTheme()};
  $("modeSw").onclick=async e=>{const b=e.target.closest("button");if(!b||!tradeInfo)return;const want=b.dataset.tm;if(want===tradeInfo.mode)return;
   if(want==="live"){if(tradeInfo.live_blocker){alert(tradeInfo.live_blocker);return}
    const pin=prompt("Switching to LIVE trading. Orders will go to your real broker account.\nEnter your order PIN to continue.");if(pin===null)return;

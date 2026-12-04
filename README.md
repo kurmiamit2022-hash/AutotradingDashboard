@@ -342,3 +342,13 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
   - Reversal, 2:00 to 3:15 pm (`MS_A_END` to `MS_B_END`): with NIFTY reversing, the 5 minute BUY signals on stocks up between 1% and 3% (`MS_B_MIN`, `MS_B_MAX`), or the SELL signals on stocks down between 1% and 3%. NIFTY reversing is judged from today's own candles only, with no comparison to yesterday: its day low came after its day high and it is now at least 0.4% up from that low (BUY side), or its day high came after its day low and it is now at least 0.4% down from that high (SELL side) (`MS_REV_PCT`). Only that side is listed; `MS_REV_BOTH=1` lists both sides whenever NIFTY is reversing.
   - Only signals formed today are listed. A signal whose stop was hit, or whose price is already past T1, shows as passed.
   - These two lists are not held back by the market guard or the delta rule.
+
+## Smart Money Flow (2026-12-04i)
+- New Money Flow tab, next to Scanner (it comes with the Scanner view in the plan, so Swing includes it).
+- A live board that refreshes every 15 seconds: flow gauges for NIFTY, BANKNIFTY and FINNIFTY, how many stocks see money coming in or going out, a sector heat strip, and cards for the strongest stocks on each side. Each card shows the day's move, a flow score ring (0 to 100), the 5 and 15 minute signals and grade when there is one, a bar chart of net buying and selling through the day, and traded value. Tap a card to open its chart.
+- The flow score is built here from price move, buying against selling volume, the 5 and 15 minute signals and traded value. It is not exchange-reported institutional data, and the page says so.
+- After the close, or on a day with no live data, it shows the last session the server has.
+
+## Neon theme (2026-12-04j)
+- The whole app, including the sign-in and sign-up pages, now uses the dark neon look of the Money Flow tab: glass panels with glowing edges, a faint grid backdrop, green and pink for gains and losses, and blue-to-teal buttons and tabs.
+- Dark is the default for everyone. The theme button now switches between Dark and Light (Auto is gone); anyone who had picked Light keeps it.
