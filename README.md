@@ -311,6 +311,21 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Daily portfolio history (2026-12-04a)
 - The Journal screen is removed. The Kill switch stays, under Performance > Kill switch.
-- Portfolio has a new Daily history section: one row per trading day with closed profit, open profit, day total, trades and a per-instrument breakdown, plus a CSV download.
+- Portfolio has a new Daily history section: one row per trading day with Realised (closed), Unrealised (open) and P&L, trades and a per-instrument breakdown, plus a CSV download.
 - Paper and Live are saved separately (pick the account in the section). Each day is saved every 5 minutes while the server runs between 9:10 and 15:50 on weekdays, and whenever the Portfolio page is open. Rows are kept 400 days.
 - Days before this build are not backfilled. Live days are saved only while the account is in Live mode and the broker can be read.
+
+## Plans and billing (2026-12-04c)
+- The admin chooses what each person can use, in Billing (admin): Swing, Commodity, Autopilot. Trade Desk and Scanner come with Swing at no extra charge. Performance, Portfolio, Billing and Account are always there.
+- Prices per month (default Swing 2000, Commodity 1000, Autopilot 2000) are editable in Billing (admin) and apply to every plan.
+- People see only the views in their plan. The server also refuses Autopilot and Commodity calls (and the Scanner pages) for a person without them. Turning Autopilot off pauses that person's autopilots.
+- Accounts that existed before this build keep every view until the admin saves a plan for them. New accounts, sign-ups or admin-made, start with no paid views until the admin turns them on.
+- Billing (person): their views, the monthly total, what is paid for this month, the balance and the payment list.
+- Billing (admin): expected, collected and outstanding for the month, a table of people with tick boxes for each view, and Record a payment (person, amount, month, note), with a list of recent payments you can remove.
+- No online payment: payments are recorded by hand by the admin. Swing, Trade Desk and Scanner data endpoints shared with other views are hidden in the page but not blocked on the server.
+
+## Free trial (2026-12-04d)
+- Everyone gets a free trial of every view: 14 days from sign-up (`TRIAL_DAYS` changes the length). Accounts that already existed start their trial the first time this version runs (14 days counting that day).
+- During the trial nothing is due. When it ends, a person keeps only the views the admin saved for them in Billing (admin); with none saved they have Performance, Portfolio, Billing and Account only. Set each person's plan before their trial ends.
+- Billing (admin) has a Trial column: enter a number of days from today and press Set (0 ends the trial today). "Expected" leaves out people still on trial. Billing (person) shows the trial end date and the monthly price after it.
+- The trial is not tied to a broker or device. Changing a person's trial days only affects that person.

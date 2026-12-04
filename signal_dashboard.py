@@ -2350,7 +2350,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2467,6 +2467,10 @@ ALERT_DDL = [
     "CREATE TABLE IF NOT EXISTS kill_cfg(user_id INTEGER PRIMARY KEY, daily_loss REAL NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS botcfg(user_id INTEGER NOT NULL, kind TEXT NOT NULL, data TEXT NOT NULL, PRIMARY KEY(user_id, kind))",
     "CREATE TABLE IF NOT EXISTS pf_day(user_id INTEGER NOT NULL, day TEXT NOT NULL, mode TEXT NOT NULL, realized REAL NOT NULL DEFAULT 0, unrealized REAL NOT NULL DEFAULT 0, pnl REAL NOT NULL DEFAULT 0, trades INTEGER NOT NULL DEFAULT 0, open_pos INTEGER NOT NULL DEFAULT 0, data TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL DEFAULT '', PRIMARY KEY(user_id, day, mode))",
+    "CREATE TABLE IF NOT EXISTS user_plan(user_id INTEGER PRIMARY KEY, modules TEXT NOT NULL DEFAULT '[]', updated TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS user_trial(user_id INTEGER PRIMARY KEY, started TEXT NOT NULL DEFAULT '', ends TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS bill_price(module TEXT PRIMARY KEY, price REAL NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS bill_pay(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, month TEXT NOT NULL, amount REAL NOT NULL, note TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, day TEXT NOT NULL, data TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS journal_user_day ON journal(user_id, day)",
 ]
@@ -2645,7 +2649,14 @@ def session_user(request):
 
 
 def public_user(u):
-    return {k: u[k] for k in ("id", "username", "role", "active", "live_allowed", "pin_set", "recovery_set", "brokers", "caps")}
+    d = {k: u[k] for k in ("id", "username", "role", "active", "live_allowed", "pin_set", "recovery_set", "brokers", "caps")}
+    try:
+        mods = plan_modules(u)
+        d["modules"], d["views"] = mods, plan_views(mods)
+        d["trial_left"] = plan_trial(u) if u["role"] != "admin" else None
+    except Exception:
+        d["modules"], d["views"] = list(PLAN_MODULES), plan_views(list(PLAN_MODULES))
+    return d
 
 
 MODE_PREF = {}   # user id -> "live" once they switched live on; cleared at sign-in, sign-out and server restart
@@ -8417,12 +8428,22 @@ async def auth_mw(request: Request, call_next):
         return RedirectResponse("/login")
     if request.method in ("POST", "PUT", "PATCH", "DELETE") and not hmac.compare_digest(request.headers.get("x-csrf-token", ""), u["csrf"] or ""):
         return JSONResponse({"error": "Your session is out of date. Reload the page."}, status_code=403)
+    if u["role"] != "admin":
+        for pre, mod in PLAN_GATES:
+            if path == pre or path.startswith(pre + "/"):
+                if request.method == "GET" and pre in ("/api/mktguard", "/api/eventguard"):
+                    break   # reading the guard settings is harmless; changing them needs Autopilot
+                have = set(plan_modules(u)) | (set(PLAN_FREE_WITH_SWING) if "swing" in plan_modules(u) else set())
+                if mod not in have:
+                    return JSONResponse({"error": f"Your plan does not include {PLAN_LABELS.get(mod, mod)}. See the Billing tab.", "plan": mod}, status_code=403)
+                break
     return await call_next(request)
 
 
 @app.on_event("startup")
 def start_worker():
     init_db()
+    plan_trial_migrate()
     start_alerts()
     start_engine()
     threading.Thread(target=warm_scans, daemon=True).start()
@@ -8556,6 +8577,7 @@ def api_signup(request: Request, payload: dict = Body(...)):
                 (name, hash_secret(pw), "user", 1, 0, ist_now().isoformat()))
     except DuplicateUser:
         return JSONResponse({"error": "That username is taken."}, status_code=400)
+    plan_new_user(uid)
     resp = JSONResponse({"ok": True, "recovery_key": set_recovery(uid)})
     session_cookie(resp, request, uid)
     return resp
@@ -10676,6 +10698,245 @@ def portfolio_data(u, mode=None):
     tot = {"realized": round(sum(r["realized"] or 0 for r in pos), 2), "unrealized": round(sum(r["unrealized"] or 0 for r in pos), 2)}
     tot["pnl"] = round(tot["realized"] + tot["unrealized"], 2)
     return {"mode": mode, "positions": pos, "totals": tot, "funds": funds, "errors": errors}
+
+
+# ── Plans and billing: the admin chooses which views each person has; prices are per month ──
+PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000)}
+PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
+PLAN_FREE_WITH_SWING = ("tradedesk", "scanner")      # included in Swing at no extra charge
+PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
+              ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"))
+PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)"}
+_PLAN_CACHE = {}
+
+
+def plan_prices():
+    out = {k: v[1] for k, v in PLAN_MODULES.items()}
+    try:
+        for r in q("SELECT module, price FROM bill_price"):
+            if r["module"] in out:
+                out[r["module"]] = float(r["price"])
+    except Exception:
+        pass
+    return out
+
+
+TRIAL_DAYS = int(os.getenv("TRIAL_DAYS", "14"))   # a free trial of every view, from sign-up (and from the day plans began for existing accounts)
+
+
+def plan_saved(u):
+    """The modules the admin has saved for a person (what they pay for once the trial is over), and the trial end day or ''."""
+    c = _PLAN_CACHE.get(u["id"])
+    if c is None:
+        rows = q("SELECT modules FROM user_plan WHERE user_id=?", (u["id"],))
+        try:
+            mods = [m for m in json.loads(rows[0]["modules"] or "[]") if m in PLAN_MODULES] if rows else []
+        except ValueError:
+            mods = []
+        t = q("SELECT ends FROM user_trial WHERE user_id=?", (u["id"],))
+        c = _PLAN_CACHE[u["id"]] = (mods, t[0]["ends"] if t else "")
+    return c
+
+
+def plan_trial(u):
+    """Days left in the free trial (0 on its last day), or None when there is no trial running."""
+    ends = plan_saved(u)[1]
+    if not ends:
+        return None
+    left = (datetime.strptime(ends, "%Y-%m-%d").date() - ist_now().date()).days
+    return left if left >= 0 else None
+
+
+def plan_modules(u):
+    """The priced modules a person can use now: everything during the free trial, then what the admin saved. Admins have everything."""
+    if u["role"] == "admin" or plan_trial(u) is not None:
+        return list(PLAN_MODULES)
+    return list(plan_saved(u)[0])
+
+
+def plan_trial_set(uid, days):
+    ends = (ist_now().date() + timedelta(days=max(0, int(days)) - 1 if int(days) > 0 else -1)).strftime("%Y-%m-%d")
+    x("INSERT INTO user_trial(user_id, started, ends) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET ends=excluded.ends",
+      (uid, ist_now().strftime("%Y-%m-%d"), ends))
+    _PLAN_CACHE.pop(uid, None)
+    return ends
+
+
+def plan_trial_migrate():
+    """Everyone who had an account before trials existed starts a trial today. Runs at start-up and only touches people without one."""
+    try:
+        for r in q("SELECT id FROM users WHERE role='user'"):
+            if not q("SELECT 1 FROM user_trial WHERE user_id=?", (r["id"],)):
+                plan_trial_set(r["id"], TRIAL_DAYS)
+    except Exception as e:
+        print("trial migrate:", e, flush=True)
+
+
+def plan_set(uid, mods):
+    mods = [m for m in PLAN_MODULES if m in mods]
+    x("INSERT INTO user_plan(user_id, modules, updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET modules=excluded.modules, updated=excluded.updated",
+      (uid, json.dumps(mods), ist_now().isoformat()))
+    _PLAN_CACHE.pop(uid, None)
+    return mods
+
+
+def plan_views(mods):
+    """Every screen a set of modules opens, for the page."""
+    have = set(mods) | (set(PLAN_FREE_WITH_SWING) if "swing" in mods else set())
+    return sorted(v for v, m in PLAN_VIEWS.items() if m in have)
+
+
+def plan_lines(mods):
+    pr = plan_prices()
+    lines = [{"module": m, "name": PLAN_LABELS[m], "price": pr[m]} for m in PLAN_MODULES if m in mods]
+    if "swing" in mods:
+        lines += [{"module": k, "name": PLAN_LABELS[k], "price": 0, "included": True} for k in PLAN_FREE_WITH_SWING]
+    return lines, round(sum(l["price"] for l in lines), 2)
+
+
+def plan_new_user(uid):
+    """A new account starts with no paid views until the admin turns them on."""
+    try:
+        if not q("SELECT 1 FROM user_plan WHERE user_id=?", (uid,)):
+            plan_set(uid, [])
+        if not q("SELECT 1 FROM user_trial WHERE user_id=?", (uid,)):
+            plan_trial_set(uid, TRIAL_DAYS)
+    except Exception as e:
+        print("plan new user:", e, flush=True)
+
+
+def bill_month():
+    return ist_now().strftime("%Y-%m")
+
+
+def bill_user_row(u):
+    month = bill_month()
+    uid = u["id"]
+    saved = plan_saved(u)[0]
+    left = plan_trial(u)
+    pays = q("SELECT id, month, amount, note, ts FROM bill_pay WHERE user_id=? ORDER BY ts DESC", (uid,))
+    lines, monthly = plan_lines(saved)
+    paid = round(sum(p["amount"] for p in pays if p["month"] == month), 2)
+    due = 0.0 if left is not None else monthly
+    return {"lines": lines, "monthly": monthly, "month": month, "paid": paid, "balance": round(max(0.0, due - paid), 2),
+            "trial_left": left, "trial_ends": plan_saved(u)[1] if left is not None else "",
+            "status": "trial" if left is not None else "free" if not monthly else "paid" if paid >= monthly else "part" if paid > 0 else "due", "payments": [dict(p) for p in pays[:24]]}
+
+
+@app.get("/api/billing")
+def api_billing(request: Request):
+    u = request.state.user
+    if u["role"] == "admin":
+        return {"admin": True}
+    return {"admin": False, **bill_user_row(u), "prices": plan_prices(), "labels": PLAN_LABELS}
+
+
+def _bill_admin_only(request):
+    return need_admin(request)
+
+
+@app.get("/api/admin/billing")
+def api_admin_billing(request: Request):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    users, exp, got = [], 0.0, 0.0
+    for r in q("SELECT * FROM users WHERE role='user' ORDER BY id"):
+        r["csrf"] = None
+        u = build_user(r)
+        mods = plan_saved(u)[0]
+        b = bill_user_row(u)
+        exp += b["monthly"] if u["active"] and b["trial_left"] is None else 0
+        got += b["paid"]
+        users.append({"id": u["id"], "username": u["username"], "active": u["active"], "modules": mods, "monthly": b["monthly"], "paid": b["paid"],
+                      "balance": b["balance"] if u["active"] else 0, "status": b["status"], "last": b["payments"][0] if b["payments"] else None,
+                      "trial_left": b["trial_left"], "trial_ends": b["trial_ends"]})
+    month = bill_month()
+    recent = [dict(p) for p in q("SELECT p.id, p.user_id, p.month, p.amount, p.note, p.ts, u.username FROM bill_pay p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.ts DESC")[:40]]
+    return {"month": month, "prices": plan_prices(), "labels": PLAN_LABELS, "users": users, "expected": round(exp, 2), "collected": round(got, 2),
+            "outstanding": round(sum(u_["balance"] for u_ in users), 2), "recent": recent}
+
+
+@app.post("/api/admin/billing/modules")
+def api_admin_bill_modules(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+    except (TypeError, ValueError):
+        return {"error": "Choose a person."}
+    rows = q("SELECT * FROM users WHERE id=?", (uid,))
+    if not rows or rows[0]["role"] != "user":
+        return {"error": "Choose a person."}
+    old = plan_modules({"id": uid, "role": "user"})
+    mods = plan_set(uid, [str(m) for m in (payload.get("modules") or [])])
+    if "autopilot" in old and "autopilot" not in mods:
+        try:
+            kill_pause_bots(uid, "the Autopilot plan was turned off by the administrator")
+        except Exception as e:
+            print("plan pause:", e, flush=True)
+    return {"ok": True, "modules": mods}
+
+
+@app.post("/api/admin/billing/trial")
+def api_admin_bill_trial(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+        days = int(payload.get("days"))
+    except (TypeError, ValueError):
+        return {"error": "Choose a person and a number of days."}
+    if not 0 <= days <= 365 or not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
+        return {"error": "Days should be between 0 and 365 (0 ends the trial today)."}
+    return {"ok": True, "ends": plan_trial_set(uid, days)}
+
+
+@app.post("/api/admin/billing/prices")
+def api_admin_bill_prices(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        new = {k: float(payload[k]) for k in PLAN_MODULES if k in payload}
+    except (TypeError, ValueError):
+        return {"error": "Prices must be numbers."}
+    if any(v < 0 or v > 1000000 for v in new.values()):
+        return {"error": "Prices must be between 0 and 10,00,000."}
+    for k, v in new.items():
+        x("INSERT INTO bill_price(module, price) VALUES(?,?) ON CONFLICT(module) DO UPDATE SET price=excluded.price", (k, v))
+    return {"ok": True, "prices": plan_prices()}
+
+
+@app.post("/api/admin/billing/pay")
+def api_admin_bill_pay(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+        amount = round(float(payload.get("amount")), 2)
+    except (TypeError, ValueError):
+        return {"error": "Choose a person and enter the amount."}
+    month = str(payload.get("month") or bill_month())
+    if not re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", month):
+        return {"error": "Month should look like 2026-12."}
+    if amount <= 0 or amount > 10000000 or not q("SELECT 1 FROM users WHERE id=?", (uid,)):
+        return {"error": "Enter an amount above zero."}
+    x("INSERT INTO bill_pay(id, user_id, month, amount, note, ts) VALUES(?,?,?,?,?,?)",
+      (secrets.token_hex(8), uid, month, amount, str(payload.get("note") or "")[:200], ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+    return {"ok": True}
+
+
+@app.delete("/api/admin/billing/pay/{pid}")
+def api_admin_bill_unpay(request: Request, pid: str):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    x("DELETE FROM bill_pay WHERE id=?", (pid,))
+    return {"ok": True}
 
 
 PF_KEEP_DAYS = 400   # a year of daily results plus a margin
@@ -12914,10 +13175,12 @@ def api_admin_create(request: Request, payload: dict = Body(...)):
     if q("SELECT 1 FROM users WHERE username=?", (name,)):
         return {"error": "That username is taken."}
     try:
-        x("INSERT INTO users(username, pw_hash, role, active, live_allowed, created) VALUES(?,?,?,?,?,?)",
-          (name, hash_secret(pw), role, 1, 0, ist_now().isoformat()))
+        nid = x("INSERT INTO users(username, pw_hash, role, active, live_allowed, created) VALUES(?,?,?,?,?,?)",
+                (name, hash_secret(pw), role, 1, 0, ist_now().isoformat()))
     except DuplicateUser:
         return {"error": "That username is taken."}
+    if role == "user" and nid:
+        plan_new_user(nid)
     return {"ok": True}
 
 
@@ -13479,7 +13742,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="banner paper" id="banner"></div>
 <div class="banner live" id="dpBanner" hidden>You are signed in with the default admin password. Change it under Account now. Anyone who knows it can sign in as admin.</div>
 <div class="note" id="killBar" hidden style="margin:0 0 10px;border-color:var(--sell);color:var(--sell)"></div>
-<nav class="mode" id="mode" aria-label="View"><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
+<nav class="mode" id="mode" aria-label="View"><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
 <section id="view-stocks">
 <div class="idx" id="idxTiles"></div>
 <div class="sechead"><b>Sectors</b><span class="sub" id="secnote"></span></div>
@@ -13686,6 +13949,27 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="note" id="phNote" style="margin:0 0 10px"></div>
 <div class="wrap"><table id="phTable"></table></div>
 <div style="margin-top:12px"><button class="mini" id="chk">Check broker connection</button> <span class="sub" id="chkMsg"></span></div>
+</section>
+<section id="view-billing" hidden>
+ <div class="card"><h3>Your plan</h3><div class="sub" id="blNote"></div><div class="wrap"><table id="blLines"></table></div></div>
+ <div class="hkpi" id="blKpi"></div>
+ <h3 style="margin:14px 0 6px">Payments</h3>
+ <div class="wrap"><table id="blPays"></table></div>
+ <div class="sub" style="margin-top:8px">Payments are recorded here by the administrator after you pay. To add or remove a view, ask the administrator.</div>
+</section>
+<section id="view-abilling" hidden>
+ <div class="hkpi" id="abKpi"></div>
+ <div class="card"><h3>Monthly prices <span class="sub">₹ per month</span></h3>
+  <div class="botrow" style="flex-wrap:wrap;gap:10px;align-items:flex-end" id="abPrices"></div>
+  <div class="sub">Trade Desk and Scanner come free with Swing. A change in price applies to every plan from now on. Everyone has a free trial of every view (14 days from sign-up; people who were already here started the day this version first ran). Set a different length for one person in the Trial column.</div><div class="sub" id="abPMsg"></div></div>
+ <h3 style="margin:14px 0 6px">People and their plans <span class="sub" id="abMonth"></span></h3>
+ <div class="wrap"><table id="abTable"></table></div>
+ <div class="card" style="margin-top:12px"><h3>Record a payment</h3>
+  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:flex-end"><label>Person <select id="abUser"></select></label><label>Amount ₹ <input id="abAmt" size="8" inputmode="decimal"></label>
+   <label>Month <input id="abMon" size="8" placeholder="2026-12"></label><label>Note <input id="abNote" size="22" maxlength="200"></label><button class="btn go" id="abPay">Add</button></div>
+  <div class="sub" id="abMsg"></div></div>
+ <h3 style="margin:14px 0 6px">Recent payments</h3>
+ <div class="wrap"><table id="abPays"></table></div>
 </section>
 <section id="view-account" hidden>
  <div class="card"><h3>Your account</h3><div class="sub" id="acctInfo"></div></div>
@@ -14222,14 +14506,44 @@ async function cwLiveTick(){if(cwTickBusy||document.hidden||mode!=="charts"||!cw
 setInterval(cwLiveTick,3000);
 setInterval(()=>{if(mode==="charts"&&cw.ready&&!document.hidden&&cw.sym&&cwOpenNow())cwLoad(true)},cw_REFRESH_MS);
 function cwClear(){cw.pl=[];cw.plKey="";if(cw.obj){cw.obj.remove();cw.obj=null}if(cw.obj2){cw.obj2.remove();cw.obj2=null}$("cwBaseW").hidden=true;document.querySelector(".cwm").classList.remove("cwopt")}
+// ── plans and billing ──
+const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",commodities:"commodities",autopilot:"autopilot"};
+function planGate(m){if(!me||me.user.role==="admin"||!PLAN_MAP[m])return m;const v=me.user.views||[];if(v.includes(PLAN_MAP[m]))return m;return ["stocks","charts","commodities","autopilot","levels"].find(x=>v.includes(x))||"billing"}
+function planNav(){if(!me)return;const adm=me.user.role==="admin",v=me.user.views||[];document.querySelectorAll("#mode button").forEach(b=>{const k=PLAN_MAP[b.dataset.m];if(k&&!adm)b.hidden=!v.includes(k)});if(mode&&planGate(mode)!==mode)setMode(mode)}
+const rs=v=>v==null?"–":"₹"+Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
+const stTxt={free:"No charge",paid:"Paid",part:"Part paid",due:"Due",trial:"Free trial"};
+async function billLoad(){try{if(me&&me.user.role==="admin")return abLoad();const d=await (await api("/api/billing")).json();if(d.error)return;
+ $("blNote").textContent=(d.trial_left!=null?`Free trial: every view is open until ${d.trial_ends} (${d.trial_left+1} day${d.trial_left?"s":""} including today). After that only the views below stay open. `:"")+(d.lines.length?(d.trial_left!=null?"Your plan after the trial, per month:":"The views on your account and what each costs per month."):"No paid views are chosen for you yet. Ask the administrator to set up your plan before the trial ends.");
+ $("blLines").innerHTML=d.lines.length?`<thead><tr><th>View</th><th>Per month</th></tr></thead><tbody>`+d.lines.map(l=>`<tr><td>${esc(l.name)}</td><td>${l.included?"Included with Swing":rs(l.price)}</td></tr>`).join("")+`<tr><td><b>Total per month</b></td><td><b>${rs(d.monthly)}</b></td></tr></tbody>`:"";
+ $("blKpi").innerHTML=`<div><span class="l">${d.trial_left!=null?"Per month after the trial":"Monthly total"}</span><span class="v">${rs(d.monthly)}</span></div><div><span class="l">Paid for ${esc(d.month)}</span><span class="v ${d.paid?"pnlup":""}">${rs(d.paid)}</span></div><div><span class="l">Balance</span><span class="v ${d.balance?"pnldn":""}">${rs(d.balance)}</span><span class="s">${stTxt[d.status]}</span></div>`;
+ $("blPays").innerHTML=d.payments.length?`<thead><tr><th>Date</th><th>For month</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+d.payments.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":"";
+ }catch(e){}}
+async function abLoad(){try{const d=await (await api("/api/admin/billing")).json();if(d.error)return;
+ $("abKpi").innerHTML=`<div><span class="l">Expected, ${esc(d.month)}</span><span class="v">${rs(d.expected)}</span></div><div><span class="l">Collected</span><span class="v pnlup">${rs(d.collected)}</span></div><div><span class="l">Outstanding</span><span class="v ${d.outstanding?"pnldn":""}">${rs(d.outstanding)}</span></div>`;
+ if(!$("abPrices").contains(document.activeElement))$("abPrices").innerHTML=Object.keys(d.prices).map(k=>`<label>${esc(d.labels[k])}<input data-pk="${k}" size="7" inputmode="numeric" value="${d.prices[k]}"></label>`).join("")+`<button class="btn go" id="abPSave">Save prices</button>`;
+ $("abMonth").textContent="for "+d.month;
+ const mk=Object.keys(d.prices);
+ $("abTable").innerHTML=d.users.length?`<thead><tr><th>Person</th>${mk.map(k=>`<th>${esc(d.labels[k])}</th>`).join("")}<th>Per month</th><th>Paid</th><th>Balance</th><th>Status</th><th>Trial</th></tr></thead><tbody>`+d.users.map(u=>`<tr><td><b>${esc(u.username)}</b>${u.active?"":' <span class="sub">(off)</span>'}${u.trial_left!=null?` <span class="sub">trial to ${esc(u.trial_ends)}</span>`:""}</td>${mk.map(k=>`<td><input type="checkbox" style="width:auto" data-bu="${u.id}" data-bm="${k}" ${u.modules.includes(k)?"checked":""}></td>`).join("")}<td>${rs(u.monthly)}</td><td>${rs(u.paid)}</td><td class="${u.balance?"pnldn":""}">${rs(u.balance)}</td><td>${stTxt[u.status]}</td><td style="white-space:nowrap"><input data-td="${u.id}" size="3" inputmode="numeric" placeholder="days" title="Set the trial to this many days from today (0 ends it)"> <button class="mini" data-tset="${u.id}">Set</button></td></tr>`).join("")+"</tbody>":"";
+ const sel=$("abUser"),cur=sel.value;sel.innerHTML=d.users.map(u=>`<option value="${u.id}">${esc(u.username)}</option>`).join("");if(cur)sel.value=cur;if(!$("abMon").value)$("abMon").value=d.month;
+ $("abPays").innerHTML=d.recent.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>`+d.recent.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.username||"")}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td><td><button class="mini" data-pd="${esc(p.id)}">Remove</button></td></tr>`).join("")+"</tbody>":"";
+ }catch(e){}}
+document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
+ if(b.id==="abPSave"){const o={};document.querySelectorAll("#abPrices [data-pk]").forEach(i=>o[i.dataset.pk]=i.value);const r=await send("POST","/api/admin/billing/prices",o);$("abPMsg").textContent=r.error||"Saved.";abLoad()}
+ else if(b.id==="abPay"){const r=await send("POST","/api/admin/billing/pay",{user_id:$("abUser").value,amount:$("abAmt").value,month:$("abMon").value,note:$("abNote").value});$("abMsg").textContent=r.error||"Recorded.";if(!r.error){$("abAmt").value="";$("abNote").value="";abLoad()}}
+ else if(b.dataset.tset){const i=document.querySelector(`#abTable [data-td="${b.dataset.tset}"]`);const r=await send("POST","/api/admin/billing/trial",{user_id:b.dataset.tset,days:i.value});if(r.error)alert(r.error);abLoad()}
+ else if(b.dataset.pd){if(confirm("Remove this payment?")){await api("/api/admin/billing/pay/"+encodeURIComponent(b.dataset.pd),{method:"DELETE"});abLoad()}}};
+document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(!b.dataset.bu)return;const mods=[...document.querySelectorAll(`#abTable [data-bu="${b.dataset.bu}"]`)].filter(i=>i.checked).map(i=>i.dataset.bm);
+ if(!mods.includes("autopilot")&&b.dataset.bm==="autopilot"&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){b.checked=true;return}
+ const r=await send("POST","/api/admin/billing/modules",{user_id:b.dataset.bu,modules:mods});if(r.error)alert(r.error);abLoad()};
 const PERF=["journal","history","backtest"];let perfLast="journal";
-function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m==="btst"){m="levels";lvTab="bs"}if(m==="index"||m==="options"||m==="scanner")m="charts";if(m==="futures")m="stocks";if(m==="admin"&&!(me&&me.user.role==="admin"))m="stocks";mode=m;try{localStorage.setItem("mode",m)}catch(e){}
+function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m==="btst"){m="levels";lvTab="bs"}if(m==="index"||m==="options"||m==="scanner")m="charts";if(m==="futures")m="stocks";if(m==="admin"&&!(me&&me.user.role==="admin"))m="stocks";m=planGate(m);mode=m;try{localStorage.setItem("mode",m)}catch(e){}
  ensureTf();
- const vm={stocks:"stocks",futures:"stocks",charts:"charts",commodities:"commodities",autopilot:"autopilot",levels:"levels",journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
- ["stocks","charts","commodities","autopilot","levels","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
+ const vm={stocks:"stocks",futures:"stocks",charts:"charts",commodities:"commodities",autopilot:"autopilot",levels:"levels",billing:(me&&me.user.role==="admin"?"abilling":"billing"),journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
+ ["stocks","charts","commodities","autopilot","levels","billing","abilling","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
  if(m!=="levels")clearTimeout(btstTimer);
  if(m==="levels")lvLoad();else clearTimeout(lvTimer);
  if(m==="journal"){kzLoad()}
+ if(m==="billing")billLoad();
  if(m==="admin")akLoad();
  if(m==="charts")cwShow();
  if(m==="commodities"){cmPaint();cmLoad()}else clearTimeout(cmTimer);
@@ -15036,7 +15350,7 @@ setInterval(()=>{if(mode==="orders")loadOrders()},8000);
 loadTrading();
 // ── Account and admin ──
 const send=async(m,u,b)=>(await api(u,{method:m,headers:{"Content-Type":"application/json"},body:b===undefined?undefined:JSON.stringify(b)})).json();
-async function loadMe(){const d=await (await api("/api/me")).json();me=d;csrf=d.csrf;
+async function loadMe(){const d=await (await api("/api/me")).json();me=d;csrf=d.csrf;planNav();
  $("dpBanner").hidden=!d.default_password;$("who").textContent=d.user.username+(d.user.role==="admin"?" (admin)":"")+(d.build?" · build "+d.build:"");$("navAdmin").hidden=d.user.role!=="admin";$("tkCopyL").hidden=d.user.role!=="admin";$("copyCard").hidden=d.user.role==="admin";renderAccount(d);if(d.user.role!=="admin")copyLoad()}
 const cpTxt=d=>d.mode==="off"?"You are not copying.":d.mode==="paper"?"Copying in Paper: simulated trades only.":(d.standing?"Copying live every day until you switch it off. Real orders are placed in your account without asking again.":d.armed?"Copying live today.":"Live copying is not armed today: enter your PIN and press Save.");
 async function copyLoad(){try{const d=await (await api("/api/copy")).json();if(d.error)return;if(document.activeElement!==$("cpScale")){$("cpMode").value=d.mode;$("cpScale").value=d.scale}
@@ -15103,7 +15417,7 @@ async function phLoad(){try{const d=await (await api(`/api/pfhistory?mode=${$("p
 function phPaint(d){const D=d.days||[];
  const best=D.length?D.reduce((a,r)=>r.pnl>a.pnl?r:a):null,worst=D.length?D.reduce((a,r)=>r.pnl<a.pnl?r:a):null;
  $("phKpi").innerHTML=D.length?[["Total",jm(d.total),D.length+" day"+(D.length>1?"s":""),d.total],["Winning days",d.up,d.down+" losing"],["Best day",jm(best.pnl),best.day,best.pnl],["Worst day",jm(worst.pnl),worst.day,worst.pnl]].map(k=>`<div><span class="l">${k[0]}</span><span class="v ${k[3]==null?"":pnlCls(k[3])}">${k[1]}</span><span class="s">${esc(String(k[2]))}</span></div>`).join(""):"";
- $("phTable").innerHTML=D.length?`<thead><tr><th>Date</th><th>Closed</th><th>Open</th><th>Day P&amp;L</th><th>Trades</th><th>Open positions</th><th></th></tr></thead><tbody>`+D.map(r=>`<tr><td>${esc(r.day)}</td><td class="${pnlCls(r.realized)}">${jm(r.realized)}</td><td class="${pnlCls(r.unrealized)}">${jm(r.unrealized)}</td><td class="${pnlCls(r.pnl)}"><b>${jm(r.pnl)}</b></td><td>${r.trades}</td><td>${r.open}</td><td><details><summary class="sub">Instruments</summary>${r.rows.map(i=>`<div class="sub">${esc(i.label)} <span class="${pnlCls(i.pnl)}">${jm(i.pnl)}</span></div>`).join("")}</details></td></tr>`).join("")+"</tbody>":"";
+ $("phTable").innerHTML=D.length?`<thead><tr><th>Date</th><th>Realised (closed)</th><th>Unrealised (open)</th><th>P&amp;L</th><th>Trades</th><th>Open positions</th><th></th></tr></thead><tbody>`+D.map(r=>`<tr><td>${esc(r.day)}</td><td class="${pnlCls(r.realized)}">${jm(r.realized)}</td><td class="${pnlCls(r.unrealized)}">${jm(r.unrealized)}</td><td class="${pnlCls(r.pnl)}"><b>${jm(r.pnl)}</b></td><td>${r.trades}</td><td>${r.open}</td><td><details><summary class="sub">Instruments</summary>${r.rows.map(i=>`<div class="sub">${esc(i.label)} <span class="${pnlCls(i.pnl)}">${jm(i.pnl)}</span></div>`).join("")}</details></td></tr>`).join("")+"</tbody>":"";
  $("phNote").textContent=D.length?"Saved while the server runs during market hours, and kept for a year. Paper and Live are separate.":"Nothing saved yet for "+($("phMode").value==="live"?"Live":"Paper")+" in this period. Each trading day is saved automatically from now on."}
 $("phMode").onchange=$("phDays").onchange=phLoad;
 $("phCsv").onclick=()=>{location.href=`/api/pfhistory?mode=${$("phMode").value}&days=${$("phDays").value}&fmt=csv`};
