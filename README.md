@@ -372,3 +372,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - The leading gainers and losers also run in the flash ticker with the news.
 - Money flowing in and out boards now leave out the least traded stocks.
 - Optional env: `FLOW_HEAVY_PCT` (default 70, how busy a gainer or loser must be), `FLOW_MIN_PCT` (default 25, floor for the in and out boards).
+
+## Exchange calendar reason shown (build 2026-12-04o)
+- When the results and events strip cannot read the exchange calendar, it now says why (for example "NSE answered HTTP 403 (blocked)" or "Could not connect"). The same reason is in `/api/events` as `err`.
+- If NSE blocks the server, enter the dates you care about in `EVENTS_EXTRA` (format in the Environment section).
+
+## Exchange calendar through the fixed-IP proxy (build 2026-12-04p)
+- If NSE refuses the server's own address, the results and events calendar is asked again through the fixed-IP proxy (`ORDER_PROXY`). It is about 4 small requests every 6 hours, so it adds almost nothing to the proxy request count.
+- If both fail, the strip shows both reasons. Use `EVENTS_EXTRA` as the fallback.

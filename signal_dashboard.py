@@ -2139,14 +2139,18 @@ BLOCKED_MSG = ("NSE did not return data. NSE often blocks servers in data centre
 class NSEClient:
     """Small polite client: one session, cookies from the option-chain page, one request at a time."""
 
-    def __init__(self):
+    def __init__(self, proxy=""):
         self.session = None
         self.lock = threading.Lock()
         self.last = 0.0
+        self.proxy = proxy
+        self.err = ""   # why the last request failed, for the page
 
     def _prime(self):
         self.session = requests.Session()
         self.session.headers.update(NSE_HEADERS)
+        if self.proxy:
+            self.session.proxies = {"http": self.proxy, "https": self.proxy}
         self.session.get(NSE_BASE + "/option-chain", timeout=10)
 
     def get_json(self, path, params=None):
@@ -2161,14 +2165,17 @@ class NSEClient:
                     r = self.session.get(NSE_BASE + path, params=params, timeout=10)
                     self.last = time.time()
                     if r.status_code == 200 and r.text.strip():
+                        self.err = ""
                         return r.json()
-                except Exception:
-                    pass
+                    self.err = f"NSE answered HTTP {r.status_code}" + (" (blocked)" if r.status_code in (401, 403) else "") if r.status_code != 200 else "NSE sent an empty answer"
+                except Exception as e:
+                    self.err = "Could not connect to NSE (" + type(e).__name__ + ")"
                 self.session = None
             return None
 
 
 nse = NSEClient()
+nse_px = NSEClient()   # same, but through the fixed-IP proxy; filled in once ORDER_PROXY is read
 CHAIN_CACHE = {}
 
 
@@ -2285,6 +2292,7 @@ DHAN_BASE = "https://api.dhan.co/v2"
 # Dhan only accepts order calls from the IPs saved in its Static IP Setting. A fixed-IP proxy (QuotaGuard Static) gives two such IPs:
 # order calls that place, change or cancel an order go through it; prices, candles and reads go straight out.
 ORDER_PROXY = (os.environ.get("ORDER_PROXY") or os.environ.get("QUOTAGUARDSTATIC_URL") or "").strip()
+nse_px.proxy = ORDER_PROXY
 ORDER_PATHS = ("/orders", "/super/orders", "/forever/orders")
 
 
@@ -2350,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04n"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-04p"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -7808,12 +7816,22 @@ def _events_job():
         cal = nse.get_json("/api/event-calendar", prm)
         acts = nse.get_json("/api/corporates-corporateActions", prm)
         ok = cal is not None or acts is not None
+        via = ""
+        if not ok and ORDER_PROXY:   # a few requests every 6 hours: try again through the fixed-IP proxy when the server's own address is refused
+            direct_err = nse.err
+            cal = nse_px.get_json("/api/event-calendar", prm)
+            acts = nse_px.get_json("/api/corporates-corporateActions", prm)
+            ok = cal is not None or acts is not None
+            via = " (direct: " + direct_err + "; via proxy: " + (nse_px.err or "ok") + ")"
+            print("event calendar via proxy:", "ok" if ok else nse_px.err, flush=True)
         by = parse_events(cal, acts, today, EVENT_DAYS, set(UNIVERSE) | CASH_SET, EVENTS_EXTRA)
         if ok or EVENTS_EXTRA:
             EVENTS["by"] = by
         EVENTS["ok"] = ok
+        EVENTS["err"] = "" if ok else ((nse_px.err or nse.err or "No answer from NSE") if not via else via.strip(" ()").replace("direct: ", "Direct: ").replace("via proxy", "through the proxy"))
         EVENTS["ts"] = time.time() if ok else time.time() - EVENT_TTL + 300   # on a failure try again in 5 minutes
     except Exception as e:
+        EVENTS["err"] = "Calendar failed (" + type(e).__name__ + ")"
         print("event calendar failed:", type(e).__name__, flush=True)
         EVENTS["ts"] = time.time() - EVENT_TTL + 300
     finally:
@@ -7830,7 +7848,7 @@ def ensure_events():
 @app.get("/api/events")
 def api_events(request: Request):
     ensure_events()
-    return {"events": events_view(EVENTS["by"], ist_now().date()), "ok": EVENTS["ok"], "checked": EVENTS["ts"] > 0}
+    return {"events": events_view(EVENTS["by"], ist_now().date()), "ok": EVENTS["ok"], "err": EVENTS.get("err", ""), "checked": EVENTS["ts"] > 0}
 
 
 # ── Event guard (no new entries around results, board meetings and big macro days) and stock headlines ──
@@ -11233,7 +11251,7 @@ def flow_news_build(sector=None):
     flash = sorted([dict(i, symbol=m["symbol"]) for m in movers for i in m["items"] if i.get("mins") is not None and i["mins"] <= 360] +
                    [dict(i, symbol="MARKET") for i in market if i.get("mins") is not None and i["mins"] <= 360], key=lambda i: i["mins"])[:24]
     return {"asof": ist_now().strftime("%H:%M:%S"), "sector": sector, "flash": flash, "market": market[:8], "movers": movers, "events": events[:80],
-            "events_ok": EVENTS["ok"], "macro": macro_today()}
+            "events_ok": EVENTS["ok"], "events_err": EVENTS.get("err", ""), "macro": macro_today()}
 
 
 def _market_news():
@@ -15033,7 +15051,7 @@ function flNewsPaint(d){if(d.error)return;
  const mc=$("flMacro");mc.hidden=!(d.macro&&d.macro.length);if(!mc.hidden)mc.textContent="Market-wide event today: "+d.macro.join(", ");
  const ev=d.events||[],by={};ev.forEach(e=>{const k=e.days===0?"Today":e.days===1?"Tomorrow":e.date;(by[k]=by[k]||[]).push(e)});
  const cls=k=>k==="Results"?"res":k==="Board meeting"||k==="Dividend meeting"?"bm":"ex";
- $("flEv").innerHTML=ev.length?Object.keys(by).map(k=>`<div class="fl-evg"><h4 class="${k==="Today"||k==="Tomorrow"?"hot":""}">${esc(k)}</h4>${by[k].map(e=>`<span class="fl-evc ${cls(e.kind)}" data-fs="${esc(e.symbol)}" title="${esc(e.note||e.kind)}"><b>${esc(e.symbol)}</b><small>${esc(e.kind)}</small>${e.chg==null?"":`<small class="${e.chg>=0?"up":"dn"}">${e.chg>0?"+":""}${e.chg.toFixed(2)}%</small>`}</span>`).join("")}</div>`).join(""):`<span class="sub">${d.events_ok?"No results, board meetings or ex-dates in the next 10 days for these stocks.":"The exchange calendar could not be read from the server right now."}</span>`;
+ $("flEv").innerHTML=ev.length?Object.keys(by).map(k=>`<div class="fl-evg"><h4 class="${k==="Today"||k==="Tomorrow"?"hot":""}">${esc(k)}</h4>${by[k].map(e=>`<span class="fl-evc ${cls(e.kind)}" data-fs="${esc(e.symbol)}" title="${esc(e.note||e.kind)}"><b>${esc(e.symbol)}</b><small>${esc(e.kind)}</small>${e.chg==null?"":`<small class="${e.chg>=0?"up":"dn"}">${e.chg>0?"+":""}${e.chg.toFixed(2)}%</small>`}</span>`).join("")}</div>`).join(""):`<span class="sub">${d.events_ok?"No results, board meetings or ex-dates in the next 10 days for these stocks.":"The exchange calendar could not be read: "+esc(d.events_err||"no answer from NSE")+". NSE often blocks cloud servers. Add dates in EVENTS_EXTRA meanwhile."}</span>`;
  const mv=d.movers||[];$("flNews").innerHTML=mv.length?mv.map(m=>`<div class="fl-nc${m.flow<0?" r":""}"><div class="h"><b data-fs="${esc(m.symbol)}">${esc(m.symbol)}</b><span>${m.chg>0?"+":""}${m.chg.toFixed(2)}%</span><small class="sub">${esc(m.sector||"")}</small></div>${m.items.map(i=>`${i.link?`<a href="${esc(i.link)}" target="_blank" rel="noopener noreferrer">`:"<a>"}${esc(i.title)}<small>${esc(i.source||"")} · ${flAgo(i.mins)}</small></a>`).join("")}</div>`).join(""):`<span class="sub">No headlines for the leading stocks right now.</span>`}
 async function flNewsLoad(force){if(!force&&Date.now()-flNewsAt<60000&&flNewsSec===flSector)return;flNewsAt=Date.now();flNewsSec=flSector;try{flNewsPaint(await (await api("/api/flow/news"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}}
 async function flowLoad(){clearTimeout(flowTimer);flNewsLoad();try{flPaint(await (await api("/api/flow"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}
