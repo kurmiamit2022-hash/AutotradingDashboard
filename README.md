@@ -400,3 +400,9 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Futures swing and Intraday autopilots (entries and the manual signal list) now take or list a buy only when the stock is up between 1.5% and 3% today, and a sell only when it is down between 1.5% and 3%. A signal on a stock that moved less, or more, is left out. Stocks already held stay in the list.
 - Change the two numbers or switch it off with "Only stocks moved ... to ... % today" on each autopilot tab, then Save settings. When the day's move is not known the signal is not taken.
 - Intraday still also needs the stock to be a gainer or loser of a leading or lagging sector, as before.
+
+## Backtest: day's move band (build 2026-12-05d)
+- The Signal and Futures swing backtests now have "Only stocks moved ... to ... % that day" (default on, 1.5 to 3). A buy counts only when the stock was up that much on the day of the signal candle, a sell only when it was down by that much. The result notes say how many signals were left out. Switch it off to see every signal.
+- The Replay and Backtest buttons on the Futures swing tab copy that tab's setting into the backtest.
+- On daily candles the day's move is the signal day's own change, because the move at the next day's open cannot be known from daily data. The 15 minute backtest uses the move since the previous day's close at the signal candle, which matches live.
+- The Intraday and Early movers replays still use the stock autopilot's sector and move rules (1.8 to 3.6%); the 1.5 to 3% band is not applied there.

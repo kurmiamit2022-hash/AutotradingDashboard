@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-05c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-05d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -6627,6 +6627,32 @@ def bt_arrays(df):
     return {"c": c, "ema": ema, "v": np.nan_to_num(vol), "o": df["Open"].to_numpy(float), "h": hi, "l": lo, "atr": atr, "ls": ls, "ss": ss, "buy": buy, "sell": sell}
 
 
+def bt_move_ok(p, side, m):
+    """The day's-move band of the futures autopilots, for the backtest: a buy needs the stock up mv_min to mv_max percent, a sell down by that much."""
+    if not p.get("mv_on"):
+        return True
+    if m is None:
+        return False
+    lo, hi = p["mv_min"], p["mv_max"]
+    return lo <= m <= hi if side == 1 else -hi <= m <= -lo
+
+
+def bt_day_moves(a, idx, interval):
+    """Percent change of each candle's close from the previous trading day's close (for daily candles: from the previous candle)."""
+    c = a["c"]
+    if interval == "1d":
+        m = np.full(len(c), np.nan)
+        m[1:] = (c[1:] / c[:-1] - 1) * 100
+        return m
+    dates = [t.date() for t in idx]
+    last = {}
+    for k_, d_ in enumerate(dates):
+        last[d_] = c[k_]
+    order = sorted(last)
+    prev = {d_: last[order[i_ - 1]] for i_, d_ in enumerate(order) if i_ > 0}
+    return np.array([(c[k_] / prev[d_] - 1) * 100 if d_ in prev else np.nan for k_, d_ in enumerate(dates)])
+
+
 def bt_levels(a, j):
     side = 1 if a["buy"][j] else -1
     entry = float(a["c"][j])
@@ -6693,6 +6719,9 @@ def bt_signal_trades(sym, df, interval, p):
             continue
         if intraday and not (t_from <= idx[j].time() <= t_to):
             continue
+        if p.get("mv_on") and not bt_move_ok(p, side, (a["c"][j] / pc - 1) * 100 if pc else None):
+            p["_mv_skip"] = p.get("_mv_skip", 0) + 1
+            continue
         sl, tp = entry - side * risk, entry + side * risk * p["target"]
         k, px, why = bt_walk(a, idx, j, j + 1, side, entry, sl, tp, intraday, sq)
         free = k
@@ -6710,12 +6739,16 @@ def bt_swing_trades(sym, df, interval, p):
     a, idx = bt_arrays(df), df.index
     n = len(idx)
     out, free = [], -1
+    mvs = bt_day_moves(a, idx, interval) if p.get("mv_on") else None
     for j in np.nonzero(a["buy"] | a["sell"])[0]:
         j = int(j)
         if j <= free or j >= n - 1:
             continue
         side, sig_px, risk = bt_levels(a, j)
         if side == -1 and not p.get("sell_ok", True):
+            continue
+        if mvs is not None and not bt_move_ok(p, side, None if np.isnan(mvs[j]) else float(mvs[j])):
+            p["_mv_skip"] = p.get("_mv_skip", 0) + 1
             continue
         k0 = j + 1
         if p.get("since") and idx[k0].strftime("%Y-%m-%d") < p["since"]:
@@ -7119,6 +7152,13 @@ def bt_run(params, candles, trades_in=None):
     res["problems"] = problems
     if p["strategy"] == "swing":
         notes.append(f"Futures swing: each trade is the stock's own {'15 minute' if p['interval'] == '15m' else 'daily'} candles, entered at the next candle's open. Real futures trade at a small premium to the stock and roll every month, and lot sizes change over the years; none of that is modelled. Costs are the ones you set below.")
+    if p.get("mv_on") and p["strategy"] in ("swing", "signal"):
+        notes.append(f"Day's move filter: a buy counts only when the stock was up {p['mv_min']:g} to {p['mv_max']:g}% that day at the signal candle, a sell only when it was down by that much. "
+                     f"{p.get('_mv_skip', 0)} signal(s) were left out." + (" On daily candles the day's move is the signal day's own change, because the move at the open of the next day cannot be known from daily data." if p["interval"] == "1d" else ""))
+    elif p["strategy"] in ("swing", "signal"):
+        notes.append("Day's move filter: off, so every signal is counted whatever the stock had moved.")
+    elif p["strategy"] in ("movers", "intraday"):
+        notes.append("This replay uses the early-mover and sector rules of the stock autopilot. The 1.5 to 3% day's move band of the futures autopilots is not applied here.")
     res["notes"] = notes
     res["list"] = [{"in": o["t_in"].strftime("%d %b %Y %H:%M"), "out": o["t_out"].strftime("%d %b %Y %H:%M"), "label": o["label"], "side": "BUY" if o["side"] == 1 else "SELL",
                     "qty": o["qty"], "entry": round(o["p_in"], 2), "exit": round(o["p_out"], 2), "why": o["why"], "kind": o["kind"], "grade": o.get("grade"), "pnl": round(o["pnl"], 2), "equity": round(o["equity"], 2)}
@@ -7186,7 +7226,10 @@ def bt_params(payload):
              "lot_size": int(num("lot_size", 0, 100000, 0)) or None, "iv": num("iv", 5, 150, 15), "dte": num("dte", 1, 60, 4 if "NIFTY" in "".join(syms) else 15),
              "brokerage": num("brokerage", 0, 500, 20), "other_pct": num("other_pct", 0, 1, 0.05), "slippage": num("slippage", 0, 2, 0.03),
              "min_grade": str(payload.get("min_grade", "any")) if str(payload.get("min_grade", "any")) in GRADE_NEED else "any",
-             "book": int(num("book", 0, 4, 1))}
+             "book": int(num("book", 0, 4, 1)),
+             "mv_on": bool(payload.get("mv_on", strategy in ("swing", "signal"))), "mv_min": num("mv_min", 0, 19, 1.5), "mv_max": num("mv_max", 0.1, 20, 3.0)}
+        if p["mv_min"] >= p["mv_max"]:
+            raise ValueError("The day's move must go from a smaller number to a larger one")
         if interval == "1d" and p["intraday"]:
             p["intraday"] = False
         if strategy == "swing":
@@ -14826,6 +14869,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <label>Only trade grade<select id="btGrade"><option value="any">Any (A, B or C)</option><option value="B">B or better</option><option value="A">A only</option></select></label>
   <label class="chk"><input type="checkbox" id="btIntra" checked> Close at 15:15 (intraday)</label>
   <label class="chk"><input type="checkbox" id="btSell" checked> Include SELL signals</label>
+  <label class="chk" title="A buy counts only when the stock was up between these two numbers that day at the signal candle, a sell only when it was down by that much. Applies to the Signal and Futures swing strategies"><input type="checkbox" id="btMvOn" checked> Only stocks moved</label><input id="btMvMin" type="number" min="0" max="19" step="0.1" value="1.5" style="width:64px" aria-label="Day move at least percent"> to <input id="btMvMax" type="number" min="0.1" max="20" step="0.1" value="3" style="width:64px" aria-label="Day move at most percent"> % that day
  </div>
  <details class="btadv"><summary>More settings: costs, margin, options</summary>
   <div class="botrow">
@@ -15789,8 +15833,8 @@ async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={act
 function fsInit(){FS_BOTS.forEach(([p,k])=>{$("botHost").insertAdjacentHTML("beforeend",fsHtml(p,k));
  $(p+"Sig").onclick=e=>{const t=e.target.closest("[data-ftrade]");if(t){openTicket({kind:"future",symbol:t.dataset.ftrade,label:t.dataset.ftrade+" futures, nearest month",side:t.dataset.side==="SELL"?"SELL":"BUY",price:t.dataset.px?+t.dataset.px:null});return}const b=e.target.closest("[data-fchart]");if(b)openChart(b.dataset.fchart,b.dataset.tf)};$(p+"Save").onclick=()=>fsCtl(p,k,"save");$(p+"Play").onclick=()=>fsCtl(p,k,"play");$(p+"Pause").onclick=()=>fsCtl(p,k,"pause");$(p+"Stop").onclick=()=>fsCtl(p,k,"stop");$(p+"CloseAll").onclick=()=>fsCtl(p,k,"close_all");
  if(k!=="swing"){$(p+"Rp").onclick=()=>{const tf=$(p+"Tf").value;document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="intraday";$("btTf").value=tf;$("btStrategy").onchange();$("btDays").value=+$(p+"RpDays").value;$("btLev").value=+$(p+"Lev").value;window.btExtra={funds:+$(p+"Funds").value,max_open:+$(p+"Max").value,sell_ok:$(p+"Sells").checked};btRun()};return}
- $(p+"Rp").onclick=()=>{const tf=$(p+"Tf").value==="15m"?"15m":"1d",d=tf==="15m"?58:+$(p+"RpDays").value;document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="swing";$("btTf").value=tf;$("btStrategy").onchange();$("btDays").value=d;btRun()}
- $(p+"Bt").onclick=()=>{document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="swing";$("btTf").value=$(p+"Tf").value==="15m"?"15m":"1d";$("btStrategy").onchange()}})}
+ $(p+"Rp").onclick=()=>{btMvFrom(p);const tf=$(p+"Tf").value==="15m"?"15m":"1d",d=tf==="15m"?58:+$(p+"RpDays").value;document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="swing";$("btTf").value=tf;$("btStrategy").onchange();$("btDays").value=d;btRun()}
+ $(p+"Bt").onclick=()=>{btMvFrom(p);document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="swing";$("btTf").value=$(p+"Tf").value==="15m"?"15m":"1d";$("btStrategy").onchange()}})}
 function spHtml(){return `<div class="card botbox" id="spBox">
  <div class="ixrow"><b>Autopilot 6: NIFTY option spreads</b><span class="sub" id="spState"></span></div>
  <div class="sub">On a NIFTY 15 minute swing signal it sells the at-the-money option on the signal's side (a put on a buy signal, a call on a sell signal) and buys a protective option the distance below you choose further out. It earns the premium as time passes and when NIFTY moves your way, and the most it can lose is fixed. Spreads are held from day to day and closed at the profit target, at the stop, when the 15 minute signal turns, or on expiry day.</div>
@@ -16044,10 +16088,11 @@ function btPaint(r){$("btOut").hidden=false;
  $("btListNote").textContent=r.listed_of>r.list.length?`(latest ${r.list.length} of ${r.listed_of})`:"";
  $("btTrades").innerHTML=r.list.length?`<thead><tr><th>In</th><th>Out</th><th>Instrument</th><th>Side</th><th>Grade</th><th>Qty</th><th>Entry</th><th>Exit</th><th>Why</th><th>P&amp;L</th><th>Funds after</th></tr></thead><tbody>`+r.list.map(t=>`<tr><td>${t.in}</td><td>${t.out}</td><td>${esc(t.label)}</td><td>${t.side}</td><td>${t.grade||"–"}</td><td>${t.qty}</td><td>${f2(t.entry)}</td><td>${f2(t.exit)}</td><td>${esc(t.why)}</td><td class="${pnlCls(t.pnl)}">${inr(t.pnl)}</td><td>${inr(t.equity)}</td></tr>`).join("")+"</tbody>":""}
 const BT_SWING_SYMS="NIFTY, BANKNIFTY, RELIANCE, HDFCBANK, ICICIBANK, TCS, INFY, SBIN, LT, ITC, AXISBANK, BHARTIARTL, KOTAKBANK, MARUTI, SUNPHARMA";
+function btMvFrom(p){try{$("btMvOn").checked=$(p+"MvOn").checked;$("btMvMin").value=$(p+"MvMin").value;$("btMvMax").value=$(p+"MvMax").value}catch(e){}}
 async function btRun(){clearTimeout(btTimer);
  const b={strategy:$("btStrategy").value,kind:$("btKind").value,symbols:$("btSyms").value,interval:$("btTf").value,days:+$("btDays").value,capital:+$("btCap").value,risk_pct:+$("btRisk").value,target:+$("btTarget").value,
   intraday:$("btIntra").checked,sell_ok:$("btSell").checked,min_grade:$("btGrade").value,book:+$("btBook").value,leverage:+$("btLev").value,margin_pct:+$("btMargin").value,lot_size:+$("btLot").value||0,iv:+$("btIv").value,dte:+$("btDte").value,
-  brokerage:+$("btBrk").value,other_pct:+$("btOth").value,slippage:+$("btSlip").value,entry_from:$("btFrom").value,entry_to:$("btTo").value,gap_max:+$("btGap").value};
+  brokerage:+$("btBrk").value,other_pct:+$("btOth").value,slippage:+$("btSlip").value,entry_from:$("btFrom").value,entry_to:$("btTo").value,gap_max:+$("btGap").value,mv_on:$("btMvOn").checked,mv_min:+$("btMvMin").value,mv_max:+$("btMvMax").value};
  if(b.strategy==="intraday"&&window.btExtra)Object.assign(b,window.btExtra);
  if(b.strategy==="spread"){const D=window.spD||{};Object.assign(b,{lots:D.lots||1,width:D.width||400,capture:D.capture||80,min_dte:D.min_dte==null?1:D.min_dte,max_open:D.max_open||2,loss_limit:D.loss_limit==null?15000:D.loss_limit,puts:D.puts!==false,calls:D.calls!==false})}
  $("btRun").disabled=true;$("btMsg").textContent="";$("btNote").textContent="Starting…";
