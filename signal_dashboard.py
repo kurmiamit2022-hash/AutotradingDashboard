@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-05b"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-05c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -5119,8 +5119,8 @@ def optbot_once():
 
 # ── Futures swing autopilot: on a fresh daily signal it buys or sells the nearest-month future (stocks, optionally the indices), holds it with an exchange stop-loss,
 #    and closes it when the stop is hit, the daily signal turns the other way, or the contract is about to expire (then it rolls into the next month if the signal is still on). ──
-FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0, "hedge": True, "delta_on": True}
-FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage", "hedge", "delta_on")
+FUT_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 5, "loss_limit": 20000.0, "armed_day": None, "sells": True, "indices": False, "tf": "1d", "funds": 100000.0, "leverage": 5.0, "hedge": True, "delta_on": True, "mv_on": True, "mv_min": 1.5, "mv_max": 3.0}
+FUT_KEYS = ("mode", "paused", "last_mode", "lots", "max_open", "loss_limit", "armed_day", "sells", "indices", "tf", "funds", "leverage", "hedge", "delta_on", "mv_on", "mv_min", "mv_max")
 FUT = {}            # user id -> settings and state of the swing autopilot
 IDF = {}            # user id -> settings and state of the intraday autopilot (the same machinery, 5 or 15 minute signals, closed the same day)
 FUTK = ("swing", "intraday")
@@ -5260,6 +5260,17 @@ def fut_rows(include_indices, tf="1d"):
     return apply_live(out)
 
 
+def fut_move_ok(cfg, r, side):
+    """True when today's move fits the band: a buy needs the stock up mv_min to mv_max percent, a sell down by that much. Off when the setting is off."""
+    if not cfg.get("mv_on", True):
+        return True
+    m = r.get("ltp_chg", r.get("chg"))
+    if m is None:
+        return False
+    lo, hi = float(cfg.get("mv_min", 1.5)), float(cfg.get("mv_max", 3.0))
+    return lo <= m <= hi if side == "BUY" else -hi <= m <= -lo
+
+
 def fut_candidates(u, cfg):
     """[(age, row, roll record or None)] of the signals worth entering now, freshest first."""
     uid = u["id"]
@@ -5297,6 +5308,8 @@ def fut_candidates(u, cfg):
             continue
         if r["signal"] not in ("BUY", "SELL") or r["bars_ago"] is None or r["bars_ago"] > FUT_MAX_AGE[tf] or r.get("hits"):
             continue
+        if not fut_move_ok(cfg, r, side):
+            continue   # today's move is outside the band (a buy needs the stock up, a sell down, by mv_min to mv_max percent)
         if tf != "1d" and r["signal_date"] != today:
             continue   # an intraday signal is only traded on the day it appears
         if f"{sym}|{r['signal_date']}|{r.get('signal_time') or ''}|{side}" in taken or (tf == "1d" and f"{sym}|{r['signal_date']}|{side}" in taken):
@@ -5704,6 +5717,8 @@ def fut_signals(u, cfg):
             continue
         if intra and (movers.get(sym) or {}).get("side") != side:
             continue
+        if sym not in held and not fut_move_ok(cfg, r, side):
+            continue
         px = float(live_price(r))
         risk, sgn = abs(r["entry"] - r["sl"]), (1 if side == "BUY" else -1)
         moved = (px - r["entry"]) * sgn
@@ -5745,7 +5760,7 @@ def fut_view(u):
     return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"), "hedge": bool(cfg.get("hedge")) and not intra_v, "delta_on": bool(cfg.get("delta_on", True)) and not intra_v,
             "indices": cfg["indices"], "armed": cfg["mode"] == "live" and cfg["armed_day"] == today, "last_scan": cfg.get("last_scan"), "open": openp, "closed": closed[:40],
             "stats": {"trades": n, "win_rate": round(len(wins) / n * 100, 1) if n else None, "pnl": round(sum(c["pnl"] or 0 for c in closed), 2), "today": round(fut_day_pnl(uid), 2)},
-            "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "signals": fut_signals(u, cfg),
+            "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "mv_on": cfg.get("mv_on", True), "mv_min": cfg.get("mv_min", 1.5), "mv_max": cfg.get("mv_max", 3.0), "signals": fut_signals(u, cfg),
             "log": [l for l in reversed(FUT_LOG) if l["uid"] == uid and l.get("bot", "swing") == cfg.get("kind", "swing")][:12]}
 
 
@@ -5759,6 +5774,12 @@ def fut_apply(u, payload, mode):
         funds, lev = float(payload.get("funds", cfg["funds"])), float(payload.get("leverage", cfg["leverage"]))
     except (TypeError, ValueError):
         return "Lots, funds, leverage, open positions and the loss limit must be numbers."
+    try:
+        mv_on, mv_min, mv_max = bool(payload.get("mv_on", cfg.get("mv_on", True))), float(payload.get("mv_min", cfg.get("mv_min", 1.5))), float(payload.get("mv_max", cfg.get("mv_max", 3.0)))
+    except (TypeError, ValueError):
+        return "The day's move limits must be numbers."
+    if not (0 <= mv_min < mv_max <= 20):
+        return "Use a day's move from 0 up to 20 percent, with the first number below the second."
     if intra:
         if not (1000 <= funds <= 1e8) or not (1 <= lev <= 10) or not (1 <= mo <= 20) or ll < 0:
             return "Use funds per trade of ₹1,000 or more, leverage from 1 to 10, 1 to 20 open positions, and a loss limit of 0 or more."
@@ -5779,6 +5800,7 @@ def fut_apply(u, payload, mode):
     if tf != cfg.get("tf", "1d") and cfg["mode"] != "off":
         return "Stop the autopilot before changing the timeframe."
     cfg.update(tf=tf, lots=lots, max_open=mo, loss_limit=ll, funds=funds, leverage=lev, sells=bool(payload.get("sells", cfg["sells"])), indices=False if intra else bool(payload.get("indices", cfg["indices"])), hedge=False if intra else bool(payload.get("hedge", cfg.get("hedge", True))), delta_on=False if intra else bool(payload.get("delta_on", cfg.get("delta_on", True))))
+    cfg.update(mv_on=mv_on, mv_min=mv_min, mv_max=mv_max)
     return None
 
 
@@ -15722,6 +15744,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
   <label>Open positions at most<input id="${p}Max" type="number" min="1" max="20" step="1"></label>
   <label>Stop for the day at a loss of ₹<input id="${p}Loss" type="number" min="0" step="1000"></label>
   <label class="chk"><input type="checkbox" id="${p}Sells"> Include sells</label>
+  <label class="chk" title="A buy is taken or listed only when the stock is up between these two numbers today, a sell only when it is down by that much"><input type="checkbox" id="${p}MvOn"> Only stocks moved</label><input id="${p}MvMin" type="number" min="0" max="19" step="0.1" style="width:64px" aria-label="Day move at least percent"> to <input id="${p}MvMax" type="number" min="0.1" max="20" step="0.1" style="width:64px" aria-label="Day move at most percent"> % today
   ${k==="swing"?`<label class="chk"><input type="checkbox" id="${p}Idx"> Include index futures</label><label class="chk" title="Enter a bought future only when the finished 15 minute candle shows a delta score of +10 or more, and a sold future only at -10 or less"><input type="checkbox" id="${p}Delta"> Only when delta agrees (15 min, ±10)</label><label class="chk" title="Before each futures entry a far out-of-the-money option on the other side (a put for a bought future, a call for a sold one) with the lowest price is bought, and sold when the future closes"><input type="checkbox" id="${p}Hedge"> Buy a far counter option first</label>`:""}
   <button class="btn" id="${p}Save">Save settings</button>
  </div>
@@ -15746,7 +15769,7 @@ function fsHtml(p,k){return `<div class="card botbox" id="${p}Box">
 window.fsD={};const FS_BOTS=[["fs","swing"],["is","intraday"]];
 async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).json();window.fsD=window.fsD||{};window.fsD[p]=d;
  const ae=document.activeElement&&document.activeElement.id;
- if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx","Hedge","Delta"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices;$(p+"Hedge").checked=!!d.hedge;$(p+"Delta").checked=!!d.delta_on}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
+ if(!["Mode","Tf","Lots","Funds","Lev","Max","Loss","Sells","Idx","Hedge","Delta","MvOn","MvMin","MvMax"].map(x=>p+x).includes(ae)){$(p+"Tf").value=d.tf||"1d";$(p+"MvOn").checked=d.mv_on!==false;$(p+"MvMin").value=d.mv_min;$(p+"MvMax").value=d.mv_max;$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;if(k==="swing"){$(p+"Lots").value=d.lots;$(p+"Idx").checked=d.indices;$(p+"Hedge").checked=!!d.hedge;$(p+"Delta").checked=!!d.delta_on}else{$(p+"Funds").value=d.funds;$(p+"Lev").value=d.leverage};$(p+"Max").value=d.max_open;$(p+"Loss").value=d.loss_limit;$(p+"Sells").checked=d.sells}
  const s=d.stats;$(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${s.today>=0?"+":"-"}₹${Math.abs(s.today).toLocaleString("en-IN")}`;
  const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";
  $(p+"Play").disabled=d.state==="running";$(p+"Pause").disabled=d.state!=="running";$(p+"Stop").disabled=d.state==="stopped";$(p+"Mode").disabled=$(p+"Tf").disabled=d.state!=="stopped";$(p+"CloseAll").disabled=!d.open.length;
@@ -15758,7 +15781,7 @@ async function fsLoad(p,k){try{const d=await (await api("/api/futbot?bot="+k)).j
  {const sg0=d.signals||[],ds=(window.fsDs||{})[p],sg=ds?sg0.map((x,i)=>[x,i]).sort((a,b)=>{const u=(dscVal(p+"Sig",a[0].symbol)||[])[1],v=(dscVal(p+"Sig",b[0].symbol)||[])[1];if(u==null&&v==null)return a[1]-b[1];if(u==null)return 1;if(v==null)return -1;return (u-v)*ds||a[1]-b[1]}).map(x=>x[0]):sg0,hm=t=>t==null?"–":(+t).toFixed(2);$(p+"SigN").textContent=sg.length?`${sg.length} alive on ${d.tf==="1d"?"the daily":d.tf.slice(0,-1)+" minute"} chart${k==="intraday"?" (gainers and losers of the leading and lagging sectors)":""}. Green = still worth taking.`:"";
  $(p+"Sig").innerHTML=sg.length?`<thead><tr><th>${k==="swing"?"Futures":"Stock"}</th><th>Sector</th><th>Side</th><th>Signal</th><th>Entry</th><th>Stop</th><th>T1</th><th>T2</th><th>T3</th><th>T4</th><th>Price</th><th>Size</th><th>Status</th><th></th></tr></thead><tbody>`+sg.map(x=>`<tr class="${x.fresh?"":"past"}"><td><b>${esc(x.symbol)}</b></td><td class="sub">${esc(x.sector||"")}</td><td class="${x.side==="BUY"?"up":"dn"}">${x.side}</td><td>${esc(x.date.slice(5))} ${esc(x.time)}</td><td>${hm(x.entry)}</td><td>${hm(x.sl)}</td>${x.t.map(v=>`<td>${hm(v)}</td>`).join("")}<td>${hm(x.price)}</td><td>${esc(x.size)}</td><td>${x.fresh?'<span class="up">Take</span>':esc(x.status)}${x.status==="Taken by the autopilot"?" · autopilot":""}</td><td class="act"><button class="mini" data-fchart="${esc(x.symbol)}" data-tf="${x.tf}">Chart</button> <button class="mini go" data-ftrade="${esc(x.symbol)}" data-side="${x.side}" data-px="${x.price??x.entry??""}">Trade</button></td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No live signals right now.</td></tr></tbody>'}
  $(p+"Log").innerHTML=(d.diag&&d.mode!=="off"?`<i>No new trades: ${esc(d.diag)}</i><br>`:"")+d.log.slice(0,6).map(l=>`${esc(l.t)} ${esc(l.text)}`).join("<br>")}catch(e){}}
-async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked,delta_on:$(p+"Delta").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked};
+async function fsCtl(p,k,action){const D=(window.fsD||{})[p]||{};const body={action,bot:k,mode:$(p+"Mode").value,tf:$(p+"Tf").value,...(k==="swing"?{lots:+$(p+"Lots").value,indices:$(p+"Idx").checked,hedge:$(p+"Hedge").checked,delta_on:$(p+"Delta").checked}:{funds:+$(p+"Funds").value,leverage:+$(p+"Lev").value}),max_open:+$(p+"Max").value,loss_limit:+$(p+"Loss").value,sells:$(p+"Sells").checked,mv_on:$(p+"MvOn").checked,mv_min:+$(p+"MvMin").value,mv_max:+$(p+"MvMax").value};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="close_all"&&!confirm(`Close ${D.open?D.open.length:0} open futures position(s) now?`))return;
  if(action==="stop"&&D.open&&D.open.length&&!confirm((k==="swing"?"Stop the swing autopilot? Open positions stay open with their stop-loss, but it will no longer close them on a signal.":"Stop the intraday autopilot? Open positions keep their stop-loss and are still closed at the end of the day, but it will no longer close them on a signal.")))return;

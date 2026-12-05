@@ -395,3 +395,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Live needs Live mode, your order PIN each day, the Commodity module and Dhan details. The daily loss limit, kill switch and Pause work as on the other autopilots. Entries are between 09:30 and 22:30 (`COMB_FIRST_ENTRY`, `COMB_LAST_ENTRY`, `COMB_SQUAREOFF`, `COMB_MAX_AGE`).
 - The Alerts tab has a new Commodity futures line for trade alerts.
 - Untested on a live Dhan account. Run it in Paper first, then Live with 1 lot of a mini contract.
+
+## Day's move band on the futures autopilots (build 2026-12-05c)
+- Futures swing and Intraday autopilots (entries and the manual signal list) now take or list a buy only when the stock is up between 1.5% and 3% today, and a sell only when it is down between 1.5% and 3%. A signal on a stock that moved less, or more, is left out. Stocks already held stay in the list.
+- Change the two numbers or switch it off with "Only stocks moved ... to ... % today" on each autopilot tab, then Save settings. When the day's move is not known the signal is not taken.
+- Intraday still also needs the stock to be a gainer or loser of a leading or lagging sector, as before.
