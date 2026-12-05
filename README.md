@@ -380,3 +380,18 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Exchange calendar through the fixed-IP proxy (build 2026-12-04p)
 - If NSE refuses the server's own address, the results and events calendar is asked again through the fixed-IP proxy (`ORDER_PROXY`). It is about 4 small requests every 6 hours, so it adds almost nothing to the proxy request count.
 - If both fail, the strip shows both reasons. Use `EVENTS_EXTRA` as the fallback.
+
+## Commodity trading and 15 minute manual signals (build 2026-12-05a)
+- Commodities tab: a Manual signals strip at the top lists every active 15 minute signal on the MCX futures (not stopped out), newest first, with price, entry, stop and T1 to T3, and a Buy or Sell futures button. Older signals are dimmed and marked old. The table below has a Trade button for each commodity, and the chart popup has Buy and Sell futures.
+- Orders open the usual ticket to review. Paper orders show in Portfolio. Live orders go to Dhan only (MCX_COMM), need the Commodity module, the order PIN and Live mode, and are accepted 09:00 to 23:30 IST, Monday to Friday (`MCX_OPEN`, `MCX_CLOSE`).
+- Lot limit (`MAX_FUT_LOTS`) applies. The rupee value limit is not applied to commodities because prices are quoted per 10 g, kg or barrel.
+- The stop-loss is not automatic for commodities: place it from the Portfolio tab once the entry fills.
+- Paper profit for Gold and Gold Mini is scaled for their price units (`COM_UNIT_MULT`, JSON, to correct a contract). Live profit is whatever Dhan reports.
+- Untested on a live Dhan account: quantity and lot size come from Dhan's instrument list, so place the first live order with 1 lot of a mini contract and check it in the Dhan app.
+
+## Commodity autopilot (build 2026-12-05b)
+- New Commodity tab under Autopilot (Autopilot 7). Tick the commodities it may trade (default: Gold Mini, Silver Mini, Crude Oil Mini), set lots, open positions at most and a daily loss limit, then press Play in Paper or Live.
+- It takes a 15 minute signal while it is at most 2 candles old and the price is still between the stop and T1, then places the stop-loss once the entry fills. It closes at the stop, at T4, when a newer 15 minute signal turns the other way, at the end of the session (23:15), or when you press Close all positions. Nothing is carried overnight.
+- Live needs Live mode, your order PIN each day, the Commodity module and Dhan details. The daily loss limit, kill switch and Pause work as on the other autopilots. Entries are between 09:30 and 22:30 (`COMB_FIRST_ENTRY`, `COMB_LAST_ENTRY`, `COMB_SQUAREOFF`, `COMB_MAX_AGE`).
+- The Alerts tab has a new Commodity futures line for trade alerts.
+- Untested on a live Dhan account. Run it in Paper first, then Live with 1 lot of a mini contract.

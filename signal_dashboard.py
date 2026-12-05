@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-04p"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-05b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2367,6 +2367,23 @@ def special_session_now():
     td = n.strftime("%Y-%m-%d")
     spans = list(SPECIAL_SESSIONS) + ([(SESSION_OVERRIDE["date"], SESSION_OVERRIDE["start"], SESSION_OVERRIDE["end"])] if SESSION_OVERRIDE else [])
     return any(d == td and a <= n.time() <= b for d, a, b in spans)
+
+
+MCX_OPEN = os.getenv("MCX_OPEN", "09:00")
+MCX_CLOSE = os.getenv("MCX_CLOSE", "23:30")   # MCX runs to 23:30, or 23:55 while US clocks are on summer time
+
+
+def com_open_now():
+    n = ist_now()
+    try:
+        a, b = (dtime(*map(int, v.split(":"))) for v in (MCX_OPEN, MCX_CLOSE))
+    except ValueError:
+        a, b = dtime(9, 0), dtime(23, 30)
+    return (n.weekday() < 5 and a <= n.time() <= b) or special_session_now()
+
+
+def order_open_now(symbol):
+    return com_open_now() if symbol in COMMODITIES else market_open_now()
 
 
 def market_open_now():
@@ -3240,14 +3257,17 @@ def make_order(p, u, dry=False, force=None, closing=False):
     if force:
         mode = force
     caps = u["caps"]
-    broker_id = str(p.get("broker") or u["default_broker"]).lower() if mode == "live" else "paper"
+    com = kind == "future" and symbol in COMMODITIES   # MCX commodity futures: Dhan only
+    broker_id = ("dhan" if com else str(p.get("broker") or u["default_broker"]).lower()) if mode == "live" else "paper"
     if mode == "live" and broker_id not in u["brokers"]:
-        return fail("That broker is not set up on your account.")
-    mname = master_name(broker_id)
+        return fail("Commodity orders go through Dhan. Add your Dhan details under Account first." if com else "That broker is not set up on your account.")
+    mname = "dhan" if com else master_name(broker_id)
     if kind not in ("equity", "option", "future"):
         return fail("Unknown order type.")
-    if symbol not in UNIVERSE and symbol not in CASH_SET:
+    if symbol not in UNIVERSE and symbol not in CASH_SET and not com:
         return fail("This symbol is not on the dashboard list, so it cannot be traded here.")
+    if com and "commodity" not in plan_modules(u):
+        return fail("Commodity trading is not in your plan. Ask the admin to add the Commodity module.")
     if symbol in CASH_SET and kind != "equity":
         return fail("This is a cash stock with no futures or options. Trade it as shares.")
     if kind == "equity" and symbol in INDEX_YF:
@@ -3266,12 +3286,19 @@ def make_order(p, u, dry=False, force=None, closing=False):
     cap = caps["max_fut_lots"] if (kind == "future" or (kind == "option" and side == "SELL")) else caps["max_qty"]
     if qty < 1 or (qty > cap and not closing):
         return fail(f"Quantity must be between 1 and {cap}" + (" shares." if kind == "equity" else " lots."))
-    if mode == "live" and not dry and not market_open_now():
+    if com and mode == "live" and not dry and not com_open_now():
+        return fail(f"The commodity market is closed. MCX orders are accepted {MCX_OPEN} to {MCX_CLOSE} IST, Monday to Friday.")
+    if mode == "live" and not dry and not com and not market_open_now():
         return fail("The market is closed. Live orders are accepted 9:15 to 15:30 IST, Monday to Friday, and in special sessions an admin has opened (Admin page).")
     if not dry and not closing and count_today(u["id"], mode) >= caps["max_orders"]:
         return fail(f"Daily limit of {caps['max_orders']} orders reached.")
 
-    row, _ = row_for(symbol, tf)
+    if com:
+        tf = tf if tf in COM_STATES else "15m"
+        with LOCK:
+            row = next((dict(r_) for r_ in COM_STATES[tf]["rows"] if r_["symbol"] == symbol), None)
+    else:
+        row, _ = row_for(symbol, tf)
     warnings = []
     strike = right = expiry = None
     if kind == "equity":
@@ -3298,7 +3325,7 @@ def make_order(p, u, dry=False, force=None, closing=False):
         near = near_future(symbol, mname, max(0, min(10, int(p.get("min_days") or 0))))
         if not near or not near[3]:
             return fail("No futures contract was found for this symbol in Angel One's instrument list.")
-        ref, lot, band = live_price(row), near[3], EQ_PRICE_BAND
+        ref, lot, band = (com_last(symbol, row) if com else live_price(row)), near[3], (COM_PRICE_BAND if com else EQ_PRICE_BAND)
         units = qty * lot
         token, tsym, exch = near[1], near[2], near[4]
         expiry = near[0].strftime(EXPIRY_FMT)
@@ -3350,7 +3377,7 @@ def make_order(p, u, dry=False, force=None, closing=False):
     if selling_opt:
         if exposure > caps["max_fut_value"]:
             return fail(f"Selling this option puts about {inr(exposure)} of the underlying at stake, above your limit of {inr(caps['max_fut_value'])}.")
-    elif not closing:
+    elif not closing and not com:   # commodity prices are quoted per 10 g, kg or barrel, not per lot unit, so the lots limit is what applies
         value_cap = caps["max_fut_value"] if kind == "future" else caps["max_order_value"]
         if est > value_cap:
             return fail(f"This order is worth about {inr(est)}, above your limit of {inr(value_cap)} per order.")
@@ -3361,7 +3388,7 @@ def make_order(p, u, dry=False, force=None, closing=False):
             return fail("An identical order was sent less than a minute ago. Check the Portfolio tab before sending another.")
 
     sl = risk = None
-    signal_row = next((r for r in STATES[tf]["rows"] if r["symbol"] == symbol), None) if tf in STATES else None
+    signal_row = next((r for r in (COM_STATES if com else STATES)[tf]["rows"] if r["symbol"] == symbol), None) if tf in STATES else None
     if signal_row and signal_row["signal"] != "–":
         sig_side = "BUY" if signal_row["signal"].endswith("BUY") else "SELL"
         if kind in ("equity", "future"):
@@ -3380,12 +3407,14 @@ def make_order(p, u, dry=False, force=None, closing=False):
             warnings.append(f"Target T{signal_row['hits']} has already been reached, so the signal entry price is behind the market.")
     elif signal_row is not None or kind in ("equity", "future"):
         warnings.append("This symbol has no active signal on this timeframe.")
-    auto_sl = bool(p.get("auto_sl")) and kind in ("equity", "future")
+    auto_sl = bool(p.get("auto_sl")) and kind in ("equity", "future") and not com
     if auto_sl and not (sl if kind == "equity" else risk):
         warnings.append("No signal stop-loss is available for this order, so no automatic stop-loss will be placed.")
         auto_sl = False
     trail = bool(p.get("trail")) and auto_sl
-    if kind == "future" and not auto_sl:
+    if com:
+        warnings.append("MCX commodity future. Lot size and quantity come from Dhan's instrument list. Check the first order with 1 lot of a mini contract. The stop-loss is not automatic: place it from the Portfolio tab once the entry fills.")
+    if kind == "future" and not auto_sl and not com:
         warnings.append("Futures are leveraged and the stop-loss is not automatic. Place it from the Portfolio tab once the entry fills.")
     if selling_opt:
         warnings.append("Selling an option can lose far more than the premium you receive. It needs margin, and no stop-loss is placed for you. "
@@ -3396,7 +3425,7 @@ def make_order(p, u, dry=False, force=None, closing=False):
     lines = [["Instrument", label], ["Side", side],
              ["Quantity", f"{qty} lot{'s' if qty > 1 else ''} x {lot} = {units} units" if kind != "equity" else f"{qty} shares"],
              ["Order type", otype.title()], ["Price", inr(price) if otype == "LIMIT" else f"Market (last price {inr(ref)})"],
-             ["Product", product.title()], ["Estimated value", inr(est)], ["Mode", "LIVE, real money" if mode == "live" else "Paper, simulated"]]
+             ["Product", product.title()], ["Estimated value", "Not estimated (price units differ by commodity)" if com else inr(est)], ["Mode", "LIVE, real money" if mode == "live" else "Paper, simulated"]]
     if auto_sl:
         lines.append(["Automatic stop-loss", "ON: placed for you as soon as the entry fills" + (", and trailed as targets are reached" if trail else "")])
         if mode == "live":
@@ -3776,6 +3805,10 @@ def autopilot_loop():
         except Exception as e:
             AUTO["error"] = f"spread {type(e).__name__}: {str(e)[:100]}"
         try:
+            combot_once()
+        except Exception as e:
+            AUTO["error"] = f"commodity {type(e).__name__}: {str(e)[:100]}"
+        try:
             alert_manual_tick()
         except Exception as e:
             AUTO["error"] = f"alerts {type(e).__name__}: {str(e)[:100]}"
@@ -3896,6 +3929,7 @@ def start_engine():
     bot_restore()
     fut_restore()
     spr_restore()
+    comb_restore()
     engine_start("watchdog", watchdog_loop)
     engine_start("mem_loop", mem_loop)
     engine_start("autopilot_loop", autopilot_loop)
@@ -7424,7 +7458,7 @@ def send_ntfy(topic, title, text, tag):
         return False, f"ntfy could not be reached: {type(e).__name__}"
 
 
-ALERT_BOTS = [("scanner", "F&O stock options"), ("nifty", "NIFTY options"), ("sensex", "SENSEX options"), ("swing", "Futures swing"), ("intraday", "Intraday stocks"), ("spread", "NIFTY spreads")]
+ALERT_BOTS = [("scanner", "F&O stock options"), ("nifty", "NIFTY options"), ("sensex", "SENSEX options"), ("swing", "Futures swing"), ("intraday", "Intraday stocks"), ("spread", "NIFTY spreads"), ("commodity", "Commodity futures")]
 ALERT_BOT_IDS = [b for b, _ in ALERT_BOTS]
 ALERT_BOT_NAME = dict(ALERT_BOTS)
 ALERT_LOG = {}              # user id -> the last 40 messages: shown in the dashboard even when no channel is linked
@@ -10389,11 +10423,53 @@ def com_prices(rows):
     return COM_PX["p"], COM_PX["err"]
 
 
+COM_UNIT_MULT = {"GOLD": 100.0, "GOLDM": 0.1}   # rupees per price point per lot unit where it is not 1: Gold is quoted per 10 g but its lot is counted in kg, Gold Mini in grams
+try:
+    COM_UNIT_MULT.update({k.upper(): float(v) for k, v in json.loads(os.getenv("COM_UNIT_MULT", "{}")).items()})
+except Exception:
+    pass
+COM_PRICE_BAND = float(os.getenv("COM_PRICE_BAND", "5"))   # a limit price further than this many percent from the last price is refused
+
+
+def com_last(symbol, row=None):
+    """Last price of a commodity future: the live read when it is recent, else the candle close."""
+    with LOCK:
+        rows = [dict(r) for r in COM_STATES["15m"]["rows"]]
+    p = None
+    try:
+        p = com_prices(rows)[0].get(symbol)
+    except Exception:
+        pass
+    if p:
+        return p
+    row = row or next((r for r in rows if r["symbol"] == symbol), None)
+    return row["close"] if row else None
+
+
+def com_manual(prices):
+    """Current 15 minute signals on the commodity futures that have not hit their stop, newest first."""
+    with LOCK:
+        rows = [dict(r) for r in COM_STATES["15m"]["rows"]]
+    out = []
+    for r in rows:
+        if r.get("signal") in (None, "–") or r.get("sl_hit") or r.get("bars_ago") is None or not r.get("entry"):
+            continue
+        side = "BUY" if str(r["signal"]).endswith("BUY") else "SELL"
+        ltp = prices.get(r["symbol"]) or r.get("close")
+        out.append({"symbol": r["symbol"], "name": r.get("name") or COMMODITIES.get(r["symbol"]), "side": side, "time": r.get("signal_time"), "ago": r["bars_ago"],
+                    "fresh": r["bars_ago"] <= FRESH_BARS, "status": r.get("status"), "entry": r.get("entry"), "sl": r.get("sl"), "t1": r.get("tp1"), "t2": r.get("tp2"),
+                    "t3": r.get("tp3"), "t4": r.get("tp4"), "hits": r.get("hits") or 0, "ltp": round(float(ltp), 2) if ltp else None, "lot": r.get("lot"), "fexp": r.get("fexp")})
+    out.sort(key=lambda c: (c["ago"], c["symbol"]))
+    return out
+
+
 @app.get("/api/commodities")
 def api_commodities(tf: str = "15m"):
     if tf not in INTERVALS:
         tf = "15m"
     com_ensure_fresh(tf)
+    if tf != "15m":
+        com_ensure_fresh("15m")
     with LOCK:
         st = COM_STATES[tf]
         rows, upd, busy, errs = [dict(r) for r in st["rows"]], st["updated"], st["refreshing"] or not st["updated"], list(st["errors"])
@@ -10405,7 +10481,7 @@ def api_commodities(tf: str = "15m"):
             if r.get("prev_close"):
                 r["ltp_chg"] = round((p / r["prev_close"] - 1) * 100, 2)
     missing = [k for k in COMMODITIES if k not in {r["symbol"] for r in rows}] if upd else []
-    return {"tf": tf, "rows": rows, "updated": upd, "scanning": busy, "errors": errs[:6], "price_error": perr, "missing": missing,
+    return {"tf": tf, "rows": rows, "manual": com_manual(prices), "open": com_open_now(), "updated": upd, "scanning": busy, "errors": errs[:6], "price_error": perr, "missing": missing,
             "intervals": INTERVALS, "fresh_bars": FRESH_BARS}
 
 
@@ -10815,16 +10891,19 @@ def portfolio_data(u, mode=None):
             matched = min(g["bq"], g["sq"])
             ba = g["bv"] / g["bq"] if g["bq"] else 0
             sa = g["sv"] / g["sq"] if g["sq"] else 0
-            real = matched * (sa - ba)
+            cm = COM_UNIT_MULT.get(o["symbol"], 1.0) if o["symbol"] in COMMODITIES else 1.0
+            real = matched * (sa - ba) * cm
             net = g["bq"] - g["sq"]
             avg = ba if net > 0 else sa if net < 0 else None
             ltp = None
-            if o["kind"] in ("equity", "future"):
+            if o["symbol"] in COMMODITIES:
+                ltp = com_last(o["symbol"])
+            elif o["kind"] in ("equity", "future"):
                 row, _ = row_for(o["symbol"], DEFAULT_INTERVAL)
                 ltp = live_price(row) if row else None
             elif o["kind"] == "option" and net:
                 ltp = oprices.get(label)
-            unreal = net * (ltp - avg) if net and ltp is not None else 0.0
+            unreal = net * (ltp - avg) * cm if net and ltp is not None else 0.0
             pos.append({"label": label, "qty": net, "avg": avg, "ltp": ltp, "realized": round(real, 2), "unrealized": round(unreal, 2),
                         "product": o["product"], "broker": "Paper"})
     for r in pos:
@@ -10839,7 +10918,7 @@ def portfolio_data(u, mode=None):
 PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000)}
 PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "flow": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
 PLAN_FREE_WITH_SWING = ("tradedesk", "scanner")      # included in Swing at no extra charge
-PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
+PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/combot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
               ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"), ("/api/flow", "scanner"))
 PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)"}
 _PLAN_CACHE = {}
@@ -11433,6 +11512,10 @@ def kill_pause_bots(uid, why):
     if sc["mode"] != "off" and not sc["paused"]:
         sc["paused"] = True
         spr_log(uid, "Paused by the kill switch: " + why)
+    cc = comb_cfg(uid)
+    if cc["mode"] != "off" and not cc["paused"]:
+        cc["paused"] = True
+        comb_log(uid, "Paused by the kill switch: " + why)
     for kind in BOT_KINDS:
         cfg = bot_cfg(uid, kind)
         if cfg["mode"] != "off" and not cfg["paused"]:
@@ -12791,6 +12874,402 @@ def api_sprbot_set(request: Request, payload: dict = Body(...)):
     return {"ok": True, **spr_view(u)}
 
 
+# ── Commodity autopilot: takes the 15 minute signals on the MCX futures (one lot size you choose), puts the stop-loss after the entry fills, and closes on the stop, at T4, when a newer
+#    15 minute signal turns the other way, or at the end of the session. Never carries a trade overnight. ──
+COMB_DEFAULTS = {"mode": "off", "paused": False, "last_mode": "paper", "lots": 1, "max_open": 2, "loss_limit": 10000.0, "armed_day": None, "sells": True,
+                 "syms": ["GOLDM", "SILVERM", "CRUDEOILM"]}
+COMB_KEYS = tuple(COMB_DEFAULTS)
+COMB = {}
+COMB_LOG = []
+COMB_SAVED = {}
+COMB_SKIP = {}
+COMB_FIRST = dtime(*map(int, os.getenv("COMB_FIRST_ENTRY", "09:30").split(":")))
+COMB_LAST = dtime(*map(int, os.getenv("COMB_LAST_ENTRY", "22:30").split(":")))
+COMB_SQUAREOFF = dtime(*map(int, os.getenv("COMB_SQUAREOFF", "23:15").split(":")))
+COMB_MAX_AGE = int(os.getenv("COMB_MAX_AGE", "2"))   # a signal is taken while its candle is at most this many candles old
+COMB_TERMINAL = ("complete", "cancelled", "rejected", "expired")
+
+
+def comb_cfg(uid):
+    c = COMB.get(uid)
+    if c is None:
+        c = COMB[uid] = dict(COMB_DEFAULTS, syms=list(COMB_DEFAULTS["syms"]))
+    return c
+
+
+def comb_log(uid, text):
+    COMB_LOG.append({"uid": uid, "t": ist_now().strftime("%d %b %H:%M:%S"), "text": text})
+    del COMB_LOG[:-300]
+
+
+def comb_positions(uid, open_only=True):
+    with ORDER_LOCK:
+        return [o for o in ORDERS if o.get("user") == uid and o.get("cbot") and not o.get("is_exit") and (not open_only or o.get("cbot_state") in ("open", "closing", "unconfirmed"))]
+
+
+def comb_exit_price(pos):
+    rec = find_order(pos.get("cbot_exit_id"), pos["user"]) if pos.get("cbot_exit_id") else None
+    return (rec or {}).get("avg_price") or pos.get("cbot_exit_px")
+
+
+def comb_pnl(pos):
+    px, fill = comb_exit_price(pos), pos.get("avg_price")
+    if pos.get("cbot_state") != "closed" or not px or not fill:
+        return None
+    return round((px - fill) * (1 if pos["side"] == "BUY" else -1) * pos["qty"] * COM_UNIT_MULT.get(pos["symbol"], 1.0), 2)
+
+
+def comb_day_pnl(uid):
+    td = ist_now().strftime("%Y-%m-%d")
+    return sum(comb_pnl(o) or 0 for o in comb_positions(uid, open_only=False) if o.get("cbot_closed_date") == td)
+
+
+def comb_persist():
+    for uid, cfg in list(COMB.items()):
+        try:
+            rec = {k: cfg.get(k) for k in COMB_KEYS}
+            rec.update(live_pref=MODE_PREF.get(uid) == "live")
+            txt = json.dumps(rec, sort_keys=True)
+            if COMB_SAVED.get(uid) == txt:
+                continue
+            x("DELETE FROM botcfg WHERE user_id=? AND kind=?", (uid, "commodity"))
+            x("INSERT INTO botcfg(user_id, kind, data) VALUES(?,?,?)", (uid, "commodity", txt))
+            COMB_SAVED[uid] = txt
+        except Exception:
+            pass
+
+
+def comb_restore():
+    """After a restart: bring each commodity autopilot back as it was. A live one still needs today's PIN before it takes new trades; open positions keep their stop-loss."""
+    today = ist_now().strftime("%Y-%m-%d")
+    try:
+        rows = q("SELECT user_id, data FROM botcfg WHERE kind=?", ("commodity",))
+    except Exception:
+        return
+    for r in rows:
+        try:
+            rec = json.loads(r["data"])
+            uid = int(r["user_id"])
+            u = user_by_id(uid)
+            if not u:
+                continue
+            cfg = comb_cfg(uid)
+            cfg.update({k: rec[k] for k in COMB_KEYS if rec.get(k) is not None})
+            if cfg["mode"] == "live" and rec.get("armed_day") == today and rec.get("live_pref") and not live_blocker(u):
+                MODE_PREF[uid] = "live"
+            COMB_SAVED[uid] = json.dumps(rec, sort_keys=True)
+            comb_log(uid, f"Commodity autopilot restored after a server restart ({cfg['mode'].upper()}{', paused' if cfg.get('paused') else ''}).")
+        except Exception:
+            pass
+
+
+def comb_rows():
+    com_ensure_fresh("15m")
+    with LOCK:
+        return {r["symbol"]: dict(r) for r in COM_STATES["15m"]["rows"]}
+
+
+def comb_candidates(u, cfg):
+    """[(age, row, price)] of the 15 minute signals worth taking now, freshest first."""
+    uid, rows = u["id"], comb_rows()
+    held = {o["symbol"] for o in comb_positions(uid)}
+    taken = {o.get("cbot_sigkey") for o in comb_positions(uid, open_only=False)}
+    today = ist_now().strftime("%Y-%m-%d")
+    out = []
+    for sym in cfg["syms"]:
+        r = rows.get(sym)
+        if not r or sym in held or COMB_SKIP.get((uid, sym), 0) > time.time():
+            continue
+        side = "BUY" if str(r.get("signal", "")).endswith("BUY") else "SELL" if str(r.get("signal", "")).endswith("SELL") else None
+        if not side or (side == "SELL" and not cfg["sells"]) or r.get("sl_hit") or not (r.get("entry") and r.get("sl")) or r.get("bars_ago") is None:
+            continue
+        if r["bars_ago"] > COMB_MAX_AGE or (r.get("hits") or 0) or (r.get("signal_date") and r["signal_date"] != today):
+            continue
+        key = f"{sym}|{r.get('signal_date')}|{r.get('signal_time')}|{side}"
+        if key in taken:
+            continue
+        px = com_last(sym, r)
+        if not px:
+            continue
+        risk, sgn = abs(r["entry"] - r["sl"]), (1 if side == "BUY" else -1)
+        moved = (px - r["entry"]) * sgn
+        if not (moved < risk and moved > -0.8 * risk):   # still between the stop and the first target
+            continue
+        out.append((r["bars_ago"], dict(r, side=side, key=key), px))
+    out.sort(key=lambda t: (t[0], t[1]["symbol"]))
+    return out
+
+
+def comb_enter(u, cfg, r, px):
+    uid, mode, sym, side = u["id"], cfg["mode"], r["symbol"], r["side"]
+    payload = {"kind": "future", "symbol": sym, "side": side, "qty": cfg["lots"], "order_type": "MARKET", "product": "INTRADAY", "tf": "15m"}
+    order, err, _, _ = make_order(payload, u, force=mode)
+    if err:
+        COMB_SKIP[(uid, sym)] = time.time() + 1800
+        comb_log(uid, f"{sym}: {err} (skipped for 30 minutes)")
+        return "skip"
+    if order["mode"] != mode:
+        comb_log(uid, "Your trading mode changed, so no order was sent.")
+        return "stop"
+    rec, err = bot_place(u, order)
+    if err:
+        comb_log(uid, f"{sym}: {err}")
+        notify_user(uid, f"Commodity autopilot order failed: {sym}", err, "commodity")
+        if err.startswith("UNSURE"):
+            cfg["mode"] = "off"
+        return "stop"
+    rec.update(cbot=True, cbot_state="open", cbot_side=side, cbot_sigkey=r["key"], cbot_sigtime=r.get("signal_time") or "", cbot_sigdate=r.get("signal_date") or "", cbot_t_in=time.time(),
+               cbot_t4=r.get("tp4"), cbot_entry_sig=r["entry"], cbot_exit_px=None, cbot_reason=None, cbot_closed_date=None)
+    append_log(rec)
+    comb_log(uid, f"{'LIVE' if mode == 'live' else 'Paper'} {side} {rec['label']}, {cfg['lots']} lot(s), 15-minute signal {r.get('signal_time') or ''} at about {px:.2f}.")
+    ap_notify(uid, "commodity", "entry", f"Commodity autopilot: {side} {sym}", f"{rec['label']}, {cfg['lots']} lot(s), {'LIVE' if mode == 'live' else 'Paper'} (15 minute signal {r.get('signal_time') or ''}).\n"
+              f"Signal entry {r['entry']:.2f}   Stop {r['sl']:.2f}   Price now {px:.2f}\nA stop-loss is placed once it fills.")
+    return "done"
+
+
+def comb_done(u, pos, px, reason, exit_rec=None):
+    pos.update(cbot_state="closed", cbot_exit_px=px, cbot_reason=reason, cbot_closed_date=ist_now().strftime("%Y-%m-%d"), trail_done=True)
+    if exit_rec:
+        pos["cbot_exit_id"] = exit_rec["id"]
+    append_log(pos)
+    pnl = comb_pnl(pos)
+    comb_log(u["id"], f"Closed {pos['label']} at about {px:.2f} ({reason})" + (f", profit/loss {pnl:+,.0f}." if pnl is not None else "."))
+    ap_notify(u["id"], "commodity", "exit", f"Commodity autopilot closed {pos['symbol']}", f"{reason}.\nAbout {px:.2f}" + (f", profit/loss {pnl:+,.0f}." if pnl is not None else "."))
+
+
+def comb_exit(u, pos, reason, px=None):
+    if pos.get("cbot_state") != "open":
+        return
+    if pos["mode"] == "live" and pos["status"] != "complete":
+        return
+    px = px or com_last(pos["symbol"])
+    if not px:
+        if not pos.get("cbot_warned"):
+            pos["cbot_warned"] = True
+            notify_user(u["id"], f"Commodity autopilot cannot price {pos['label']}", f"A close was wanted ({reason}) but no price is available. Close it yourself if needed.", "commodity")
+        return
+    sl_rec = find_order(pos.get("sl_order_id"), u["id"]) if pos.get("sl_order_id") else None
+    if sl_rec and sl_rec["status"] not in COMB_TERMINAL:
+        if pos["mode"] == "live":
+            try:
+                get_account(u["id"], pos["broker"]).cancel(sl_rec)
+            except Exception as e:
+                if not pos.get("cbot_warned"):
+                    pos["cbot_warned"] = True
+                    notify_user(u["id"], f"Commodity autopilot could not cancel the stop-loss: {pos['symbol']}", f"{str(e)[:120]}\nIt wanted to close ({reason}), so nothing was sold. Close it yourself in your broker app if needed.", "commodity")
+                return
+        sl_rec["status"] = "cancelled"
+        append_log(sl_rec)
+    exit_o = {**pos, "side": "SELL" if pos["side"] == "BUY" else "BUY", "order_type": "MARKET", "price": 0.0, "ref": px, "key": None, "sl": None, "risk": None, "auto_sl": False, "trail": False}
+    for k in [k for k in exit_o if k.startswith("cbot")] + ["avg_price", "filled", "status", "id", "time", "date", "t", "sl_order_id", "sl_state"]:
+        exit_o.pop(k, None)
+    pos["cbot_state"] = "closing"   # recorded first, so a crash mid-call is never followed by a second order
+    append_log(pos)
+    rec, err = bot_place(u, exit_o, entry_rec=pos, exit_px=px)
+    if err:
+        unsure = err.startswith("UNSURE")
+        pos["cbot_state"] = "unconfirmed" if unsure else "open"   # an unconfirmed order is never sent again
+        pos["cbot_warned"] = True
+        if not unsure:
+            pos["sl_state"], pos["sl_order_id"] = None, None   # the stop was cancelled, so the next look puts a new one
+        append_log(pos)
+        if unsure:
+            comb_cfg(u["id"])["mode"] = "off"
+        notify_user(u["id"], f"COMMODITY AUTOPILOT CLOSE FAILED: {pos['label']}", f"{err}\nYour position may still be open or may already be closed. Check your broker app now.", "commodity")
+        comb_log(u["id"], f"Close of {pos['label']} failed: {err}")
+        return
+    comb_done(u, pos, px, reason, exit_rec=rec)
+
+
+def comb_manage(u, pos, cfg):
+    uid = u["id"]
+    if pos["status"] in ("rejected", "cancelled", "expired", "unknown"):
+        pos.update(cbot_state="closed", cbot_reason="the entry order was not filled", cbot_closed_date=ist_now().strftime("%Y-%m-%d"), trail_done=True)
+        append_log(pos)
+        return
+    if pos["mode"] == "live" and pos["status"] != "complete":
+        return
+    live, buy = pos["mode"] == "live", pos["side"] == "BUY"
+    if pos.get("sl_state") is None and pos.get("risk") and not pos.get("sl_order_id"):
+        pos["sl_state"] = "placing"   # recorded first, so a crash mid-call is never followed by a second stop
+        append_log(pos)
+        rec, err = place_stop(u, pos, live)
+        if err:
+            pos["sl_state"], pos["sl_note"] = "failed", err
+            append_log(pos)
+            comb_log(uid, f"{pos['symbol']}: stop-loss not placed: {err}")
+            notify_user(uid, f"Commodity autopilot: no stop-loss on {pos['symbol']}", f"{err}\nThe position is open without a stop. Place one yourself or close it.", "commodity")
+    rec = find_order(pos.get("sl_order_id"), uid) if pos.get("sl_order_id") else None
+    px = com_last(pos["symbol"])
+    if rec:
+        if not live and rec["status"] == "open" and px and ((buy and px <= rec["sl"]) or (not buy and px >= rec["sl"])):   # a paper stop never fills by itself, so it is checked here
+            rec["status"], rec["avg_price"], rec["bot_exit"] = "complete", rec["sl"], True
+            append_log(rec)
+        if rec["status"] == "complete":
+            return comb_done(u, pos, rec.get("avg_price") or rec["sl"], "stop-loss hit", exit_rec=rec)
+    if ist_now().time() >= COMB_SQUAREOFF or pos.get("date") != ist_now().strftime("%Y-%m-%d"):
+        return comb_exit(u, pos, "end of session")
+    if cfg["mode"] == "off":
+        return
+    t4 = pos.get("cbot_t4")
+    if t4 and px and ((buy and px >= t4) or (not buy and px <= t4)):
+        return comb_exit(u, pos, "target T4 reached", px)
+    row = comb_rows().get(pos["symbol"])
+    if row:
+        rs = "BUY" if str(row.get("signal", "")).endswith("BUY") else "SELL" if str(row.get("signal", "")).endswith("SELL") else None
+        if rs and rs != pos["side"] and ((row.get("signal_date") or ""), (row.get("signal_time") or "")) > ((pos.get("cbot_sigdate") or ""), (pos.get("cbot_sigtime") or "")):
+            return comb_exit(u, pos, f"the 15-minute signal turned {rs}")
+
+
+def combot_once():
+    if not com_open_now():
+        return
+    today, now_t = ist_now().strftime("%Y-%m-%d"), ist_now().time()
+    comb_persist()
+    uids = {uid for uid, c in COMB.items() if c["mode"] != "off"} | {o["user"] for o in list(ORDERS) if o.get("cbot") and o.get("cbot_state") == "open"}
+    for uid in uids:
+        u = user_by_id(uid)
+        if not u:
+            continue
+        cfg = comb_cfg(uid)
+        try:
+            if cfg["mode"] == "live" and cfg["armed_day"] == today and user_mode(u)[0] != "live" and not live_blocker(u):
+                MODE_PREF[uid] = "live"
+            opened = comb_positions(uid)
+            if any(o["mode"] == "live" for o in opened):
+                sync_status(u)
+            for pos in opened:
+                if pos.get("cbot_state") == "open":
+                    comb_manage(u, pos, cfg)
+            if cfg["mode"] == "off" or cfg.get("paused") or not (COMB_FIRST <= now_t <= COMB_LAST):
+                continue
+            if cfg["mode"] == "live" and (cfg["armed_day"] != today or user_mode(u)[0] != "live"):
+                if cfg.get("warned_day") != today:
+                    cfg["warned_day"] = today
+                    comb_log(uid, "Live commodity autopilot is not armed today, so it takes no new trades. Open positions keep their stop-loss. Press Play and enter your PIN.")
+                    notify_user(uid, "Commodity autopilot needs your PIN", "Live trading needs your PIN each day before new trades. Open positions keep their stop-loss.", "commodity")
+                continue
+            if cfg["loss_limit"] and comb_day_pnl(uid) <= -cfg["loss_limit"]:
+                if cfg.get("loss_day") != today:
+                    cfg["loss_day"] = today
+                    comb_log(uid, f"Today's loss limit of {cfg['loss_limit']:,.0f} was reached. No new trades today.")
+                    notify_user(uid, "Commodity autopilot: loss limit", f"The daily loss limit of {cfg['loss_limit']:,.0f} was reached. No new trades today.", "commodity")
+                continue
+            cfg["last_scan"] = now_t.strftime("%H:%M:%S")
+            for _, r, px in comb_candidates(u, cfg):
+                if len(comb_positions(uid)) >= cfg["max_open"]:
+                    break
+                if comb_enter(u, cfg, r, px) == "stop":
+                    break
+        except Exception as e:
+            comb_log(uid, f"Error: {type(e).__name__}: {str(e)[:100]}")
+
+
+def comb_view(u):
+    uid, today = u["id"], ist_now().strftime("%Y-%m-%d")
+    cfg = comb_cfg(uid)
+    openp, closed = [], []
+    for o in sorted(comb_positions(uid, open_only=False), key=lambda o: o.get("cbot_t_in") or 0, reverse=True):
+        sl = find_order(o.get("sl_order_id"), uid) if o.get("sl_order_id") else None
+        base = {"symbol": o["symbol"], "label": o["label"], "side": o["side"], "lots": o.get("lots"), "qty": o["qty"], "mode": o["mode"], "entry": o.get("avg_price"), "date": o.get("date")}
+        if o.get("cbot_state") == "closed":
+            closed.append({**base, "exit": comb_exit_price(o), "pnl": comb_pnl(o), "why": o.get("cbot_reason"), "closed": o.get("cbot_closed_date")})
+        else:
+            px, fill = com_last(o["symbol"]), o.get("avg_price")
+            un = round((px - fill) * (1 if o["side"] == "BUY" else -1) * o["qty"] * COM_UNIT_MULT.get(o["symbol"], 1.0), 2) if px and fill else None
+            openp.append({**base, "price": px, "stop": (sl or {}).get("sl") if sl and sl["status"] not in COMB_TERMINAL else None, "t4": o.get("cbot_t4"), "pnl": un, "state": o.get("cbot_state"), "status": o["status"]})
+    wins = [c for c in closed if (c["pnl"] or 0) > 0]
+    n = len([c for c in closed if c["pnl"] is not None])
+    state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
+    held = {o["symbol"] for o in comb_positions(uid)}
+    try:
+        sigs = com_manual(com_prices(list(comb_rows().values()))[0])
+    except Exception:
+        sigs = []
+    for sg in sigs:
+        sg["status"] = "Taken by the autopilot" if sg["symbol"] in held else "Not selected" if sg["symbol"] not in cfg["syms"] else ("Open" if not sg["fresh"] else "Fresh")
+    return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "syms": cfg["syms"],
+            "all_syms": [[k, v] for k, v in COMMODITIES.items()], "armed": cfg["mode"] == "live" and cfg["armed_day"] == today, "last_scan": cfg.get("last_scan"), "market_open": com_open_now(),
+            "open": openp, "closed": closed[:40], "signals": sigs, "stats": {"trades": n, "win_rate": round(len(wins) / n * 100, 1) if n else None, "pnl": round(sum(c["pnl"] or 0 for c in closed), 2), "today": round(comb_day_pnl(uid), 2)},
+            "log": [l for l in reversed(COMB_LOG) if l["uid"] == uid][:12]}
+
+
+def comb_apply(u, payload, mode):
+    """Check the settings and, for Live, the PIN. Returns an error text or None. Applies nothing until everything passes."""
+    cfg = comb_cfg(u["id"])
+    cap = u["caps"]["max_fut_lots"]
+    try:
+        lots, mo, ll = int(payload.get("lots", cfg["lots"])), int(payload.get("max_open", cfg["max_open"])), float(payload.get("loss_limit", cfg["loss_limit"]))
+    except (TypeError, ValueError):
+        return "Lots, open positions and the loss limit must be numbers."
+    if not (1 <= lots <= cap) or not (1 <= mo <= 10) or ll < 0 or ll != ll:
+        return f"Use 1 to {cap} lots, 1 to 10 open positions, and a loss limit of 0 or more."
+    syms = payload.get("syms", cfg["syms"])
+    if not isinstance(syms, list) or not syms or any(sy not in COMMODITIES for sy in syms):
+        return "Tick at least one commodity."
+    if "commodity" not in plan_modules(u):
+        return "Commodity trading is not in your plan. Ask the admin to add the Commodity module."
+    if mode == "live" and (cfg["mode"] != "live" or cfg["armed_day"] != ist_now().strftime("%Y-%m-%d")):
+        why = live_blocker(u) or (None if user_mode(u)[0] == "live" else "Switch your account to Live with the toggle at the top first.")
+        if why:
+            return why
+        if "dhan" not in u["brokers"]:
+            return "Commodity orders go through Dhan. Add your Dhan details under Account first."
+        err = pin_error(u, payload.get("pin"), True)
+        if err:
+            return err
+        cfg["armed_day"] = ist_now().strftime("%Y-%m-%d")
+    cfg.update(lots=lots, max_open=mo, loss_limit=ll, sells=bool(payload.get("sells", cfg["sells"])), syms=[sy for sy in COMMODITIES if sy in syms])
+    return None
+
+
+@app.get("/api/combot")
+def api_combot(request: Request):
+    return comb_view(request.state.user)
+
+
+@app.post("/api/combot")
+def api_combot_set(request: Request, payload: dict = Body(...)):
+    """save, play (Paper or Live), pause, stop (no new trades; open positions are still managed) and close_all."""
+    u = request.state.user
+    cfg = comb_cfg(u["id"])
+    action = str(payload.get("action", ""))
+    if action == "play":
+        mode = str(payload.get("mode") or cfg["mode"])
+        if mode not in ("paper", "live"):
+            return {"error": "Choose Paper or Live, then press Play."}
+        if cfg["mode"] != "off" and mode != cfg["mode"]:
+            return {"error": f"The commodity autopilot is running in {cfg['mode'].title()} mode. Press Stop before changing mode."}
+        err = comb_apply(u, payload, mode)
+        if err:
+            return {"error": err}
+        cfg.update(mode=mode, paused=False, last_mode=mode)
+        comb_log(u["id"], f"Play: commodity autopilot running in {mode.upper()} mode, {cfg['lots']} lot(s), up to {cfg['max_open']} open, on {', '.join(cfg['syms'])}.")
+    elif action == "pause":
+        if cfg["mode"] == "off":
+            return {"error": "The commodity autopilot is not running."}
+        cfg["paused"] = True
+        comb_log(u["id"], "Paused: no new trades. Open positions are still managed.")
+    elif action == "stop":
+        cfg.update(mode="off", paused=False)
+        comb_log(u["id"], "Stopped: no new trades. Open positions keep their stop-loss and are closed at the end of the session.")
+    elif action == "close_all":
+        for pos in comb_positions(u["id"]):
+            if pos.get("cbot_state") == "open":
+                comb_exit(u, pos, "closed by you")
+        left = len([o for o in comb_positions(u["id"]) if o.get("cbot_state") in ("open", "closing", "unconfirmed")])
+        comb_persist()
+        return {"ok": True, "left": left, **comb_view(u)}
+    elif action == "save":
+        err = comb_apply(u, payload, cfg["mode"])
+        if err:
+            return {"error": err}
+    else:
+        return {"error": "Unknown action."}
+    comb_persist()
+    return {"ok": True, **comb_view(u)}
+
+
 @app.get("/api/optbot")
 def api_optbot(request: Request, bot: str = "scanner", old: int = 0):
     return bot_view(request.state.user, bot, bool(old))
@@ -13150,7 +13629,7 @@ def api_confirm(request: Request, payload: dict = Body(...)):
         return {"error": err}
     if live and user_mode(u)[0] != "live":
         return {"error": "Live trading is no longer enabled for your account."}
-    if live and not market_open_now():
+    if live and not order_open_now(item["order"]["symbol"]):
         return {"error": "The market is closed."}
     if count_today(u["id"], item["order"]["mode"]) >= u["caps"]["max_orders"]:
         return {"error": f"Daily limit of {u['caps']['max_orders']} orders reached."}
@@ -14197,6 +14676,11 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .fl-nc{border-radius:12px;padding:10px 12px;background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.09);border-left:3px solid var(--k,#3dffc0)}.fl-nc.r{--k:#ff5c8a}
 .fl-nc .h{display:flex;align-items:baseline;gap:8px;margin-bottom:4px}.fl-nc .h b{cursor:pointer;color:#fff}.fl-nc .h span{font:700 12px ui-monospace,Menlo,monospace;color:var(--k)}
 .fl-nc a{display:block;color:#cfdcf5;text-decoration:none;font-size:12.5px;line-height:1.4;padding:3px 0}.fl-nc a:hover{color:#fff}.fl-nc a small{display:block;color:#7f93b8;font-size:11px}
+.cm-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:10px;margin:6px 0 16px}
+.cm-card{border-radius:12px;padding:10px 12px;border:1px solid rgba(128,128,128,.35);border-left:4px solid var(--k,#3dffc0);background:rgba(128,128,128,.07)}.cm-card.s{--k:#ff5c8a}.cm-card.old{opacity:.7}
+.cm-card .h{display:flex;align-items:center;gap:8px;margin-bottom:6px}.cm-card .h b{font-size:15px}.cm-card .h .ago{margin-left:auto;font-size:11.5px;opacity:.8}
+.cm-card .lv{display:grid;grid-template-columns:repeat(3,1fr);gap:4px 8px;font-size:12px;margin:6px 0 8px}.cm-card .lv span{display:block;opacity:.65;font-size:10.5px}.cm-card .lv .dn{color:#ff5c8a}.cm-card .lv .ok{color:#3dffc0}
+.cm-card .bt{display:flex;gap:6px;align-items:center}.cm-card .bt .sub{margin-left:auto}
 .fl-note{margin-top:16px;font-size:11px;color:#6f84a9;line-height:1.5}
 .fl-empty{padding:30px;text-align:center;color:#8fa3c7}
 @media(prefers-reduced-motion:reduce){.fl *,.fl{animation:none!important;transition:none!important}}
@@ -14261,6 +14745,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <section id="view-commodities" hidden>
 <div class="ixrow"><div class="seg" id="cmTfs" role="group" aria-label="Timeframe"></div>
  <b class="scttl">Commodities: nearest MCX futures</b><span class="sub" id="cmMeta"></span></div>
+<div class="fl-h" style="margin-top:10px">Manual signals <span class="sub">15 min chart · tap Trade to review an order</span></div><div class="cm-grid" id="cmManual"></div>
 <div class="wrap"><table id="cmTable"></table></div>
 <p class="sub" id="cmNote"></p>
 </section>
@@ -15127,18 +15612,25 @@ async function cmLoad(){clearTimeout(cmTimer);if(mode!=="commodities")return;con
  try{const d=await (await api(`/api/commodities?tf=${cmTf}`)).json();if(my!==cmTf)return;cmData=d;cmRender()}
  catch(e){$("cmMeta").textContent="Cannot reach the server."}
  cmTimer=setTimeout(cmLoad,cmData&&cmData.scanning?3000:10000)}
-function cmRender(){const d=cmData,tb=$("cmTable");if(!d)return;
+function cmRender(){const d=cmData,tb=$("cmTable");if(!d)return;cmManualPaint();
  $("cmMeta").textContent=(d.updated?`candles updated ${d.updated}`:"")+(d.scanning?" · scanning…":"");
  const head="<thead><tr><th>Commodity</th><th>Signal</th><th>Status</th><th>Signal candle</th><th></th><th>Price</th><th>Day %</th><th>Entry</th><th>SL</th><th>T1</th><th>T2</th><th>T3</th><th>T4</th><th>Contract</th></tr></thead>";
  if(!d.rows.length){tb.innerHTML=head+`<tbody><tr><td colspan="14" class="empty">${d.scanning?"First scan is running. This page updates on its own.":"No commodity data yet."}</td></tr></tbody>`}
  else tb.innerHTML=head+"<tbody>"+d.rows.map(r=>{const tp=n=>`<td class="${r.hits>=n?"up":""}">${fmt(r["tp"+n])}${r.hits>=n?" ✓":""}</td>`,c=r.ltp_chg!=null?r.ltp_chg:r.chg;
   return `<tr${rowCls(r)}><td><b>${esc(r.name||r.symbol)}</b> <span class="sub">${esc(r.symbol)}</span></td><td><span class="pill ${r.signal.replace(" ","_")}">${r.signal}</span></td><td>${esc(r.status)}</td><td>${esc(r.signal_time)}</td>`+
-  `<td class="act"><button class="mini" data-cmchart="${esc(r.symbol)}">Chart</button></td><td>${r.ltp!=null?`<b>${fmt(r.ltp)}</b>`:fmt(r.close)}</td>`+
+  `<td class="act"><button class="mini" data-cmchart="${esc(r.symbol)}">Chart</button> <button class="mini" data-cmtrade="${esc(r.symbol)}" data-side="${String(r.signal||"").endsWith("SELL")?"SELL":"BUY"}">Trade</button></td><td>${r.ltp!=null?`<b>${fmt(r.ltp)}</b>`:fmt(r.close)}</td>`+
   `<td class="${c==null?"":c>=0?"up":"dn"}">${c==null?"–":(c>0?"+":"")+c.toFixed(2)+"%"}</td><td>${fmt(r.entry)}</td><td class="${r.sl_hit?"dn":""}">${fmt(r.sl)}${r.sl_hit?" ✖":""}</td>${tp(1)}${tp(2)}${tp(3)}${tp(4)}<td class="sub">${esc(r.fexp||"")}</td></tr>`}).join("")+"</tbody>";
  const notes=[];if(d.errors&&d.errors.length&&!d.rows.length)notes.push(d.errors.slice(0,3).join("; "));
  if(d.price_error)notes.push(d.price_error);if(d.missing&&d.missing.length&&d.rows.length)notes.push("No data for: "+d.missing.join(", ")+(d.errors.length?" ("+d.errors.slice(0,2).join("; ")+")":""));
- $("cmNote").textContent=(notes.length?notes.join(" · ")+" · ":"")+"Commodities are view-only here: signals, stop and targets on the nearest MCX future. Orders are not available yet."}
-document.addEventListener("click",e=>{const b=e.target.closest("[data-cmchart]");if(b)openChart(b.dataset.cmchart,cmTf);const t=e.target.closest("#cmTfs button");if(t){cmTf=t.dataset.t;try{localStorage.setItem("cmTf",cmTf)}catch(_){}cmPaint();cmLoad()}});
+ $("cmNote").textContent=(notes.length?notes.join(" · ")+" · ":"")+"Signals, stop and targets are on the nearest MCX future. Trade opens an order ticket to review; the stop-loss is placed from the Portfolio tab after the entry fills."}
+function cmTicket(sym,side,tfx){const r=((cmData&&cmData.rows)||[]).find(x=>x.symbol===sym)||((cmData&&cmData.manual)||[]).find(x=>x.symbol===sym);if(!r)return;
+ openTicket({kind:"future",com:true,symbol:sym,label:(r.name||sym)+" MCX futures"+(r.fexp?" "+r.fexp:""),side,price:r.ltp!=null?r.ltp:r.close,tf:tfx||cmTf})}
+function cmManualPaint(){const d=cmData,el=$("cmManual");if(!d||!el)return;const m=d.manual||[];
+ el.innerHTML=m.length?m.map(c=>{const t=(n,v)=>`<div><span>T${n}${c.hits>=n?" ✓":""}</span><b class="${c.hits>=n?"ok":""}">${fmt(v)}</b></div>`;
+  return `<div class="cm-card ${c.side==="SELL"?"s":""}${c.fresh?"":" old"}"><div class="h"><b>${esc(c.name||c.symbol)}</b><span class="pill ${c.side}">${c.side}</span><span class="ago">${esc(c.time||"")} · ${c.ago===0?"this candle":c.ago+" candle"+(c.ago>1?"s":"")+" ago"}${c.fresh?"":" · old"}</span></div>
+  <div class="lv"><div><span>Price</span><b>${c.ltp!=null?fmt(c.ltp):"–"}</b></div><div><span>Entry</span><b>${fmt(c.entry)}</b></div><div><span>Stop</span><b class="dn">${fmt(c.sl)}</b></div>${t(1,c.t1)}${t(2,c.t2)}${t(3,c.t3)}</div>
+  <div class="bt"><button class="mini" data-cmtrade="${esc(c.symbol)}" data-side="${c.side}" data-ctf="15m">${c.side==="BUY"?"Buy":"Sell"} futures</button><button class="mini" data-cmchart="${esc(c.symbol)}" data-ctf="15m">Chart</button><span class="sub">${esc(c.fexp||"")}${c.lot?" · lot "+c.lot:""}</span></div></div>`}).join(""):`<div class="sub">No active 15 min signal on the commodities right now.${d.open?"":" MCX is closed."}</div>`}
+document.addEventListener("click",e=>{const tr=e.target.closest("[data-cmtrade]");if(tr){cmTicket(tr.dataset.cmtrade,tr.dataset.side,tr.dataset.ctf);return}const b=e.target.closest("[data-cmchart]");if(b)openChart(b.dataset.cmchart,b.dataset.ctf||cmTf);const t=e.target.closest("#cmTfs button");if(t){cmTf=t.dataset.t;try{localStorage.setItem("cmTf",cmTf)}catch(_){}cmPaint();cmLoad()}});
 let scTf="15m",scTimer=null,scData=null;
 try{scTf=localStorage.getItem("scTf")==="5m"?"5m":"15m"}catch(e){}
 function scPaint(){$("scTfs").innerHTML=["5m","15m"].map(x=>`<button data-t="${x}" aria-pressed="${x===scTf}">${tfName[x]||x}</button>`).join("");
@@ -15170,7 +15662,7 @@ function scRender(){const d=scData,tb=$("scTable");if(!d||d.error){tb.innerHTML=
    <td class="act"><button class="mini" data-sc="chart" data-s="${esc(r.symbol)}">Chart</button> ${has?`<button class="mini" data-sc="fut" data-s="${esc(r.symbol)}" data-side="${side}" data-p="${r.price}">Futures</button> `:""}<button class="mini" data-sc="opt" data-s="${esc(r.symbol)}">Options</button></td>
    <td>${esc(r.sector||"–")}</td>${sc}<td>${f2(r.price)}</td>${c}<td>${r.vol!=null?fk(r.vol):"–"}</td><td>${r.val_cr!=null?f2(r.val_cr):"–"}</td>${L?`<td>${f2(L.entry)}</td><td>${f2(L.sl)}</td>`+lv("tp1",0)+lv("tp2",1)+lv("tp3",2)+lv("tp4",3):"<td>–</td>".repeat(6)}</tr>`}).join("")+"</tbody>"}
 let botTimer=null;const BOTS={bot:{kind:"scanner",title:"Autopilot 1: F&O stocks"},nbot:{kind:"nifty",title:"Autopilot 2: NIFTY"},sbot:{kind:"sensex",title:"Autopilot 3: SENSEX"}};
-const AP_TABS=[["botBox","F&O stocks"],["nbotBox","NIFTY"],["sbotBox","SENSEX"],["fsBox","Futures swing"],["isBox","Intraday"],["spBox","NIFTY spreads"],["apalBox","Alerts"]];
+const AP_TABS=[["botBox","F&O stocks"],["nbotBox","NIFTY"],["sbotBox","SENSEX"],["fsBox","Futures swing"],["isBox","Intraday"],["spBox","NIFTY spreads"],["cbBox","Commodity"],["apalBox","Alerts"]];
 function apalHtml(){return `<div class="card botbox" id="apalBox">
  <div class="ixrow"><b>Autopilot alerts</b><span class="sub" id="apalState"></span></div>
  <div class="sub">Every alert from all six autopilots in one list: trades opened and closed, signals for manual trades, problems that need you, and trades copied from the admin. Kept for 14 days. Telegram and ntfy are set up on the Alerts page.</div>
@@ -15328,6 +15820,56 @@ async function spCtl(action){const D=window.spD||{};const body={action,mode:$("s
  if(action==="close_all"&&!confirm(`Close ${D.open?D.open.length:0} open spread(s) now?`))return;
  if(action==="stop"&&D.open&&D.open.length&&!confirm("Stop the spread autopilot? Open spreads are still managed and closed at the target, the stop or on expiry day, but no new spreads are opened."))return;
  const d=await post("/api/sprbot",body);$("spMsg").textContent=d.error||({play:"Running.",pause:"Paused. No new spreads; open spreads are still managed.",stop:"Stopped. No new spreads; open spreads are still managed.",save:"Saved.",close_all:d.left?`${d.left} spread(s) could not be closed. Check your broker app.`:"All spreads closed."})[action]||"";spLoad()}
+function cbHtml(){return `<div class="card botbox" id="cbBox" hidden>
+ <div class="ixrow"><b>Autopilot 7: Commodity futures</b><span class="sub" id="cbState"></span></div>
+ <div class="sub">Takes the 15 minute signals on the MCX futures you tick. It buys or sells the nearest contract, places the stop-loss once the entry fills, and closes at the stop, at T4, when a newer 15 minute signal turns the other way, or at the end of the session. Nothing is carried overnight. Live orders go to Dhan only.</div>
+ <div class="botrow">
+  <label>Mode<select id="cbMode"><option value="paper">Paper</option><option value="live">Live</option></select></label>
+  <label>Lots each<input id="cbLots" type="number" min="1" step="1"></label>
+  <label>Open positions at most<input id="cbMax" type="number" min="1" max="10" step="1"></label>
+  <label>Stop for the day at a loss of ₹<input id="cbLoss" type="number" min="0" step="1000"></label>
+  <label class="chk"><input type="checkbox" id="cbSells"> Take sell signals</label>
+  <button class="btn" id="cbSave">Save settings</button>
+ </div>
+ <div class="botrow" id="cbSyms" style="flex-wrap:wrap"></div>
+ <div class="botctl">
+  <button class="btn go" id="cbPlay">▶ Play</button>
+  <button class="btn" id="cbPause">⏸ Pause</button>
+  <button class="btn" id="cbStop" title="No new trades. Open positions are still managed">■ Stop</button>
+  <button class="btn stop" id="cbCloseAll">Close all positions</button>
+  <span class="botpill" id="cbPill"></span>
+ </div>
+ <div class="tkmsg" id="cbMsg" role="status"></div>
+ <div class="ixrow"><b>15 minute signals</b><span class="sub" id="cbSigN"></span></div>
+ <div class="wrap"><table id="cbSig"></table></div>
+ <div class="ixrow"><b>Open positions</b></div>
+ <div class="wrap"><table id="cbOpen"></table></div>
+ <div class="ixrow"><b>Closed positions</b><span class="sub" id="cbStats"></span></div>
+ <div class="wrap"><table id="cbClosed"></table></div>
+ <div class="sub" id="cbLog"></div>
+</div>`}
+const cbInr=v=>v==null?"–":`${v>=0?"+":"-"}₹${Math.abs(v).toLocaleString("en-IN",{maximumFractionDigits:0})}`;
+async function cbLoad(){try{const d=await (await api("/api/combot")).json();if(d.error)return;window.cbD=d;
+ const ae=document.activeElement&&document.activeElement.id;
+ if(!["cbMode","cbLots","cbMax","cbLoss","cbSells"].includes(ae)&&!(document.activeElement&&document.activeElement.closest&&document.activeElement.closest("#cbSyms"))){$("cbMode").value=d.mode==="off"?d.choice:d.mode;$("cbLots").value=d.lots;$("cbMax").value=d.max_open;$("cbLoss").value=d.loss_limit;$("cbSells").checked=d.sells;
+  $("cbSyms").innerHTML=d.all_syms.map(([k,n])=>`<label class="chk"><input type="checkbox" data-cbs="${k}" ${d.syms.includes(k)?"checked":""}> ${esc(n)}</label>`).join("")}
+ $("cbState").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+(d.market_open?"":" · MCX closed")+` · today ${cbInr(d.stats.today)}`;
+ const pill=$("cbPill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";
+ $("cbPlay").disabled=d.state==="running";$("cbPause").disabled=d.state!=="running";$("cbStop").disabled=d.state==="stopped";$("cbMode").disabled=d.state!=="stopped";$("cbCloseAll").disabled=!d.open.length;
+ const f2=v=>v==null?"–":(+v).toFixed(2),pc=v=>v==null?"–":`<span class="${v>0?"up":v<0?"dn":""}">${cbInr(v)}</span>`;
+ $("cbSigN").textContent=(d.signals||[]).length?"Fresh ones are taken when the autopilot runs; older ones are shown for reference.":"";
+ $("cbSig").innerHTML=(d.signals||[]).length?`<thead><tr><th>Commodity</th><th>Signal</th><th>Candle</th><th>Price</th><th>Entry</th><th>Stop</th><th>T1</th><th>T4</th><th>Status</th><th></th></tr></thead><tbody>`+d.signals.map(c=>`<tr class="${c.fresh?"":"past"}"><td><b>${esc(c.name||c.symbol)}</b></td><td class="${c.side==="BUY"?"up":"dn"}"><b>${c.side}</b></td><td>${esc(c.time||"")}</td><td>${f2(c.ltp)}</td><td>${f2(c.entry)}</td><td>${f2(c.sl)}</td><td>${f2(c.t1)}</td><td>${f2(c.t4)}</td><td>${esc(c.status)}</td><td class="act"><button class="mini" data-cmchart="${esc(c.symbol)}" data-ctf="15m">Chart</button></td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No active 15 minute signal on the commodities right now.</td></tr></tbody>';
+ const stl={open:"Open",closing:"Closing",unconfirmed:"Check your broker"};
+ $("cbOpen").innerHTML=d.open.length?`<thead><tr><th>Contract</th><th>Side</th><th>Lots</th><th>Entry</th><th>Price</th><th>Stop</th><th>T4</th><th>P&amp;L</th><th>Status</th><th>Mode</th></tr></thead><tbody>`+d.open.map(t=>`<tr><td><b>${esc(t.label)}</b></td><td class="${t.side==="BUY"?"up":"dn"}">${t.side}</td><td>${t.lots||""}</td><td>${f2(t.entry)}</td><td>${f2(t.price)}</td><td>${f2(t.stop)}</td><td>${f2(t.t4)}</td><td>${pc(t.pnl)}</td><td>${t.status!=="complete"?esc(t.status):esc(stl[t.state]||t.state||"")}</td><td>${t.mode==="live"?"Live":"Paper"}</td></tr>`).join("")+"</tbody>":'<tbody><tr><td class="sub">No open positions.</td></tr></tbody>';
+ $("cbClosed").innerHTML=d.closed.length?`<thead><tr><th>Closed</th><th>Contract</th><th>Side</th><th>Entry</th><th>Exit</th><th>P&amp;L</th><th>Reason</th><th>Mode</th></tr></thead><tbody>`+d.closed.map(t=>`<tr><td>${esc(t.closed||"")}</td><td>${esc(t.label)}</td><td class="${t.side==="BUY"?"up":"dn"}">${t.side}</td><td>${f2(t.entry)}</td><td>${f2(t.exit)}</td><td>${pc(t.pnl)}</td><td>${esc(t.why||"")}</td><td>${t.mode==="live"?"Live":"Paper"}</td></tr>`).join("")+"</tbody>":"";
+ $("cbStats").textContent=d.stats.trades?`${d.stats.trades} closed · ${d.stats.win_rate}% winners · total ${cbInr(d.stats.pnl)}`:"No closed positions yet.";
+ $("cbLog").innerHTML=d.log.slice(0,6).map(l=>`${esc(l.t)} ${esc(l.text)}`).join("<br>")}catch(e){}}
+async function cbCtl(action){const D=window.cbD||{};const body={action,mode:$("cbMode").value,lots:+$("cbLots").value,max_open:+$("cbMax").value,loss_limit:+$("cbLoss").value,sells:$("cbSells").checked,syms:[...document.querySelectorAll("#cbSyms input:checked")].map(i=>i.dataset.cbs)};
+ if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
+ if(action==="close_all"&&!confirm(`Close ${D.open?D.open.length:0} open position(s) now?`))return;
+ if(action==="stop"&&D.open&&D.open.length&&!confirm("Stop the commodity autopilot? Open positions keep their stop-loss and are closed at the end of the session, but it will no longer close them on a signal."))return;
+ const d=await post("/api/combot",body);$("cbMsg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:"Stopped. Open positions keep their stop-loss.",save:"Saved.",close_all:d.left?`${d.left} position(s) could not be closed. Check your broker app.`:"All positions closed."})[action]||"";cbLoad()}
+function cbInit(){$("botHost").insertAdjacentHTML("beforeend",cbHtml());$("cbSave").onclick=()=>cbCtl("save");$("cbPlay").onclick=()=>cbCtl("play");$("cbPause").onclick=()=>cbCtl("pause");$("cbStop").onclick=()=>cbCtl("stop");$("cbCloseAll").onclick=()=>cbCtl("close_all")}
 function spInit(){$("botHost").insertAdjacentHTML("beforeend",spHtml());$("spSave").onclick=()=>spCtl("save");$("spPlay").onclick=()=>spCtl("play");$("spPause").onclick=()=>spCtl("pause");$("spStop").onclick=()=>spCtl("stop");$("spCloseAll").onclick=()=>spCtl("close_all");$("spRp").onclick=()=>{document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="spread";$("btStrategy").onchange();$("btDays").value=+$("spRpDays").value;window.spD=Object.assign(window.spD||{},{lots:+$("spLots").value,width:+$("spWidth").value,capture:+$("spCap").value,max_open:+$("spMax").value,min_dte:+$("spDte").value,loss_limit:+$("spLoss").value,puts:$("spPuts").checked,calls:$("spCalls").checked});btRun()}}
 function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="ixrow"><b>${t}</b><span class="sub" id="${p}State"></span></div>
@@ -15372,7 +15914,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   sigPaint(p);
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
- FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();botTimer=setTimeout(botLoad,8000)}
+ FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();cbLoad();botTimer=setTimeout(botLoad,8000)}
 async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,delta_on:$(p+"Delta").checked,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
@@ -15441,7 +15983,7 @@ async function atmOption(sy,right,tf,m,what){m.textContent=`Loading the ${sy} op
  }catch(e){m.textContent="Could not load the option chain."}}
 async function apOption(b,p,what){b.disabled=true;try{await atmOption(b.dataset.s,b.dataset.r,b.dataset.tf,$(p+"Msg"),what)}finally{b.disabled=false}}
 function initBot(){$("botHost").innerHTML=Object.entries(BOTS).map(([p,v])=>botHtml(p,v.title)).join("");
- for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();
+ for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();cbInit();
  apalInit();egInit();$("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
 function confBadge(r){const c=r&&r.conf;if(!c)return "";return `<span class="cg cg${c.g}" title="Grade ${c.g}, score ${c.s} of 100">${c.g}<small> ${c.s}</small></span>`}
 let btTimer=null;
@@ -15576,7 +16118,8 @@ function paintSecDir(){document.querySelectorAll("#sectors button[data-sec]").fo
 let chSec=false;
 function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
  if(!$("chartDlg").open)$("chartDlg").showModal();chPaintNav();drawChart()}
-function chTradeBar(d){if(d.commodity){$("chTrade").innerHTML='<span class="sub">Commodities are view-only here. Orders are not available yet.</span>';$("chTrade").onclick=null;return}
+function chTradeBar(d){if(d.commodity){const last=d.candles[d.candles.length-1].close,sy=d.symbol;$("chTrade").innerHTML='<button class="b" data-ct2="BUY">Buy futures</button><button class="s" data-ct2="SELL">Sell futures</button><span class="sub">Opens the order ticket to review. Nothing is sent yet.</span>';
+  $("chTrade").onclick=e=>{const b=e.target.closest("button[data-ct2]");if(b)openTicket({kind:"future",com:true,symbol:sy,label:sy+" MCX futures, nearest month",side:b.dataset.ct2,price:last,tf:chTf})};return}
  const last=d.candles[d.candles.length-1].close,idx=d.index,sy=d.symbol,bt=(c,a,t)=>`<button class="${c}" data-ct2="${a}">${t}</button>`;
  const cs=cashSet.has(sy);$("chTrade").innerHTML=(idx?"":bt("b","eq-BUY","Buy shares")+bt("s","eq-SELL","Sell shares")+(cs?"":bt("b","fut-BUY","Buy futures")+bt("s","fut-SELL","Sell futures")))+(cs?"":bt("b","opt-CE","Buy Call (CE)")+bt("s","opt-PE","Buy Put (PE)"))+'<span class="sub">Opens the order ticket to review. Nothing is sent yet.</span>';
  $("chTrade").onclick=async e=>{const b=e.target.closest("button[data-ct2]");if(!b)return;const [k,v]=b.dataset.ct2.split("-");
@@ -15824,7 +16367,7 @@ function openTicket(s){tk=s;const opt=s.kind==="option",fut=s.kind==="future";
  $("tkMode").textContent=tradeInfo.mode==="live"?"LIVE: this sends a real order to your broker.":"Paper mode: this order is only simulated.";
  const bl=tradeInfo.brokers||[];$("tkBroker").innerHTML=bl.map(x=>`<option value="${x}">${tradeInfo.broker_names[x]}</option>`).join("");
  $("tkBrokerL").hidden=bl.length<2;if(tradeInfo.default_broker&&bl.length)$("tkBroker").value=tradeInfo.default_broker;
- $("tkAutoBox").hidden=opt;$("tkAuto").checked=!opt;$("tkTrail").checked=false;$("tkTrailL").hidden=false;
+ $("tkAutoBox").hidden=opt||!!s.com;$("tkAuto").checked=!opt&&!s.com;$("tkTrail").checked=false;$("tkTrailL").hidden=false;
  $("tkPin").value="";resetReview();$("ticket").showModal();fundsLoad();tkDepthStart(s)}
 ["tkSide","tkQty","tkType","tkPrice","tkProd","tkBroker","tkAuto","tkTrail"].forEach(id=>{$(id).addEventListener("input",resetReview);$(id).addEventListener("change",resetReview)});
 $("tkQty").addEventListener("input",fundsPaint);
