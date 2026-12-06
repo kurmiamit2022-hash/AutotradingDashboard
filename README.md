@@ -439,3 +439,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
   - "Leave a pivot alone for the day when it flips back within 30 min": a pivot is crossed back and forth; the first reversal and its counter trade are allowed, but a third cross within 30 minutes of the previous one is skipped and that pivot is left alone for the rest of the day. A trade already open still exits on a close back through its pivot.
 - The log's "No trade" line says how many crosses were skipped for the lockout. Replay and backtest use the same defaults. The "Only when delta agrees" box is hidden on this tab because the strategy does not use it.
 - Defaults can be set on the server with `NIFTY_PIVOT_CLEAR_PCT` and `NIFTY_PIVOT_LOCK_MIN`. Tested on synthetic candles only.
+
+## NIFTY pivot trades run through every level (build 2026-12-06j)
+- A NIFTY pivot trade no longer ends at T1, or at T4. It keeps going level after level (up to 10 levels, extended past R3 or S3 by the same gap), and the stop trails: to the entry at T1, then to the level just passed at each next one. It leaves when the stop is hit, a candle closes back through the pivot before T1, or at the square-off time.
+- The "Take profit at" choice is hidden on the NIFTY tab and ignored for these trades. Replay and backtest follow the same rule.
+- Tested on synthetic prices only.

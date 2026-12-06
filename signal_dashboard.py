@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06i"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06j"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4663,7 +4663,7 @@ def bot_buy(u, cfg, c, mode, strategy="scanner", skip_expiry_day=False, etype="f
     rec.update(bot_p0=p0, bot_delta=delta, bot_p_sl=p_sl, bot_p_t1=p_t1, bot_p_t2=p_t2, bot_strategy=strategy, bot_etype=etype, bot_grade=c.get("grade"), bot_chg=c.get("chg"), bot_sector=c.get("sector"))
     rec.update(bot=True, bot_right=right, bot_strike=row["strike"], bot_expiry=ch["expiry"], bot_state="open", bot_dir=c["side"], bot_sl=lv["sl"], bot_t1=lv["tp1"], bot_t2=lv["tp2"],
                bot_t3=lv.get("tp3"), bot_t4=lv.get("tp4"), bot_step=0, bot_stop=lv["sl"], bot_tf=c.get("tf", "5m"), bot_sigkey=c.get("sigkey"), bot_entry_under=c["px"],
-               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_pv=c.get("pv"), bot_t_in=time.time(), bot_book=int(cfg.get("book_at") or 0))
+               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_pv=c.get("pv"), bot_tps=c.get("ladder"), bot_t_in=time.time(), bot_book=0 if c.get("pv") else int(cfg.get("book_at") or 0))
     append_log(rec)
     if sized:
         bot_log(u["id"], sized, bot=strategy)
@@ -4949,6 +4949,7 @@ PV_MIN_T1_PCT = float(os.getenv("NIFTY_PIVOT_MIN_T1_PCT", "0.04"))   # a level c
 PV_ORDER = ("S3", "S2", "S1", "PP", "R1", "R2", "R3")
 PV_LABEL = {"PP": "the pivot"}
 PV_MAX_TRADES = 6
+PV_TARGETS = 10   # the pivot trade keeps going level after level (past R3 or S3 by the same gap); the stop trails behind each one
 PV_CLEAR_PCT = float(os.getenv("NIFTY_PIVOT_CLEAR_PCT", "0.06"))   # default: a close must be this far (percent) beyond a pivot to count
 PV_LOCK_MIN = int(os.getenv("NIFTY_PIVOT_LOCK_MIN", "30"))         # default whipsaw window, minutes
 
@@ -4972,8 +4973,8 @@ def pv_targets(levels, entry, dr):
     ahead = [v for v in vals if (v - entry) * dr >= entry * PV_MIN_T1_PCT / 100]
     if dr == -1:
         ahead = ahead[::-1]
-    ahead = ahead[:4]
-    while len(ahead) < 4:
+    ahead = ahead[:PV_TARGETS]
+    while len(ahead) < PV_TARGETS:
         ahead.append((ahead[-1] if ahead else entry) + dr * gap)
     return [round(v, 2) for v in ahead]
 
@@ -5045,14 +5046,11 @@ def pv_walk(o, h, l, c, idx, j, side, entry, sl, tps, pv, sq):
         if (side == 1 and l[k] <= stop) or (side == -1 and h[k] >= stop):
             px = min(stop, o[k]) if side == 1 else max(stop, o[k])
             return k, float(px), "stop-loss" if step == 0 else f"T{step} hit, exit at trailing SL"
-        while step < 4 and ((h[k] >= tps[step]) if side == 1 else (l[k] <= tps[step])):
+        while step < len(tps) and ((h[k] >= tps[step]) if side == 1 else (l[k] <= tps[step])):
             step += 1
             stop = entry if step == 1 else tps[step - 2]
-        bk = BOOK_AT.get()
-        if bk and step >= bk:
-            return k, float(tps[bk - 1]), f"T{bk} reached, profit booked"
-        if step >= 4:
-            return k, float(tps[3]), "T4 reached"
+        if step >= len(tps):
+            return k, float(tps[-1]), f"T{step} reached"
         if step == 0 and (c[k] - pv) * side < 0:
             return k, float(c[k]), "closed back through the pivot"
     return n - 1, float(c[n - 1]), "end of data"
@@ -5096,7 +5094,7 @@ def pv_live_candidates(u, kind, px, today, no, manual=False, day=False, name="NI
             continue
         lv = {"sl": s_["sl"], "tp1": s_["tps"][0], "tp2": s_["tps"][1], "tp3": s_["tps"][2], "tp4": s_["tps"][3]}
         out.append({"symbol": name, "side": s_["side"], "px": px, "levels": lv, "tf": "5m", "etype": "fresh", "grade": None, "score": None, "dist": 0.0, "key": key, "sigkey": skey,
-                    "taken": bool(done), "time": s_["time"], "status": "taken" if done else "passed" if passed else "open", "reason": passed, "pv": s_["pv"],
+                    "taken": bool(done), "time": s_["time"], "status": "taken" if done else "passed" if passed else "open", "reason": passed, "pv": s_["pv"], "ladder": s_["tps"],
                     "note": f"{s_['side']} {s_['name']} ({s_['pv']:.2f}) at {s_['time']}"})
     return out
 
@@ -5170,7 +5168,7 @@ def bot_manage(u, pos):
     up = pos["bot_dir"] == "BUY"
     if row:
         px = live_price(row)
-        lv = [pos[k] for k in ("bot_t1", "bot_t2", "bot_t3", "bot_t4") if pos.get(k)]
+        lv = list(pos.get("bot_tps") or []) or [pos[k] for k in ("bot_t1", "bot_t2", "bot_t3", "bot_t4") if pos.get(k)]
         step = pos.get("bot_step", 1 if pos.get("bot_t1_done") else 0)
         stop = pos.get("bot_stop") or pos["bot_sl"]
         if (up and px <= stop) or (not up and px >= stop):
@@ -12474,7 +12472,7 @@ def replay_run_nc(data, day, cfg, name="NIFTY"):
         k5 = where.get(int(d.index[s_["j"]].timestamp())) if s_["j"] is not None else None
         at = _hm(N["close_ts"][k5]) if k5 is not None else s_["time"]
         sg = {"symbol": name, "side": s_["side"], "right": "CE" if s_["side"] == "BUY" else "PE", "tf": "5m", "type": s_["trigger"], "at": at, "signal_time": f"{day} {s_['time']}",
-              "price": round(s_["entry"], 2), "sl": round(s_["sl"], 2), "tps": [round(t, 2) for t in s_["tps"]], "move": None, "taken": False, "why_not": None, "ts": int(d.index[s_["k"]].timestamp()), "day": day}
+              "price": round(s_["entry"], 2), "sl": round(s_["sl"], 2), "tps": [round(t, 2) for t in s_["tps"][:4]], "move": None, "taken": False, "why_not": None, "ts": int(d.index[s_["k"]].timestamp()), "day": day}
         signals.append(sg)
         if k5 is None:
             sg["why_not"] = "its trigger was never broken"
@@ -12831,6 +12829,7 @@ def replay_trade(c, day):
     g, S = c["g"], c["S5"]
     dr, entry, risk = g["dir"], c["px"], g["risk"]
     lv = g["tps"]
+    piv = g.get("pv") is not None   # the pivot trade runs through every level, trailing the stop
     # the signal's own stop and targets, measured from the signal candle as the indicator does
     stop, step = g["sl"], 0
     start = c["k5"]
@@ -12846,15 +12845,15 @@ def replay_trade(c, day):
         if (dr == 1 and lo <= stop) or (dr == -1 and hi >= stop):
             exit_px, exit_at, why = stop, ck, "stop-loss" if step == 0 else f"T{step} hit, exit at trailing SL"
             break
-        while step < 4 and ((dr == 1 and hi >= lv[step]) or (dr == -1 and lo <= lv[step])):
+        while step < (len(lv) if piv else 4) and ((dr == 1 and hi >= lv[step]) or (dr == -1 and lo <= lv[step])):
             step += 1
             stop = entry if step == 1 else lv[step - 2]
-        bk = BOOK_AT.get()
+        bk = 0 if piv else BOOK_AT.get()
         if bk and step >= bk:
             exit_px, exit_at, why = lv[bk - 1], ck, f"T{bk} reached, profit booked"
             break
-        if step >= 4:
-            exit_px, exit_at, why = lv[3], ck, "T4 reached"
+        if step >= (len(lv) if piv else 4):
+            exit_px, exit_at, why = lv[-1 if piv else 3], ck, f"T{step} reached" if piv else "T4 reached"
             break
         if g.get("pv") is not None and step == 0 and (float(S["c"][k]) - g["pv"]) * dr < 0:
             exit_px, exit_at, why = float(S["c"][k]), ck, "closed back through the pivot"
@@ -16445,7 +16444,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
 async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
  for(const p in BOTS){try{const d=await (await api("/api/optbot?bot="+BOTS[p].kind+($(p+"Old")&&$(p+"Old").checked?"&old=1":""))).json();window.botD[p]=d;
   if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Delta",p+"Max",p+"Lots",p+"Fund",p+"Loss",p+"PvOn",p+"PvPct",p+"LkOn",p+"LkMin"].includes(document.activeElement.id)){}else{$(p+"PvOn").checked=d.pv_clear_on!==false;$(p+"PvPct").value=d.pv_clear_pct;$(p+"LkOn").checked=d.pv_lock_on!==false;$(p+"LkMin").value=d.pv_lock_min;$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Delta").checked=!!d.delta_on;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
-  $(p+"PvBox").hidden=d.bot!=="nifty";$(p+"Delta").parentElement.hidden=d.bot==="nifty";$(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
+  $(p+"PvBox").hidden=d.bot!=="nifty";$(p+"Delta").parentElement.hidden=d.bot==="nifty";$(p+"Book").parentElement.hidden=d.bot==="nifty";$(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
   $(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${d.pnl>=0?"+":"-"}₹${Math.abs(d.pnl).toLocaleString("en-IN")}`;
   const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";const mm=$(p+"Msg");if(mm.textContent==="Running."&&d.state!=="running")mm.textContent="The autopilot is stopped (the server restarted or it was stopped elsewhere). Press Play to start it.";
   $(p+"Play").disabled=d.state==="running";$(p+"Pause").disabled=d.state!=="running";$(p+"Stop").disabled=d.state==="stopped"&&!d.open;$(p+"Mode").disabled=d.state!=="stopped";
