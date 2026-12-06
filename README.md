@@ -419,5 +419,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Live ticks keep updating the forming candle in Heikin-Ashi too. Signals, entry, stop and targets always use the normal candles' prices.
 - Tested on mock data only. Volume on the Futures and Option charts depends on what Dhan returns for that contract.
 
-## Strategy lines in the Indicators menu (build 2026-12-06d)
-- The Indicators menu now starts with "Strategy stop line" and "Strategy trend line", both on by default, so the charts look as before. Untick either to hide it. The choice is remembered in this browser.
+## Chart toolbar: Candles / Heikin-Ashi only (build 2026-12-06e)
+- The Indicators menu is gone from both charts. The toolbar keeps the Candles / Heikin-Ashi switch only. The strategy stop line, trend line, entry, stop and targets are always drawn, and the volume strip with the delta score stays.
+
+## Delta scores visible by default (build 2026-12-06g)
+- Delta is now ticked by default (untick it once and the browser remembers). With Delta on, charts open zoomed in far enough to read the score printed above each volume bar; the bars are coloured by buyers or sellers. Zoom out and the numbers hide, the colours stay.

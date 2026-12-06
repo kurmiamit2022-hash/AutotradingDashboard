@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06g"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -15663,10 +15663,10 @@ async function cwLoad(silent){const my=++cw.my,sym=cw.sym;if(!sym)return;if(!sil
  $("cwLeg").innerHTML=legend.join("")+'<span class="cwlive" id="cwLive"></span>';ch.timeScale().setVisibleLogicalRange({from:Math.max(-1,NB-120),to:NB+7})   /* the latest candles sit clear of the price scale */
  {const dOn=$("cwDlt").checked,st=LX.strip(ch,candles,{up,dn,delta:dOn&&cw.inst==="stock",el:$("cwChart")});
   if(st.wantD){const dl=st.dl,lt=st.dd[st.dd.length-1].time,lg=document.createElement("span");lg.id="cwDl";lg.className="cwlive";$("cwLeg").appendChild(lg);
-   const show=t=>{const x=dl.get(t)||dl.get(lt);lg.innerHTML=`Delta <b class="${x[0]>=0?"up":"dn"}">${x[0]>0?"+":""}${fk(Math.round(x[0]))}</b> · score <b class="${x[1]>=0?"up":"dn"}">${x[1]>0?"+":""}${x[1].toFixed(0)}</b>${x[2]?' <span class="sub">(partial candle)</span>':""} <span class="sub">live feed, tick rule; only candles seen since the server began collecting</span>`};
+   const show=t=>{const x=dl.get(t)||dl.get(lt);lg.innerHTML=`Delta <b class="${x[0]>=0?"up":"dn"}">${x[0]>0?"+":""}${fk(Math.round(x[0]))}</b> · score <b class="${x[1]>=0?"up":"dn"}">${x[1]>0?"+":""}${x[1].toFixed(0)}</b>${x[2]?' <span class="sub">(partial candle)</span>':""} <span class="sub">live feed, tick rule; bar colour shows the buyers or sellers; zoom in to read the score on each bar</span>`};
    show(null);ch.subscribeCrosshairMove(pm=>show(pm&&pm.time))}
   else if(dOn)$("cwLeg").insertAdjacentHTML("beforeend",'<span class="sub">'+(cw.inst==="stock"?(cw.dwhy||"No delta collected for this chart yet."):"Delta is shown on the Stock chart, not the Futures or Option chart.")+'</span>');
-  $("cwLeg").insertAdjacentHTML("afterbegin",LX.chips(!intraday))}
+  if(!keep&&st.wantD&&NB>st.zoom)ch.timeScale().setVisibleLogicalRange({from:NB-st.zoom,to:NB+7})}
  if(keep&&keep.r){const d=NB-keep.n;try{ch.timeScale().setVisibleLogicalRange({from:keep.r.from+d,to:keep.r.to+d})}catch(e){}}
  $("cwBaseW").hidden=cw.inst==="stock";document.querySelector(".cwm").classList.toggle("cwopt",cw.inst!=="stock");
  if(cw.inst!=="stock"){$("cwBaseT").innerHTML=und&&und.length?`<b>${esc(sym)}</b> stock chart, same candles${cw.inst==="opt"?" and days as the option":" as the futures"} above`:esc(undErr||"The stock chart is not available for this symbol right now.");
@@ -15681,7 +15681,7 @@ async function cwLoad(silent){const my=++cw.my,sym=cw.sym;if(!sym)return;if(!sil
 const LX={
  st:null,hosts:[],
  load(){if(this.st)return this.st;let o={};try{o=JSON.parse(localStorage.getItem("lx")||"{}")}catch(e){}
-  this.st={ha:!!o.ha,ind:Object.assign({stop:1,trend:1,vol:1,sma20:0,sma50:0,sma200:0,vwap:0,bb:0},o.ind||{})};return this.st},
+  this.st={ha:!!o.ha,ind:{stop:1,trend:1,vol:1,sma20:0,sma50:0,sma200:0,vwap:0,bb:0}};return this.st},
  save(){try{localStorage.setItem("lx",JSON.stringify(this.st))}catch(e){}},
  al(c,a){c=String(c||"").trim();const h=n=>Math.round(a*255).toString(16).padStart(2,"0");
   if(/^#[0-9a-f]{6}$/i.test(c))return c+h();if(/^#[0-9a-f]{3}$/i.test(c))return "#"+c.slice(1).split("").map(x=>x+x).join("")+h();
@@ -15713,24 +15713,24 @@ const LX={
   const ser=ch.addHistogramSeries({priceScaleId:"vol",priceLineVisible:false,lastValueVisible:false,priceFormat:{type:"volume"}});
   ch.priceScale("vol").applyOptions({scaleMargins:{top:.8,bottom:0},visible:false});
   ch.priceScale("right").applyOptions({scaleMargins:{top:.06,bottom:.24}});
-  const data=volOn?vv.map(c=>({time:c.time,value:c.v,color:this.al(c.close>=c.open?o.up:o.dn,.4)}))
+  const data=volOn?vv.map(c=>{if(wantD&&c.d){const x=dl.get(c.time)[1];return{time:c.time,value:c.v,color:this.al(x>=0?o.up:o.dn,Math.min(.85,.3+Math.abs(x)/100*.8))}}return{time:c.time,value:c.v,color:this.al(c.close>=c.open?o.up:o.dn,.4)}})
    :dd.map(c=>{const v=c.d[0]-c.d[1];return{time:c.time,value:Math.abs(v),color:this.al(v>=0?o.up:o.dn,c.d[2]?.35:.6)}});   // no volume for this chart: the bar is the size of the delta
   ser.setData(data);r.ser=ser;
   if(wantD){const has=new Set(data.map(x=>x.time)),rows=dd.filter(c=>has.has(c.time)),W=()=>(o.el&&o.el.clientWidth)||800;
    const paint=()=>{const g=ch.timeScale().getVisibleLogicalRange(),n=g?g.to-g.from:999;
-    ser.setMarkers(n<=Math.floor(W()/30)?rows.map(c=>{const x=dl.get(c.time)[1];return{time:c.time,position:"aboveBar",color:x>=0?o.up:o.dn,shape:"circle",size:0,text:(x>=0?"+":"-")+Math.abs(Math.round(x))}}):[])};
+    ser.setMarkers(n<=Math.floor(W()/20)?rows.map(c=>{const x=dl.get(c.time)[1];return{time:c.time,position:"aboveBar",color:x>=0?o.up:o.dn,shape:"circle",size:0,text:(x>=0?"+":"-")+Math.abs(Math.round(x))}}):[])};
    ch.timeScale().subscribeVisibleLogicalRangeChange(paint);paint()}
-  return r},
+  r.zoom=Math.max(20,Math.floor(((o.el&&o.el.clientWidth)||800)/27));return r},
  paint(h){const S=this.load(),names=[["stop","Strategy stop line"],["trend","Strategy trend line"],["vol","Volume"],["sma20","Moving average 20"],["sma50","Moving average 50"],["sma200","Moving average 200"],["vwap","VWAP (intraday)"],["bb","Bollinger Bands (20, 2)"]];
   h.className="lxb";h.innerHTML=`<span class="seg" role="group" aria-label="Candle type"><button data-k="n" aria-pressed="${!S.ha}">Candles</button><button data-k="h" aria-pressed="${S.ha}" title="Heikin-Ashi averages each candle with the one before it, so the trend looks smoother">Heikin-Ashi</button></span>`
-   +`<details class="lxd"><summary>Indicators</summary><div class="lxm">${names.map(([k,n])=>`<label><input type="checkbox" data-i="${k}"${S.ind[k]?" checked":""}> ${n}</label>`).join("")}</div></details>`},
+   },
  bar(host,redraw){if(!host)return;this.hosts.push(host);this.paint(host);const S=this.load();
   host.onclick=e=>{const b=e.target.closest("button[data-k]");if(!b)return;S.ha=b.dataset.k==="h";this.save();this.hosts.forEach(x=>this.paint(x));redraw()};
   host.onchange=e=>{const c=e.target.closest("input[data-i]");if(!c)return;S.ind[c.dataset.i]=c.checked?1:0;this.save();this.hosts.forEach(x=>{if(x!==host)this.paint(x)});redraw()};
   if(!this.wired){this.wired=1;document.addEventListener("click",e=>{document.querySelectorAll(".lxd[open]").forEach(d=>{if(!d.contains(e.target))d.open=false})})}}
 };
 const cw_REFRESH_MS=12000;
-{const dc=document.getElementById("cwDlt");try{dc.checked=localStorage.getItem("cwdelta")==="1"}catch(e){}dc.onchange=()=>{try{localStorage.setItem("cwdelta",dc.checked?"1":"0")}catch(e){}if(cw.sym)cwLoad()}}
+{const dc=document.getElementById("cwDlt");try{dc.checked=localStorage.getItem("cwdelta")!=="0"}catch(e){}dc.onchange=()=>{try{localStorage.setItem("cwdelta",dc.checked?"1":"0")}catch(e){}if(cw.sym)cwLoad()}}
 LX.bar(document.getElementById("cwLx"),()=>{if(cw.sym)cwLoad()});
 const dpn=n=>Number(n).toLocaleString("en-IN");
 function dpHtml(d){   // best 5 bids and offers side by side, with the buyer and seller totals in the table itself
@@ -16473,7 +16473,7 @@ function chTradeBar(d){if(d.commodity){const last=d.candles[d.candles.length-1].
 function initChart(){
  $("chTfs").onclick=e=>{const b=e.target.closest("button");if(b){chTf=b.dataset.ct;chAt=0;$("chTfs").querySelectorAll("button").forEach(x=>x.setAttribute("aria-pressed",x.dataset.ct===chTf));drawChart()}};
  $("chClose").onclick=()=>$("chartDlg").close();
- {const dc=$("chDlt");try{dc.checked=localStorage.getItem("cwdelta")==="1"}catch(e){}dc.onchange=()=>{try{localStorage.setItem("cwdelta",dc.checked?"1":"0")}catch(e){}drawChart()}}
+ {const dc=$("chDlt");try{dc.checked=localStorage.getItem("cwdelta")!=="0"}catch(e){}dc.onchange=()=>{try{localStorage.setItem("cwdelta",dc.checked?"1":"0")}catch(e){}drawChart()}}
  LX.bar($("chLx"),()=>{if($("chartDlg").open)drawChart()});
  $("chPrev").onclick=()=>chGo(-1);$("chNext").onclick=()=>chGo(1);
  $("chartDlg").addEventListener("keydown",e=>{if(e.target.closest("select,textarea,input:not([type=checkbox]):not([type=radio]):not([type=button])")||e.ctrlKey||e.metaKey||e.altKey)return;const k=e.key;
@@ -16524,13 +16524,14 @@ async function drawChart(){chNewsLoad();
  else leg.unshift("<span>No signal to show levels for on this timeframe.</span>");
  if(chSec){const mv=a=>a.map(m=>`${esc(m[0])} ${m[1]>0?"+":""}${m[1]}%`).join(", ");leg.unshift(`<b class="${d.direction==="Up"?"up":d.direction==="Down"?"dn":""}">Direction: ${esc(d.direction)}</b> <span>${d.above_pct}% of ${d.n} stocks are above their trend line</span>`,`<span>Leaders: ${mv(d.leaders)} · Laggards: ${mv(d.laggards)}</span>`);$("chLeg").innerHTML=leg.filter(x=>!x.includes("No signal")).join("");$("chTrade").innerHTML="";$("chTrade").onclick=null}else{$("chLeg").innerHTML=leg.join("");chTradeBar(d)}
  $("chDtL").hidden=chSec;
- {const dOn=$("chDlt").checked&&!chSec,st=LX.strip(ch,d.candles,{up,dn,delta:dOn,el:$("chart")});
+ let lxSt;{const dOn=$("chDlt").checked&&!chSec,st=lxSt=LX.strip(ch,d.candles,{up,dn,delta:dOn,el:$("chart")});
   if(st.wantD){const dl=st.dl,lt=st.dd[st.dd.length-1].time,lg=document.createElement("div");lg.className="chleg";$("chLeg").after(lg);lg.id="chDl";
-   const show=t=>{const x=dl.get(t)||dl.get(lt);lg.innerHTML=`Delta <b class="${x[0]>=0?"up":"dn"}">${x[0]>0?"+":""}${fk(Math.round(x[0]))}</b> · score <b class="${x[1]>=0?"up":"dn"}">${x[1]>0?"+":""}${x[1].toFixed(0)}</b>${x[2]?' <span class="sub">(partial candle)</span>':""} <span class="sub">live feed, tick rule</span>`};
+   const show=t=>{const x=dl.get(t)||dl.get(lt);lg.innerHTML=`Delta <b class="${x[0]>=0?"up":"dn"}">${x[0]>0?"+":""}${fk(Math.round(x[0]))}</b> · score <b class="${x[1]>=0?"up":"dn"}">${x[1]>0?"+":""}${x[1].toFixed(0)}</b>${x[2]?' <span class="sub">(partial candle)</span>':""} <span class="sub">live feed, tick rule; bar colour shows the buyers or sellers; zoom in to read the score on each bar</span>`};
    show(null);ch.subscribeCrosshairMove(pm=>show(pm&&pm.time))}
   else if(dOn){const lg=document.createElement("div");lg.className="chleg sub";lg.id="chDl";lg.textContent=d.delta_why||"No delta collected for this chart yet.";$("chLeg").after(lg)}
   $("chLeg").insertAdjacentHTML("afterbegin",LX.chips(!d.intraday))}
- ch.timeScale().fitContent();if(d.candles.length>120)ch.timeScale().setVisibleLogicalRange({from:d.candles.length-120,to:d.candles.length+4})}
+ ch.timeScale().fitContent();if(d.candles.length>120)ch.timeScale().setVisibleLogicalRange({from:d.candles.length-120,to:d.candles.length+4});
+ if(lxSt&&lxSt.wantD&&d.candles.length>lxSt.zoom)ch.timeScale().setVisibleLogicalRange({from:d.candles.length-lxSt.zoom,to:d.candles.length+4})}   /* with Delta on, open zoomed in enough to read the scores */
 const OC_M={oi:["Open interest","oi","n"],doi:["Change in OI","doi","n"],vol:["Volume","vol","n"],ltp:["Premium","ltp","p"]};
 let ocm="oi";try{ocm=localStorage.getItem("ocm")||"oi"}catch(e){}
 function drawChain(d){
