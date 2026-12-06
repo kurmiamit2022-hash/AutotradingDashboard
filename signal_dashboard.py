@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06j"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06k"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -6997,7 +6997,7 @@ def bt_nc_trades(sym, df, interval, p):
         free, n = -1, 0
         for s_ in sets:
             j = s_["j"]
-            if j is None or (j < free if sym == "NIFTY" else j <= free) or n >= (PV_MAX_TRADES if sym == "NIFTY" else 3) or idx[j].strftime("%H:%M") < ef or (not p.get("sell_ok", True) and s_["dir"] == -1):
+            if j is None or (j < free if sym == "NIFTY" else j <= free) or n >= (PV_MAX_TRADES if sym == "NIFTY" else 3) or idx[j].strftime("%H:%M") < ef or idx[j].strftime("%H:%M") > et or (not p.get("sell_ok", True) and s_["dir"] == -1):
                 continue
             kx, px, w = (pv_walk(a["o"], a["h"], a["l"], a["c"], idx, j, s_["dir"], s_["entry"], s_["sl"], s_["tps"], s_["pv"], p["squareoff"]) if sym == "NIFTY"
                          else nc_walk(a["o"], a["h"], a["l"], a["c"], idx, j, s_["dir"], s_["entry"], s_["sl"], s_["tps"], NC_TSTOP_MIN // 5, p["squareoff"]))
@@ -12797,7 +12797,7 @@ def _expiry_after(symbol, d):
     return d
 
 
-def replay_option(symbol, S, k0, k1, day, entry, exit_px, dr):
+def replay_option(symbol, S, k0, k1, day, entry, exit_px, dr, sl=None):
     """An estimate of what the at-the-money option bought at the signal would have been worth at the exit.
     Past option prices are not available here, so this prices the option with Black-Scholes: strike = the entry price,
     volatility = the stock's own recent 5 minute volatility, the nearest expiry, and time passing between entry and exit."""
@@ -12819,7 +12819,10 @@ def replay_option(symbol, S, k0, k1, day, entry, exit_px, dr):
         p1 = _bs_call_put(exit_px, entry, t1, vol, right)
         if p0 <= 0:
             return {}
-        return {"opt_in": round(p0, 2), "opt_out": round(p1, 2), "opt_pct": round((p1 / p0 - 1) * 100, 1), "opt_iv": round(vol * 100)}
+        out = {"opt_in": round(p0, 2), "opt_out": round(p1, 2), "opt_pct": round((p1 / p0 - 1) * 100, 1), "opt_iv": round(vol * 100)}
+        if sl:
+            out["opt_sl_pct"] = round((_bs_call_put(sl, entry, t0, vol, right) / p0 - 1) * 100, 1)   # what the option loses if the stop is hit
+        return out
     except Exception:
         return {}
 
@@ -12875,7 +12878,7 @@ def replay_trade(c, day):
         k = max(k for k in range(S["n"]) if S["dates"][k] == day)
         exit_px, exit_at, why = float(S["c"][k]), _hm(S["close_ts"][k]), "end of data"
         kx = k
-    op = replay_option(c["symbol"], S, start, kx, day, entry, exit_px, dr)
+    op = replay_option(c["symbol"], S, start, kx, day, entry, exit_px, dr, g.get("sl"))
     r = round((exit_px - entry) * dr / risk, 2) if risk else 0.0
     return {"symbol": c["symbol"], "side": g["side"], "right": "CE" if g["side"] == "BUY" else "PE", "tf": c["tf"], "type": c["etype"], "entered": c["at"], "entry": round(entry, 2),
             "sl": round(g["sl"], 2), "t1": round(lv[0], 2), "t4": round(lv[3], 2), "exit": round(exit_px, 2), "exit_at": exit_at, "exit_hhmm": exit_at, "reason": why, "targets": step,
@@ -16437,7 +16440,7 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="ixrow"><b>Signals for manual trades</b><span class="sub" id="${p}SigNote">Today's signals for this autopilot, and what happened to each. Shown even while it is off.</span></div>
  <div class="botrow"><label>Sector<select id="${p}SecF" aria-label="Filter by sector"><option value="ALL">All sectors</option></select></label><label class="sub" id="${p}OldW" style="display:none;gap:6px;align-items:center"><input type="checkbox" id="${p}Old"> Also show today's indicator signals (the autopilot does not trade these)</label></div>
  <div class="wrap"><table id="${p}Sig"></table></div>
- <div class="ixrow"><b>Replay past days</b><select id="${p}RDay" aria-label="Day to replay"></select><button class="btn" id="${p}RRun">Replay</button><label class="sub">Capital ₹ <input id="${p}RCap" type="number" min="1000" step="1000" value="100000" style="width:90px"></label><label class="sub">Charges per trade (%) <input id="${p}RFee" type="number" min="0" max="2" step="0.01" value="0.05" style="width:60px"></label><span class="sub" id="${p}RMsg">Shows how this autopilot would have done on past days. Nothing is traded.</span></div>
+ <div class="ixrow"><b>Replay past days</b><select id="${p}RDay" aria-label="Day to replay"></select><button class="btn" id="${p}RRun">Replay</button><label class="sub">Capital ₹ <input id="${p}RCap" type="number" min="1000" step="1000" value="100000" style="width:90px"></label><label class="sub" title="Each trade is sized so that, if its stop is hit, about this share of the funds is lost (never more than the whole account share)">Risk per trade (%) <input id="${p}RRisk" type="number" min="0.1" max="100" step="0.1" value="2" style="width:60px"></label><label class="sub">Charges per trade (%) <input id="${p}RFee" type="number" min="0" max="2" step="0.01" value="0.05" style="width:60px"></label><span class="sub" id="${p}RMsg">Shows how this autopilot would have done on past days. Nothing is traded.</span></div>
  <div id="${p}RRes"></div>
  <div class="sub" id="${p}Log"></div>
 </div>`}
@@ -16473,14 +16476,14 @@ async function rpRun(p){const b=$(p+"RRun"),m=$(p+"RMsg");b.disabled=true;$(p+"R
    b.disabled=false;if(g.status==="done"){m.textContent=`Replayed ${g.result.day}.`;rpDays(p,g.result.days,$(p+"RDay").value);rpShow(p,g.result)}else m.textContent=g.msg||"The replay could not run."};
   poll()}catch(e){m.textContent="The replay could not run.";b.disabled=false}}
 const rpInr=v=>(v<0?"-":"")+"₹"+Math.abs(Math.round(v)).toLocaleString("en-IN");
-function rpSim(r,cap,feePct){
+function rpSim(r,cap,feePct,riskPct){
  // Trades that are open at the same time share the account: each gets 1/(the most trades open together during its life), so five trades at 09:45 are not five all-in bets in a row.
  const tr=r.trades.map(t=>({t,d:t.day||r.day,s:t.entered,e:t.exit_hhmm||t.exit_at||"15:30"})).sort((a,b)=>a.d<b.d?-1:a.d>b.d?1:a.s<b.s?-1:a.s>b.s?1:0),out={},byDay={};
  for(const x of tr)(byDay[x.d]=byDay[x.d]||[]).push(x);
  for(const d in byDay){const L=byDay[d];for(const x of L){let n=1;for(const y of L){if(y.s<x.e&&y.s>=x.s||y===x){let c=0;for(const z of L)if(z.s<=y.s&&z.e>y.s)c++;n=Math.max(n,c)}}x.n=Math.max(1,n)}}
  for(const comp of [true,false]){let eq=cap,peak=cap,dd=0,ddp=0;const curve=[cap],days={},pend=[];
   const settle=upto=>{pend.sort((a,b)=>a.k<b.k?-1:a.k>b.k?1:0);while(pend.length&&pend[0].k<=upto){const p=pend.shift();eq+=p.v;days[p.d]=(days[p.d]||0)+p.v;curve.push(eq);peak=Math.max(peak,eq);dd=Math.max(dd,peak-eq);ddp=Math.max(ddp,(peak-eq)/peak*100)}};
-  for(const x of tr){settle(x.d+" "+x.s);const base=(comp?eq:cap)/x.n,t=x.t;pend.push({k:x.d+" "+x.e,v:base*(((t.opt_pct!=null?t.opt_pct:(t.pct||0)))-feePct)/100,d:x.d})}
+  for(const x of tr){settle(x.d+" "+x.s);const full=(comp?eq:cap),sl=Math.abs(x.t.opt_sl_pct||0),base=Math.min(full/x.n,sl>=5&&riskPct>0?full*riskPct/sl:full),t=x.t;pend.push({k:x.d+" "+x.e,v:base*(((t.opt_pct!=null?t.opt_pct:(t.pct||0)))-feePct)/100,d:x.d})}
   settle("9999");
   out[comp?"c":"f"]={end:eq,curve,dd,ddp,days:Object.entries(days).map(([day,v])=>({day,v})).sort((a,b)=>a.day<b.day?-1:1)}}
  return out}
@@ -16495,8 +16498,8 @@ function rpTrade(r,x){return x.taken?r.trades.find(t=>(t.day||r.day)===(x.day||r
 function rpByTf(r){const o={};for(const t of r.trades){const k=o[t.tf]=o[t.tf]||{n:0,w:0,l:0,tr:0,pct:0,op:0,gw:0,gl:0};k.n++;k.op+=t.opt_pct||0;k.tr+=t.r;k.pct+=t.pct||0;if(t.r>0){k.w++;k.gw+=t.r}else if(t.r<0){k.l++;k.gl-=t.r}}
  const ks=Object.keys(o).sort();if(!ks.length)return "";const f=(v,d=2)=>(v>0?"+":"")+v.toFixed(d);
  return `<div class="wrap"><table><thead><tr><th>Chart</th><th>Trades</th><th>Win rate</th><th>Total R</th><th>Avg R / trade</th><th>Profit factor</th><th>Avg stock move</th><th>Avg option P&amp;L</th></tr></thead><tbody>`+ks.map(k=>{const a=o[k];return `<tr><td><b>${k==="5m"?"5 min":"15 min"}</b></td><td>${a.n}</td><td>${(a.w/a.n*100).toFixed(0)}%</td><td class="${a.tr>=0?"up":"dn"}">${f(a.tr,1)}R</td><td>${f(a.tr/a.n)}R</td><td>${a.gl?(a.gw/a.gl).toFixed(2):"–"}</td><td>${f(a.pct/a.n)}%</td><td class="${a.op>=0?"up":"dn"}">${f(a.op/a.n,1)}%</td></tr>`}).join("")+`</tbody></table></div>`}
-function rpShow(p,r){window.rpLast=window.rpLast||{};window.rpLast[p]=r;const cap=Math.max(1000,+$(p+"RCap").value||100000),fee=+$(p+"RFee").value||0,sim=rpSim(r,cap,fee),sc=sim.c,sf=sim.f,pc=(sc.end/cap-1)*100,when=r.mode==="range"?"by the end of the month":"by the end of the day";
- const money=`<div class="rpcap"><div class="rpbig"><span class="sub">Starting with ${rpInr(cap)}, buying the at-the-money call (CE) or put (PE), sharing the account between trades that are open at the same time (the whole account when only one is open), exiting at the stop-loss or target the system sets${fee?`, less ${fee}% charges and slippage per trade`:""}</span><div>${rpInr(cap)} → <b class="${sc.end>=cap?"up":"dn"}">${rpInr(sc.end)}</b> <span class="${pc>=0?"up":"dn"}">${pc>=0?"+":""}${pc.toFixed(1)}%</span> <span class="sub">${when}</span></div></div>
+function rpShow(p,r){window.rpLast=window.rpLast||{};window.rpLast[p]=r;const cap=Math.max(1000,+$(p+"RCap").value||100000),fee=+$(p+"RFee").value||0,rk=+$(p+"RRisk").value||0,sim=rpSim(r,cap,fee,rk),sc=sim.c,sf=sim.f,pc=(sc.end/cap-1)*100,when=r.mode==="range"?"by the end of the month":"by the end of the day";
+ const money=`<div class="rpcap"><div class="rpbig"><span class="sub">Starting with ${rpInr(cap)}, buying the at-the-money call (CE) or put (PE), sharing the account between trades that are open at the same time (the whole account when only one is open), risking about ${rk||100}% of the funds on each trade if its stop is hit, exiting at the stop-loss or target the system sets${fee?`, less ${fee}% charges and slippage per trade`:""}</span><div>${rpInr(cap)} → <b class="${sc.end>=cap?"up":"dn"}">${rpInr(sc.end)}</b> <span class="${pc>=0?"up":"dn"}">${pc>=0?"+":""}${pc.toFixed(1)}%</span> <span class="sub">${when}</span></div></div>
   <div class="sub">Profit ${rpInr(sc.end-cap)} · biggest fall from a peak ${rpInr(-sc.dd)} (${sc.ddp.toFixed(1)}%) · without compounding (${rpInr(cap)} shared out each time): ${rpInr(sf.end)} (${((sf.end/cap-1)*100).toFixed(1)}%)</div></div>`;
  const s=r.summary,rg=r.mode==="range",R=x=>`<span class="${x>0?"up":x<0?"dn":""}">${x>0?"+":""}${x}R</span>`,why=t=>t==="fresh"?"Fresh":t==="momentum"?"Early mover":t==="trend"?"Trend trade":t==="reversal"?"Reversal":"Continuation",pill=(sd,rt)=>`<span class="pill ${sd}">${rt==="CE"?"CALL (CE)":"PUT (PE)"}</span>`,cb=(x)=>`<button class="mini" data-rc="${esc(x.symbol)}|${x.tf}|${x.ts}">Chart</button>`;
  const dy=x=>rg?`<td>${x.day.slice(5)}</td>`:"",dh=rg?"<th>Day</th>":"";
@@ -16522,7 +16525,7 @@ async function atmOption(sy,right,tf,m,what){m.textContent=`Loading the ${sy} op
  }catch(e){m.textContent="Could not load the option chain."}}
 async function apOption(b,p,what){b.disabled=true;try{await atmOption(b.dataset.s,b.dataset.r,b.dataset.tf,$(p+"Msg"),what)}finally{b.disabled=false}}
 function initBot(){$("botHost").innerHTML=Object.entries(BOTS).map(([p,v])=>botHtml(p,v.title)).join("");
- for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();cbInit();
+ for(const p in BOTS){rpDays(p);for(const k of ["RCap","RFee","RRisk"])$(p+k).onchange=()=>{const l=window.rpLast&&window.rpLast[p];if(l)rpShow(p,l)};$(p+"RRun").onclick=()=>rpRun(p);$(p+"Past").onchange=()=>botLoad();$(p+"SecF").onchange=()=>sigPaint(p);$(p+"Old").onchange=()=>botLoad();$(p+"Sig").onclick=e=>{const h=e.target.closest("th[data-sk]");if(h){const k=h.dataset.sk,o=window.sigSort[p];window.sigSort[p]=o&&o.k===k?(o.d===1?{k,d:-1}:null):{k,d:1};sigPaint(p);return}const b=e.target.closest("[data-ap]");if(!b)return;if(b.dataset.ap==="chart")openChart(b.dataset.s,b.dataset.tf);else apOption(b,p,b.dataset.ap)};$(p+"Save").onclick=()=>botCtl(p,"save");$(p+"Play").onclick=()=>botCtl(p,"play");$(p+"Pause").onclick=()=>botCtl(p,"pause");$(p+"Stop").onclick=()=>botCtl(p,"stop")}fsInit();spInit();cbInit();
  apalInit();egInit();$("apTabs").innerHTML=AP_TABS.map(([b,t])=>`<button class="btn" role="tab" data-aptab="${b}">${t}</button>`).join("");$("apTabs").onclick=e=>{const x=e.target.closest("[data-aptab]");if(x)apTab(x.dataset.aptab)};let sv=null;try{sv=localStorage.getItem("apTab")}catch(e){}apTab(sv)}
 function confBadge(r){const c=r&&r.conf;if(!c)return "";return `<span class="cg cg${c.g}" title="Grade ${c.g}, score ${c.s} of 100">${c.g}<small> ${c.s}</small></span>`}
 let btTimer=null;

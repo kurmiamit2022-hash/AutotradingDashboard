@@ -444,3 +444,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - A NIFTY pivot trade no longer ends at T1, or at T4. It keeps going level after level (up to 10 levels, extended past R3 or S3 by the same gap), and the stop trails: to the entry at T1, then to the level just passed at each next one. It leaves when the stop is hit, a candle closes back through the pivot before T1, or at the square-off time.
 - The "Take profit at" choice is hidden on the NIFTY tab and ignored for these trades. Replay and backtest follow the same rule.
 - Tested on synthetic prices only.
+
+## Replay and backtest money fixes (build 2026-12-06k)
+- Replay "Starting with ₹ … → ₹ …": every trade used the whole account, so a run of stop-outs compounded into a huge fall even when the trade list looked profitable. Each trade is now sized by risk: a new "Risk per trade (%)" box (default 2) buys only as much option as loses that share of the funds if the stop is hit (never more than the account share it had before). The charge box works as before.
+- The NIFTY pivot backtest now respects the entry cut-off time (entries after it, up to the square-off, were being taken).
+- The Backtest tab's own money sizing (risk per trade from the funds) was checked and is unchanged.
