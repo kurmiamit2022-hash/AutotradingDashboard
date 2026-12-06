@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06i"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4082,7 +4082,7 @@ OPTBOT = {}   # (user id, "scanner" or "nifty") -> settings. Two separate autopi
 OPTBOT_LOG = []
 BOT_DIAG = {}      # user id -> (time, text) of the last 'why nothing was bought' note
 OPTBOT_SKIP = {}   # (user id, symbol) -> time until which a stock that could not be traded is left alone
-OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any", "book_at": 1, "delta_on": True}
+OPTBOT_DEFAULTS = {"mode": "off", "strategy": "scanner", "paused": False, "last_mode": "paper", "max_trades": 3, "lots": 1, "fund": 0.0, "loss_limit": 3000.0, "armed_day": None, "entries": "both", "min_grade": "any", "book_at": 1, "delta_on": True, "pv_clear_on": True, "pv_clear_pct": 0.06, "pv_lock_on": True, "pv_lock_min": 30}
 
 
 BOT_KINDS = ("scanner", "nifty", "sensex")
@@ -4096,7 +4096,7 @@ def bot_kind(v):
 
 def bot_cfg(uid, kind="scanner"):
     kind = bot_kind(kind)
-    return OPTBOT.setdefault((uid, kind), dict(OPTBOT_DEFAULTS, strategy=kind, **({"max_trades": 3} if kind in BOT_INDEX else {})))
+    return OPTBOT.setdefault((uid, kind), dict(OPTBOT_DEFAULTS, strategy=kind, **({"max_trades": PV_MAX_TRADES if kind == "nifty" else 3} if kind in BOT_INDEX else {}), **({"book_at": 0} if kind == "nifty" else {})))
 
 
 def bot_log(uid, text, bot=None):
@@ -4522,7 +4522,7 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
         r5 = next(iter(tfrows.get("5m") or []), None)
         if r5:
             try:
-                out += nc_live_candidates(u, kind, float(r5.get("ltp") or r5["close"]), today, no, manual, day, BOT_INDEX[kind])
+                out += (pv_live_candidates if kind == "nifty" else nc_live_candidates)(u, kind, float(r5.get("ltp") or r5["close"]), today, no, manual, day, BOT_INDEX[kind])
             except Exception as e:
                 no(BOT_INDEX[kind], f"confluence setups could not be checked ({type(e).__name__})")
         else:
@@ -4546,6 +4546,8 @@ def auto_candidates(u, cfg, kind, why=None, manual=False, day=False, old_view=Fa
                 if not ok_e:
                     c["status"], c["reason"] = "passed", "event: " + why_e.split(": ", 1)[-1]
                     continue
+                if kind == "nifty":
+                    continue   # the NIFTY pivot strategy is not held back by the market guard or delta
                 if c.get("etype") in MS_TYPES:
                     continue   # the two manual lists are not held back by the autopilot's market and delta rules
                 ok_m, why_m = mkt_gate(u["id"], c["side"], c["symbol"])
@@ -4580,12 +4582,12 @@ def auto_enter(u, cfg, kind):
             OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 300
             bot_log(u["id"], f"Not entered, event: {why_e}.", bot=kind)
             continue
-        ok_m, why_m = mkt_gate(u["id"], c["side"], c["symbol"])
+        ok_m, why_m = (True, "") if kind == "nifty" else mkt_gate(u["id"], c["side"], c["symbol"])
         if not ok_m:
             OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 60
             bot_log(u["id"], f"Not entered, market: {why_m}.", bot=kind)
             continue
-        ok, why_d = delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
+        ok, why_d = (True, "") if kind == "nifty" else delta_gate(cfg, c["symbol"], c["side"], "5m", DELTA_NEED_OPT)
         if not ok:
             OPTBOT_SKIP[(u["id"], c["symbol"])] = time.time() + 45
             bot_log(u["id"], f"Not entered, delta: {why_d}.", bot=kind)
@@ -4661,7 +4663,7 @@ def bot_buy(u, cfg, c, mode, strategy="scanner", skip_expiry_day=False, etype="f
     rec.update(bot_p0=p0, bot_delta=delta, bot_p_sl=p_sl, bot_p_t1=p_t1, bot_p_t2=p_t2, bot_strategy=strategy, bot_etype=etype, bot_grade=c.get("grade"), bot_chg=c.get("chg"), bot_sector=c.get("sector"))
     rec.update(bot=True, bot_right=right, bot_strike=row["strike"], bot_expiry=ch["expiry"], bot_state="open", bot_dir=c["side"], bot_sl=lv["sl"], bot_t1=lv["tp1"], bot_t2=lv["tp2"],
                bot_t3=lv.get("tp3"), bot_t4=lv.get("tp4"), bot_step=0, bot_stop=lv["sl"], bot_tf=c.get("tf", "5m"), bot_sigkey=c.get("sigkey"), bot_entry_under=c["px"],
-               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_t_in=time.time(), bot_book=int(cfg.get("book_at") or 0))
+               bot_t1_done=False, bot_exit_px=None, bot_reason=None, bot_tstop_min=c.get("tstop"), bot_pv=c.get("pv"), bot_t_in=time.time(), bot_book=int(cfg.get("book_at") or 0))
     append_log(rec)
     if sized:
         bot_log(u["id"], sized, bot=strategy)
@@ -4937,6 +4939,180 @@ def nc_live_candidates(u, kind, px, today, no, manual=False, day=False, name="NI
     return out
 
 
+# ── NIFTY pivot strategy (the Nifty autopilot): the day's classic pivots (S3 S2 S1 pivot R1 R2 R3) from yesterday's high, low and close. Resets every morning. ──
+# A 5 minute candle that closes above a level (from below) is a long (CE); one that closes below a level (from above) is a short (PE). When a big candle crosses several levels, the one nearest its close counts.
+# A candle that closes back through the pivot the trade came from closes it and takes the opposite trade at once (that candle is itself the opposite signal).
+# T1 is the next pivot level, T2 to T4 the ones after it (the gap between the last two levels beyond R3 and S3). Stop: just beyond the entry pivot (a close back through it already exits and reverses);
+# the stop moves to the entry at T1 and then to the previous target, as on the other autopilots.
+PV_BUFFER_PCT = float(os.getenv("NIFTY_PIVOT_BUFFER_PCT", "0.12"))   # the hard stop sits this far (percent of price) beyond the pivot
+PV_MIN_T1_PCT = float(os.getenv("NIFTY_PIVOT_MIN_T1_PCT", "0.04"))   # a level closer than this to the entry is skipped as a target
+PV_ORDER = ("S3", "S2", "S1", "PP", "R1", "R2", "R3")
+PV_LABEL = {"PP": "the pivot"}
+PV_MAX_TRADES = 6
+PV_CLEAR_PCT = float(os.getenv("NIFTY_PIVOT_CLEAR_PCT", "0.06"))   # default: a close must be this far (percent) beyond a pivot to count
+PV_LOCK_MIN = int(os.getenv("NIFTY_PIVOT_LOCK_MIN", "30"))         # default whipsaw window, minutes
+
+
+def pv_levels(d, day):
+    dates = d.index.strftime("%Y-%m-%d")
+    pos = np.nonzero(dates == day)[0]
+    if not len(pos):
+        return None, pos, "no candles for the day"
+    before = sorted(set(dates[:pos[0]]))
+    if not before:
+        return None, pos, "no earlier day for the pivots"
+    py = d[dates == before[-1]]
+    p = classic_pivots(float(py["High"].max()), float(py["Low"].min()), float(py["Close"].iloc[-1]))
+    return [(k, float(p[k])) for k in PV_ORDER], pos, None
+
+
+def pv_targets(levels, entry, dr):
+    vals = sorted(v for _, v in levels)
+    gap = max(vals[-1] - vals[-2], 1.0) if dr == 1 else max(vals[1] - vals[0], 1.0)
+    ahead = [v for v in vals if (v - entry) * dr >= entry * PV_MIN_T1_PCT / 100]
+    if dr == -1:
+        ahead = ahead[::-1]
+    ahead = ahead[:4]
+    while len(ahead) < 4:
+        ahead.append((ahead[-1] if ahead else entry) + dr * gap)
+    return [round(v, 2) for v in ahead]
+
+
+def pv_opts(cfg):
+    """(percent a close must clear a pivot by, minutes of the whipsaw window; 0 = off) from an autopilot's settings."""
+    cfg = cfg or {}
+    clear = float(cfg.get("pv_clear_pct", PV_CLEAR_PCT)) if cfg.get("pv_clear_on", True) else 0.0
+    lock = int(cfg.get("pv_lock_min", PV_LOCK_MIN)) if cfg.get("pv_lock_on", True) else 0
+    return clear, lock
+
+
+def pv_signals(df, day, vw=None, last=None, cfg=None):
+    """Every pivot crossing of one day from closed 5 minute candles, in the shape nc_signals gives: (setups, why-not counts, frame). The trade is entered at the close of the crossing candle (j = k).
+    Filters: a close must clear the pivot by `clear` percent to count (a close inside that band waits, and counts once a later close clears it); a pivot that flips three times with the last
+    two flips less than `lock` minutes apart is dropped for the rest of the day."""
+    d = nc_frame(df, None)
+    levels, pos, err = pv_levels(d, day)
+    if err:
+        return [], {err: 1}, d
+    clear, lock = pv_opts(cfg)
+    o, c = d["Open"].to_numpy(float), d["Close"].to_numpy(float)
+    ts = [t.timestamp() for t in d.index]
+    out, why = [], {}
+    side = {nm: (1 if o[pos[0]] > v else -1) for nm, v in levels}   # the side of each pivot the price last closed clear of, starting from the open
+    flips, locked = {}, set()
+    for n, k in enumerate(pos):
+        cl = c[k]
+        crossed = []
+        for nm, v in levels:
+            z = 1 if cl > v * (1 + clear / 100) else -1 if cl < v * (1 - clear / 100) else 0
+            if z and z != side[nm]:
+                side[nm] = z
+                crossed.append((nm, v, z))
+        if not crossed:
+            continue
+        dr = crossed[0][2] if all(x[2] == crossed[0][2] for x in crossed) else (1 if cl >= o[k] else -1)
+        crossed = [x for x in crossed if x[2] == dr]
+        nm, v, _ = max(crossed, key=lambda x: x[1]) if dr == 1 else min(crossed, key=lambda x: x[1])
+        for x in crossed:   # the flips of every pivot this candle crossed count, for the whipsaw window
+            cnt, last_t = flips.get(x[0], (0, None))
+            if x[0] in locked:
+                continue
+            if lock and cnt >= 2 and last_t is not None and (ts[k] - last_t) <= lock * 60:
+                locked.add(x[0])
+                continue
+            flips[x[0]] = (cnt + 1, ts[k])
+        if nm in locked:
+            why["pivot flipped back and forth, left alone for the day"] = why.get("pivot flipped back and forth, left alone for the day", 0) + 1
+            continue
+        buf = cl * PV_BUFFER_PCT / 100
+        sl = round(v - dr * buf, 2)
+        tps = pv_targets(levels, cl, dr)
+        t = (d.index[k] + pd.Timedelta(minutes=5)).strftime("%H:%M")
+        sd_ = "BUY" if dr == 1 else "SELL"
+        out.append({"side": sd_, "dir": dr, "trigger": "pivot", "name": f"closed {'above' if dr == 1 else 'below'} {PV_LABEL.get(nm, nm)}", "k": int(k), "j": int(k), "entry": round(float(cl), 2),
+                    "sl": sl, "tps": tps, "risk": round(abs(cl - sl), 2), "time": t, "pv": round(v, 2), "pv_name": nm, "rsi": 0.0})
+    return out, why, d
+
+
+def pv_walk(o, h, l, c, idx, j, side, entry, sl, tps, pv, sq):
+    """From the entry candle on: the stop, a close back through the entry pivot (out at that close), then T1 to T4 with the stop moving up behind them, and the square-off."""
+    n, step, stop, day = len(c), 0, sl, idx[j].date()
+    for k in range(j + 1, n):
+        if idx[k].date() != day:
+            return k - 1, float(c[k - 1]), "square-off"
+        if idx[k].time() >= sq:
+            return k, float(o[k]), "square-off"
+        if (side == 1 and l[k] <= stop) or (side == -1 and h[k] >= stop):
+            px = min(stop, o[k]) if side == 1 else max(stop, o[k])
+            return k, float(px), "stop-loss" if step == 0 else f"T{step} hit, exit at trailing SL"
+        while step < 4 and ((h[k] >= tps[step]) if side == 1 else (l[k] <= tps[step])):
+            step += 1
+            stop = entry if step == 1 else tps[step - 2]
+        bk = BOOK_AT.get()
+        if bk and step >= bk:
+            return k, float(tps[bk - 1]), f"T{bk} reached, profit booked"
+        if step >= 4:
+            return k, float(tps[3]), "T4 reached"
+        if step == 0 and (c[k] - pv) * side < 0:
+            return k, float(c[k]), "closed back through the pivot"
+    return n - 1, float(c[n - 1]), "end of data"
+
+
+def pv_live_candidates(u, kind, px, today, no, manual=False, day=False, name="NIFTY"):
+    """The pivot crossings that can be bought right now. px = the index's live price."""
+    try:
+        df, vw = nc_live_data(name)
+    except Exception as e:
+        no(name, f"candles could not be read ({type(e).__name__})")
+        return []
+    if df is None or df.empty:
+        no(name, "no 5 minute candles yet")
+        return []
+    setups, whys, d = pv_signals(df, today, cfg=bot_cfg(u["id"], kind))
+    for t, n in whys.items():
+        no("pivots", t if n == 1 else f"{t} (x{n})")
+    lastk = len(d) - 1
+    out = []
+    for s_ in setups:
+        ago = lastk - s_["k"]
+        if ago > 1 and not day:
+            continue
+        up = s_["dir"] == 1
+        passed = None
+        if not ((px > s_["pv"]) if up else (px < s_["pv"])):
+            passed = "the price is back through the pivot"
+        elif not (s_["sl"] < px < s_["tps"][0] if up else s_["tps"][0] < px < s_["sl"]):
+            passed = "the price is already past T1 or the stop"
+        if passed and not day:
+            no(name, f"{s_['side']} {s_['name']}: {passed}")
+            continue
+        skey = f"5m {s_['time']} {s_['side']} pivot {s_['pv_name']}"
+        key = (u["id"], kind, name, "5m", f"{s_['time']} {s_['pv_name']}", s_["side"])
+        with ORDER_LOCK:
+            done = any(o_.get("user") == u["id"] and o_.get("bot") and o_["symbol"] == name and o_.get("date") == today and o_.get("bot_sigkey") == skey for o_ in ORDERS)
+        if done:
+            AUTO_SEEN[key] = True
+        if (AUTO_SEEN.get(key) or done) and not manual:
+            continue
+        lv = {"sl": s_["sl"], "tp1": s_["tps"][0], "tp2": s_["tps"][1], "tp3": s_["tps"][2], "tp4": s_["tps"][3]}
+        out.append({"symbol": name, "side": s_["side"], "px": px, "levels": lv, "tf": "5m", "etype": "fresh", "grade": None, "score": None, "dist": 0.0, "key": key, "sigkey": skey,
+                    "taken": bool(done), "time": s_["time"], "status": "taken" if done else "passed" if passed else "open", "reason": passed, "pv": s_["pv"],
+                    "note": f"{s_['side']} {s_['name']} ({s_['pv']:.2f}) at {s_['time']}"})
+    return out
+
+
+def pv_closed_back(pos):
+    """True when the latest closed 5 minute candle of the index, one that began after this trade was entered, closed back through the trade's pivot."""
+    df, _ = nc_live_data(pos["symbol"])
+    if df is None or df.empty:
+        return False
+    end = df.index[-1].timestamp() + 300
+    if end <= float(pos.get("bot_t_in") or 0) + 1:
+        return False
+    cl = float(df["Close"].iloc[-1])
+    return (cl < pos["bot_pv"]) if pos["bot_dir"] == "BUY" else (cl > pos["bot_pv"])
+
+
 def bot_exit(u, pos, reason):
     if pos.get("bot_state") != "open" or pos["status"] in ("rejected", "cancelled", "expired", "unknown"):
         pos["bot_state"] = "closed"
@@ -4987,7 +5163,7 @@ def bot_manage(u, pos):
     kind = bot_kind(pos.get("bot_strategy"))
     if n >= OPTBOT_SQUAREOFF:
         return bot_exit(u, pos, "end of day")
-    rv = mkt_reversal(u["id"], pos.get("bot_dir"))
+    rv = None if kind == "nifty" else mkt_reversal(u["id"], pos.get("bot_dir"))
     if rv:
         return bot_exit(u, pos, rv)
     row, _ = row_for(pos["symbol"], "5m")
@@ -4999,6 +5175,12 @@ def bot_manage(u, pos):
         stop = pos.get("bot_stop") or pos["bot_sl"]
         if (up and px <= stop) or (not up and px >= stop):
             return bot_exit(u, pos, "stock hit the signal stop-loss" if step == 0 else f"price came back to the stop after T{step}")
+        if kind == "nifty" and pos.get("bot_pv") and step == 0:
+            try:
+                if pv_closed_back(pos):
+                    return bot_exit(u, pos, "a candle closed back through the pivot")
+            except Exception:
+                pass
         moved = False
         while step < len(lv) and ((up and px >= lv[step]) or (not up and px <= lv[step])):
             step += 1
@@ -5034,7 +5216,7 @@ def bot_persist():
     today = ist_now().strftime("%Y-%m-%d")
     for (uid, kind), cfg in list(OPTBOT.items()):
         try:
-            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on")}
+            rec = {k: cfg.get(k) for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on", "pv_clear_on", "pv_clear_pct", "pv_lock_on", "pv_lock_min")}
             rec.update(day=today, live_pref=MODE_PREF.get(uid) == "live")
             txt = json.dumps(rec, sort_keys=True)
             if BOT_SAVED.get((uid, kind)) == txt:
@@ -5068,7 +5250,7 @@ def bot_restore():
             if rec["mode"] == "live" and not (rec.get("armed_day") == today and rec.get("live_pref") and not live_blocker(u)):
                 bot_log(uid, f"{kind.title()} autopilot was live before the restart but could not be resumed: arm it again with your PIN.", bot=kind)
                 continue
-            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on") if rec.get(k) is not None})
+            cfg.update({k: rec[k] for k in ("mode", "paused", "last_mode", "max_trades", "lots", "fund", "loss_limit", "armed_day", "entries", "min_grade", "book_at", "delta_on", "pv_clear_on", "pv_clear_pct", "pv_lock_on", "pv_lock_min") if rec.get(k) is not None})
             if rec["mode"] == "live":
                 MODE_PREF[uid] = "live"
             BOT_SAVED[(uid, kind)] = json.dumps(rec, sort_keys=True)
@@ -6809,7 +6991,7 @@ def bt_nc_trades(sym, df, interval, p):
     ef, et = p["entry_from"].strftime("%H:%M"), p["entry_to"].strftime("%H:%M")
     for d in days[1:]:
         try:
-            sets, why, _ = nc_signals(df, d, None, et)
+            sets, why, _ = (pv_signals if sym == "NIFTY" else nc_signals)(df, d, None, et)
         except Exception:
             continue
         for k_, n_ in why.items():
@@ -6817,9 +6999,10 @@ def bt_nc_trades(sym, df, interval, p):
         free, n = -1, 0
         for s_ in sets:
             j = s_["j"]
-            if j is None or j <= free or n >= 3 or idx[j].strftime("%H:%M") < ef or (not p.get("sell_ok", True) and s_["dir"] == -1):
+            if j is None or (j < free if sym == "NIFTY" else j <= free) or n >= (PV_MAX_TRADES if sym == "NIFTY" else 3) or idx[j].strftime("%H:%M") < ef or (not p.get("sell_ok", True) and s_["dir"] == -1):
                 continue
-            kx, px, w = nc_walk(a["o"], a["h"], a["l"], a["c"], idx, j, s_["dir"], s_["entry"], s_["sl"], s_["tps"], NC_TSTOP_MIN // 5, p["squareoff"])
+            kx, px, w = (pv_walk(a["o"], a["h"], a["l"], a["c"], idx, j, s_["dir"], s_["entry"], s_["sl"], s_["tps"], s_["pv"], p["squareoff"]) if sym == "NIFTY"
+                         else nc_walk(a["o"], a["h"], a["l"], a["c"], idx, j, s_["dir"], s_["entry"], s_["sl"], s_["tps"], NC_TSTOP_MIN // 5, p["squareoff"]))
             free, n = kx, n + 1
             out.append({"sym": sym, "side": s_["dir"], "t_in": idx[j], "t_out": idx[kx], "entry": s_["entry"], "exit": px, "risk": s_["risk"], "sl": s_["sl"], "tp": s_["tps"][3], "why": w,
                         "kind": s_["trigger"]})
@@ -12075,7 +12258,8 @@ def bot_view(u, kind="scanner", old=False):
     trades = trades + bot_past_trades(u["id"], kind)
     why = live_blocker(u) or ("Switch your account to Live with the toggle at the top first." if user_mode(u)[0] != "live" else None)
     state = "stopped" if cfg["mode"] == "off" else "paused" if cfg.get("paused") else "running"
-    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "book_at": cfg.get("book_at", 1), "delta_on": bool(cfg.get("delta_on", True)), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
+    return {"mode": cfg["mode"], "state": state, "choice": cfg["last_mode"], "strategy": kind, "bot": kind, "fund": cfg.get("fund") or 0, "entries": cfg.get("entries", "both"), "min_grade": cfg.get("min_grade", "any"), "book_at": cfg.get("book_at", 1), "delta_on": bool(cfg.get("delta_on", True)), "pv_clear_on": bool(cfg.get("pv_clear_on", True)), "pv_clear_pct": cfg.get("pv_clear_pct", PV_CLEAR_PCT),
+            "pv_lock_on": bool(cfg.get("pv_lock_on", True)), "pv_lock_min": cfg.get("pv_lock_min", PV_LOCK_MIN), "open": len(bot_positions(u["id"], kind=kind)), "max_trades": cfg["max_trades"], "lots": cfg["lots"], "loss_limit": cfg["loss_limit"], "live_blocker": why,
             "armed": cfg["armed_day"] == today, "trades": trades, "pnl": pnl, "last_scan": cfg.get("last_scan"), "market_open": market_open_now(),
             "rules": bot_rules(kind), "old_rules": kind == "scanner" and (AUTO_OLD_RULES or not AUTO_MOM),
             "signals": [{**sg_, "reason": None, "note": ""} for sg_ in manual_signals(u, kind, old)],
@@ -12279,7 +12463,8 @@ def replay_run_nc(data, day, cfg, name="NIFTY"):
         return {"error": f"{name} 5 minute candles were not loaded."}
     max_trades = int(cfg.get("max_trades", 3))
     first, last = OPTBOT_FIRST_ENTRY.strftime("%H:%M"), OPTBOT_LAST_ENTRY.strftime("%H:%M")
-    sets, why, d = nc_signals(N["nc_df"], day, N.get("nc_vw"), last)
+    pivot = name == "NIFTY"
+    sets, why, d = pv_signals(N["nc_df"], day, N.get("nc_vw"), last, cfg) if pivot else nc_signals(N["nc_df"], day, N.get("nc_vw"), last)
     if why.get("no candles for the day"):
         return {"error": f"No candles for {day} in the data loaded."}
     where = {int(t): i for i, t in enumerate(N["ts"])}
@@ -12295,13 +12480,13 @@ def replay_run_nc(data, day, cfg, name="NIFTY"):
             sg["why_not"] = "its trigger was never broken"
         elif at < first or at > last:
             sg["why_not"] = "outside the entry hours"
-        elif at <= free:
+        elif (at < free) if pivot else (at <= free):
             sg["why_not"] = "already in a trade"
         elif len(trades) >= max_trades:
             sg["why_not"] = f"daily limit of {max_trades} trades reached"
         else:
             g = {"side": s_["side"], "dir": s_["dir"], "entry": s_["entry"], "sl": s_["sl"], "tps": s_["tps"], "risk": s_["risk"], "date": day, "time": s_["time"], "j": k5, "hits": 0, "open": True,
-                 "tstop": NC_TSTOP_MIN // 5}
+                 "tstop": None if pivot else NC_TSTOP_MIN // 5, **({"pv": s_["pv"]} if pivot else {})}
             c = {"symbol": name, "tf": "5m", "g": g, "px": s_["entry"], "key": (day, s_["time"], s_["trigger"]), "etype": s_["trigger"], "dist": 0.0, "at": at, "chg": None, "S5": N, "k5": k5, "sts": int(N["ts"][k5])}
             tr = replay_trade(c, day)
             trades.append(tr)
@@ -12670,6 +12855,9 @@ def replay_trade(c, day):
             break
         if step >= 4:
             exit_px, exit_at, why = lv[3], ck, "T4 reached"
+            break
+        if g.get("pv") is not None and step == 0 and (float(S["c"][k]) - g["pv"]) * dr < 0:
+            exit_px, exit_at, why = float(S["c"][k]), ck, "closed back through the pivot"
             break
         if g.get("tstop") and step == 0 and k - start >= g["tstop"] and (float(S["c"][k]) - entry) * dr < 0.25 * risk:
             exit_px, exit_at, why = float(S["c"][k]), ck, f"time stop ({g['tstop'] * 5} minutes without progress)"
@@ -13398,7 +13586,14 @@ def bot_apply(u, payload, mode, kind="scanner"):
         bk = 1
     if bk not in (0, 1, 2, 3, 4):
         return "Choose where to take profit: T1, T2, T3, T4, or trail the stop."
-    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg, book_at=bk, delta_on=bool(payload.get("delta_on", cfg.get("delta_on", True))))
+    try:
+        pc, pl = float(payload.get("pv_clear_pct", cfg.get("pv_clear_pct", PV_CLEAR_PCT))), int(payload.get("pv_lock_min", cfg.get("pv_lock_min", PV_LOCK_MIN)))
+    except (TypeError, ValueError):
+        return "The pivot distance and the lockout minutes must be numbers."
+    if not (0 <= pc <= 0.5) or not (5 <= pl <= 180):
+        return "Use a pivot distance of 0 to 0.5 percent and a lockout of 5 to 180 minutes."
+    cfg.update(max_trades=mt, lots=lots, fund=round(fund, 2), loss_limit=ll, entries=ent, min_grade=mg, book_at=bk, delta_on=bool(payload.get("delta_on", cfg.get("delta_on", True))),
+               pv_clear_on=bool(payload.get("pv_clear_on", cfg.get("pv_clear_on", True))), pv_clear_pct=pc, pv_lock_on=bool(payload.get("pv_lock_on", cfg.get("pv_lock_on", True))), pv_lock_min=pl)
     return None
 
 
@@ -16220,6 +16415,8 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="botrow">
   <label>Mode<select id="${p}Mode"><option value="paper">Paper</option><option value="live">Live</option></select></label>
   <label class="chk" title="Buy calls only when the finished 5 minute candle shows a delta score of +15 or more, and puts only at -15 or less"><input type="checkbox" id="${p}Delta"> Only when delta agrees (5 min, ±15)</label>
+  <span id="${p}PvBox" hidden><label class="chk" title="A candle must close at least this far beyond a pivot level to count. A close that only just crosses waits until a later close clears it."><input type="checkbox" id="${p}PvOn"> Close must clear the pivot by <input id="${p}PvPct" type="number" min="0" max="0.5" step="0.01" style="width:70px"> %</label>
+  <label class="chk" title="If a pivot is crossed back and forth a third time within this many minutes of the previous cross, that pivot is left alone for the rest of the day."><input type="checkbox" id="${p}LkOn"> Leave a pivot alone for the day when it flips back within <input id="${p}LkMin" type="number" min="5" max="180" step="5" style="width:70px"> min</label></span>
   <label>Take profit at<select id="${p}Book"><option value="1">T1</option><option value="2">T2</option><option value="3">T3</option><option value="4">T4</option><option value="0">Trail the stop (no fixed target)</option></select></label>
   <label>Only trade grade<select id="${p}Grade"><option value="any">Any (A, B or C)</option><option value="B">B or better</option><option value="A">A only</option></select></label>
   <label>Entries<select id="${p}Ent"><option value="both">Fresh + continuation</option><option value="fresh">Fresh 5/15 min signals only</option><option value="gap">Continuation only (yesterday's signal near its trend line)</option></select></label>
@@ -16247,8 +16444,8 @@ function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
 </div>`}
 async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
  for(const p in BOTS){try{const d=await (await api("/api/optbot?bot="+BOTS[p].kind+($(p+"Old")&&$(p+"Old").checked?"&old=1":""))).json();window.botD[p]=d;
-  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Delta",p+"Max",p+"Lots",p+"Fund",p+"Loss"].includes(document.activeElement.id)){}else{$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Delta").checked=!!d.delta_on;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
-  $(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
+  if(document.activeElement&&[p+"Mode",p+"Ent",p+"Grade",p+"Book",p+"Delta",p+"Max",p+"Lots",p+"Fund",p+"Loss",p+"PvOn",p+"PvPct",p+"LkOn",p+"LkMin"].includes(document.activeElement.id)){}else{$(p+"PvOn").checked=d.pv_clear_on!==false;$(p+"PvPct").value=d.pv_clear_pct;$(p+"LkOn").checked=d.pv_lock_on!==false;$(p+"LkMin").value=d.pv_lock_min;$(p+"Mode").value=d.mode==="off"?d.choice:d.mode;$(p+"Ent").value=d.entries;$(p+"Grade").value=d.min_grade;$(p+"Book").value=String(d.book_at??1);$(p+"Delta").checked=!!d.delta_on;$(p+"Max").value=d.max_trades;$(p+"Lots").value=d.lots;$(p+"Fund").value=d.fund||"";$(p+"Loss").value=d.loss_limit}
+  $(p+"PvBox").hidden=d.bot!=="nifty";$(p+"Delta").parentElement.hidden=d.bot==="nifty";$(p+"Rules").textContent=d.rules;$(p+"Ent").parentElement.hidden=!d.old_rules;$(p+"OldW").style.display=d.old_rules?"none":"flex";
   $(p+"State").textContent=(d.mode==="off"?"":d.mode==="live"?"LIVE, real money":"Paper, simulated")+(d.last_scan&&d.mode!=="off"?` · last check ${d.last_scan}`:"")+` · today ${d.pnl>=0?"+":"-"}₹${Math.abs(d.pnl).toLocaleString("en-IN")}`;
   const pill=$(p+"Pill");pill.className="botpill "+d.state+(d.mode==="live"?" live":"");pill.textContent=d.state==="running"?"Running":d.state==="paused"?"Paused":"Stopped";const mm=$(p+"Msg");if(mm.textContent==="Running."&&d.state!=="running")mm.textContent="The autopilot is stopped (the server restarted or it was stopped elsewhere). Press Play to start it.";
   $(p+"Play").disabled=d.state==="running";$(p+"Pause").disabled=d.state!=="running";$(p+"Stop").disabled=d.state==="stopped"&&!d.open;$(p+"Mode").disabled=d.state!=="stopped";
@@ -16258,7 +16455,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
  FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();cbLoad();apcLoad();botTimer=setTimeout(botLoad,8000)}
-async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,delta_on:$(p+"Delta").checked,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
+async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,delta_on:$(p+"Delta").checked,pv_clear_on:$(p+"PvOn").checked,pv_clear_pct:+$(p+"PvPct").value,pv_lock_on:$(p+"LkOn").checked,pv_lock_min:+$(p+"LkMin").value,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
  const d=await post("/api/optbot/control",body);$(p+"Msg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:d.left?`Stopped, but ${d.left} position(s) could not be closed. Check your broker app.`:"Stopped. All positions closed.",save:"Saved."})[action];botLoad()}

@@ -424,3 +424,18 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Delta scores visible by default (build 2026-12-06g)
 - Delta is now ticked by default (untick it once and the browser remembers). With Delta on, charts open zoomed in far enough to read the score printed above each volume bar; the bars are coloured by buyers or sellers. Zoom out and the numbers hide, the colours stay.
+
+## NIFTY autopilot: pivot-level strategy (build 2026-12-06h)
+- The NIFTY options autopilot (Autopilot 2) now trades the pivot-level strategy you described, in place of the earlier NIFTY strategy. SENSEX and the other autopilots are unchanged.
+- Levels are the classic pivots from yesterday's high, low and close (S3, S2, S1, pivot, R1, R2, R3), recalculated every morning. It uses 5 minute closes and buys the at-the-money CE (long) or PE (short).
+- A close back through the pivot a trade came from exits it, and the opposite trade is taken on the same candle. T1 is the next pivot level, T2 to T4 the levels after it. The stop sits a little beyond the entry pivot (`NIFTY_PIVOT_BUFFER_PCT`, default 0.12%), moves to the entry at T1 and then up behind each target.
+- Defaults for a new NIFTY autopilot: up to 6 trades a day and no profit-booking target (trails to T4); change both on the tab. The market guard and delta checks are not applied to it.
+- Replay and the "NIFTY autopilot strategy" backtest use the same rules. In them a reversal is judged on the 5 minute close and the stop on the candle's high or low, so results are an approximation of live fills.
+- Tested on synthetic candles only, not on live Dhan data. Run it in Paper first.
+
+## NIFTY pivot strategy: two sideways-market filters (build 2026-12-06i)
+- New settings on the NIFTY autopilot tab (both on by default, saved with the autopilot):
+  - "Close must clear the pivot by 0.06 %": a candle that closes only just beyond a level does not count. The entry waits for a later close that clears it, as long as price has not closed back.
+  - "Leave a pivot alone for the day when it flips back within 30 min": a pivot is crossed back and forth; the first reversal and its counter trade are allowed, but a third cross within 30 minutes of the previous one is skipped and that pivot is left alone for the rest of the day. A trade already open still exits on a close back through its pivot.
+- The log's "No trade" line says how many crosses were skipped for the lockout. Replay and backtest use the same defaults. The "Only when delta agrees" box is hidden on this tab because the strategy does not use it.
+- Defaults can be set on the server with `NIFTY_PIVOT_CLEAR_PCT` and `NIFTY_PIVOT_LOCK_MIN`. Tested on synthetic candles only.
