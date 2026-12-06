@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-05d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06b"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3809,6 +3809,10 @@ def autopilot_loop():
         except Exception as e:
             AUTO["error"] = f"commodity {type(e).__name__}: {str(e)[:100]}"
         try:
+            apcopy_once()
+        except Exception as e:
+            AUTO["error"] = f"autopilot copy {type(e).__name__}: {str(e)[:100]}"
+        try:
             alert_manual_tick()
         except Exception as e:
             AUTO["error"] = f"alerts {type(e).__name__}: {str(e)[:100]}"
@@ -3930,6 +3934,7 @@ def start_engine():
     fut_restore()
     spr_restore()
     comb_restore()
+    apcopy_restore()
     engine_start("watchdog", watchdog_loop)
     engine_start("mem_loop", mem_loop)
     engine_start("autopilot_loop", autopilot_loop)
@@ -10643,14 +10648,32 @@ def api_trading(request: Request):
                      "max_fut_lots": c["max_fut_lots"], "max_fut_value": c["max_fut_value"]}}
 
 
+def ap_stop_all(uid, new_mode):
+    """Switching between Paper and Live stops every autopilot, so each one is turned on again on purpose and in the new mode. Open positions keep their stop-loss. Returns how many were running."""
+    n = 0
+    why = f"You switched to {new_mode.title()} mode. Press Play again on the autopilots you want in {new_mode.title()} mode."
+    cfgs = [(bot_cfg(uid, k), lambda t, k=k: bot_log(uid, t, bot=k)) for k in BOT_KINDS] + [(fut_cfg(uid, k), lambda t: None) for k in FUTK] + [(spr_cfg(uid), lambda t: spr_log(uid, t)), (comb_cfg(uid), lambda t: comb_log(uid, t))]
+    for cfg, log in cfgs:
+        if cfg.get("mode") != "off":
+            n += 1
+            cfg["mode"], cfg["paused"] = "off", False
+            log(why)
+        cfg["last_mode"] = new_mode
+        cfg["armed_day"] = None
+    if n:
+        notify_user(uid, f"Autopilots stopped: now in {new_mode.title()} mode", f"{n} autopilot(s) were stopped because you switched to {new_mode.title()} mode. Open positions keep their stop-loss. Press Play on the ones you want to run in {new_mode.title()} mode.")
+    return n
+
+
 @app.post("/api/trading/mode")
 def api_trading_mode(request: Request, payload: dict = Body(...)):
     """Switch between paper and live. Going live needs the order PIN; going back to paper never does."""
     u = request.state.user
     want = str(payload.get("mode", ""))
     if want == "paper":
+        was = user_mode(u)[0]
         MODE_PREF.pop(u["id"], None)
-        return {"ok": True, "mode": "paper"}
+        return {"ok": True, "mode": "paper", "stopped": ap_stop_all(u["id"], "paper") if was == "live" else 0}
     if want != "live":
         return JSONResponse({"error": "Choose paper or live."}, status_code=400)
     why = live_blocker(u)
@@ -10659,8 +10682,9 @@ def api_trading_mode(request: Request, payload: dict = Body(...)):
     err = pin_error(u, payload.get("pin"), True)
     if err:
         return {"error": err}
+    was = user_mode(u)[0]
     MODE_PREF[u["id"]] = "live"
-    return {"ok": True, "mode": "live"}
+    return {"ok": True, "mode": "live", "stopped": ap_stop_all(u["id"], "live") if was != "live" else 0}
 
 
 @app.get("/api/trading/check")
@@ -13515,7 +13539,7 @@ def copy_net(uid, label, mode=None, copied_only=False):
     return net
 
 
-def copy_one(admin_rec, au, fu, fcfg, before):
+def copy_one(admin_rec, au, fu, fcfg, before, ap=None):
     """Copy one admin order to one follower. Returns (placed text, None) or (None, why it was skipped)."""
     live_admin = admin_rec["mode"] == "live"
     if live_admin and fcfg["mode"] == "live":
@@ -13553,7 +13577,7 @@ def copy_one(admin_rec, au, fu, fcfg, before):
     rec, err = bot_place(fu, o)
     if err or not rec:
         return None, err or "the order was not placed"
-    rec.update(copy=True, copy_from=au["id"], copy_src=admin_rec["id"], copy_close=bool(closing))
+    rec.update(copy=True, copy_from=au["id"], copy_src=admin_rec["id"], copy_close=bool(closing), copy_ap=ap)
     append_log(rec)
     qty_txt = f"{lots} lot{'s' if lots > 1 else ''}" if o["kind"] != "equity" else f"{lots} shares"
     item = (fu["id"], f"Copied from the admin: {side} {label}", f"{'LIVE' if mode == 'live' else 'Paper'}: {'closing' if closing else 'opening'} {qty_txt}"
@@ -13588,6 +13612,197 @@ def copy_out(au, admin_rec, again=False):
     COPY_LOG.appendleft({"t": ist_now().strftime("%d %b %H:%M"), "label": admin_rec["label"], "side": admin_rec["side"], "mode": admin_rec["mode"], "done": admin_rec["copied_n"], "of": len(res), "results": res})
     append_log(admin_rec)
     return res, None
+
+
+# ── Copy the admin's autopilot trades to followers: reconciled every cycle, so a close for any reason (stop-loss, target, signal, end of day) is mirrored too ──
+APCOPY = {}          # admin id -> {agent: time it was switched on}
+APCOPY_AGENTS = ("scanner", "nifty", "sensex", "swing", "intraday", "commodity")
+APCOPY_NAME = {"scanner": "F&O stock options", "nifty": "NIFTY options", "sensex": "SENSEX options", "swing": "Futures swing", "intraday": "Intraday stocks", "commodity": "Commodity futures"}
+APCOPY_MAX_AGE = int(os.getenv("APCOPY_MAX_AGE", "300"))   # an admin entry older than this many seconds is not copied (the price has moved on)
+APCOPY_SEEN = {}     # (follower id, admin order id, "open" or "close") -> tries
+
+
+def apcopy_recs(uid, agent):
+    """The admin's autopilot entry orders for one agent: [(record, is_open)]."""
+    out = []
+    with ORDER_LOCK:
+        for o in ORDERS:
+            if o.get("user") != uid or o.get("is_exit"):
+                continue
+            if agent in ("scanner", "nifty", "sensex") and o.get("bot") and bot_kind(o.get("bot_strategy")) == agent:
+                out.append((o, o.get("bot_state") == "open"))
+            elif agent in ("swing", "intraday") and o.get("fbot") and (o.get("fbot_kind") or "swing") == agent:
+                out.append((o, o.get("fbot_state") in ("open", "closing", "unconfirmed")))
+            elif agent == "commodity" and o.get("cbot"):
+                out.append((o, o.get("cbot_state") in ("open", "closing", "unconfirmed")))
+    return out
+
+
+def apcopy_persist(uid):
+    try:
+        txt = json.dumps(APCOPY.get(uid, {}), sort_keys=True)
+        x("DELETE FROM botcfg WHERE user_id=? AND kind=?", (uid, "apcopy"))
+        x("INSERT INTO botcfg(user_id, kind, data) VALUES(?,?,?)", (uid, "apcopy", txt))
+    except Exception:
+        pass
+
+
+def apcopy_restore():
+    try:
+        for r in q("SELECT user_id, data FROM botcfg WHERE kind=?", ("apcopy",)):
+            APCOPY[int(r["user_id"])] = {k: float(v) for k, v in json.loads(r["data"]).items() if k in APCOPY_AGENTS}
+    except Exception:
+        pass
+
+
+def apcopy_px(sym):
+    if sym in COMMODITIES:
+        return com_last(sym)
+    row, _ = row_for(sym, DEFAULT_INTERVAL)
+    return live_price(row) if row else None
+
+
+def apcopy_unprotect(fu, F):
+    """Cancel a follower's stop-loss before their copy is closed, so the stop and the close can never both sell. Returns True when it is safe to close."""
+    FS = find_order(F.get("sl_order_id"), fu["id"]) if F.get("sl_order_id") else None
+    if not FS or str(FS.get("status", "")).lower() in COPY_DEAD + ("complete",):
+        return True
+    if F["mode"] == "live":
+        try:
+            get_account(fu["id"], F["broker"]).cancel(FS)
+        except Exception:
+            return False
+    FS["status"] = "cancelled"
+    append_log(FS)
+    return True
+
+
+def apcopy_protect(au, fu, A, F):
+    """Keep the follower's stop-loss on the same level as the admin's autopilot stop (and moving with it). Stocks and futures only: the option autopilots close on the stock's level, and the copy closes with them."""
+    if F["kind"] not in ("equity", "future") or str(F.get("status", "")).lower() in COPY_DEAD:
+        return
+    live = F["mode"] == "live"
+    if live:
+        sync_status(fu)
+        if F["status"] != "complete":
+            return
+    FS = find_order(F.get("sl_order_id"), fu["id"]) if F.get("sl_order_id") else None
+    if FS and FS.get("status") == "complete":
+        F["copy_closed"] = True
+        append_log(F)
+        notify_user(fu["id"], f"Stop-loss hit on your copy: {F['label']}", f"Your copied position was closed by its stop-loss at about {FS.get('avg_price') or FS.get('sl')}.", "copy")
+        return
+    fill = F.get("avg_price") or F.get("ref")
+    S = find_order(A.get("sl_order_id"), au["id"]) if A.get("sl_order_id") else None
+    if S and str(S.get("status", "")).lower() not in COPY_DEAD and S.get("sl"):
+        target = float(S["sl"])
+    elif F["kind"] == "future" and A.get("risk") and fill:
+        target = fill - A["risk"] if F["side"] == "BUY" else fill + A["risk"]
+    elif F["kind"] == "equity" and A.get("sl"):
+        target = float(A["sl"])
+    else:
+        return
+    target = round(round(target / 0.05) * 0.05, 2)
+    buy = F["side"] == "BUY"
+    if fill and ((buy and target >= fill) or (not buy and target <= fill)):
+        return   # the admin's stop has already moved past the copy's entry price (a trailed stop): the copy closes with the admin's
+    live_stop = FS and str(FS.get("status", "")).lower() == "open"
+    if live_stop and abs(FS["sl"] - target) < 0.01:
+        px = apcopy_px(F["symbol"])
+        if not live and px and ((buy and px <= FS["sl"]) or (not buy and px >= FS["sl"])):   # a paper stop never fills by itself
+            FS.update(status="complete", avg_price=FS["sl"], bot_exit=True)
+            append_log(FS)
+            F["copy_closed"] = True
+            append_log(F)
+            notify_user(fu["id"], f"Stop-loss hit on your copy: {F['label']}", f"Your paper copy was closed by its stop-loss at {FS['sl']:.2f}.", "copy")
+        return
+    if live_stop:   # the admin's stop moved: replace the follower's
+        if not apcopy_unprotect(fu, F):
+            return
+        F["sl_order_id"], F["sl_state"] = None, None
+    elif FS and str(FS.get("status", "")).lower() in COPY_DEAD:
+        F["sl_order_id"], F["sl_state"] = None, None
+    if F.get("sl_state") == "failed" and F.get("sl_target") == target:
+        return
+    F["sl_target"] = target
+    if F["kind"] == "future":
+        F["risk"] = abs(fill - target) if fill else None
+        if not F["risk"]:
+            return
+    else:
+        F["sl"] = target
+    rec, err = place_stop(fu, F, live)
+    if err:
+        F["sl_state"] = "failed"
+        append_log(F)
+        notify_user(fu["id"], f"No stop-loss on your copy: {F['label']}", f"{err}\nYour copied position is open without a stop. Place one yourself or close it.", "copy")
+
+
+def apcopy_once():
+    if not (market_open_now() or com_open_now()) or not APCOPY:
+        return
+    followers = None
+    for uid, flags in list(APCOPY.items()):
+        au = user_by_id(uid)
+        if not au or au["role"] != "admin" or not flags:
+            continue
+        if followers is None:
+            followers = copy_followers()
+        for fu, fcfg in followers:
+            for agent, since in flags.items():
+                for A, is_open in apcopy_recs(uid, agent):
+                    fid, key = fu["id"], A["id"]
+                    mine = next((o for o in list(ORDERS) if o.get("user") == fid and o.get("copy_src") == key and o.get("copy_ap") == agent and not o.get("copy_close")), None)
+                    try:
+                        if is_open and mine is None:
+                            if A.get("status") != "complete" or A["t"] < since or time.time() - A["t"] > APCOPY_MAX_AGE or APCOPY_SEEN.get((fid, key, "open")):
+                                continue
+                            APCOPY_SEEN[(fid, key, "open")] = 1
+                            ok, why = copy_one(A, au, fu, fcfg, 0, ap=agent)
+                            COPY_LOG.appendleft({"t": ist_now().strftime("%d %b %H:%M"), "label": A["label"], "side": A["side"], "mode": A["mode"], "done": 1 if ok else 0, "of": 1, "results": [{"user": fu["username"], "ok": bool(ok), "text": ok or why}], "auto": APCOPY_NAME[agent]})
+                        elif is_open and mine is not None and not mine.get("copy_closed"):
+                            apcopy_protect(au, fu, A, mine)
+                        elif not is_open and mine is not None and not mine.get("copy_closed") and str(mine.get("status", "")).lower() not in COPY_DEAD:
+                            if APCOPY_SEEN.get((fid, key, "close"), 0) >= 3:
+                                continue
+                            if not apcopy_unprotect(fu, mine):
+                                continue
+                            APCOPY_SEEN[(fid, key, "close")] = APCOPY_SEEN.get((fid, key, "close"), 0) + 1
+                            xr = dict(A, id=key + "-x", side="SELL" if A["side"] == "BUY" else "BUY", order_type="MARKET", price=0.0)
+                            ok, why = copy_one(xr, au, fu, fcfg, A["qty"] if A["side"] == "BUY" else -A["qty"], ap=agent)
+                            if ok:
+                                mine["copy_closed"] = True
+                                append_log(mine)
+                            elif APCOPY_SEEN[(fid, key, "close")] >= 3:
+                                notify_user(fid, f"Close your copied position: {A['label']}", f"The admin's autopilot closed {A['label']} but your copy could not be closed automatically ({why}). Check it in Orders and close it yourself.", "copy")
+                            COPY_LOG.appendleft({"t": ist_now().strftime("%d %b %H:%M"), "label": A["label"], "side": xr["side"], "mode": A["mode"], "done": 1 if ok else 0, "of": 1, "results": [{"user": fu["username"], "ok": bool(ok), "text": ok or why}], "auto": APCOPY_NAME[agent]})
+                    except Exception as e:
+                        COPY_LOG.appendleft({"t": ist_now().strftime("%d %b %H:%M"), "label": A.get("label"), "side": A.get("side"), "mode": A.get("mode"), "done": 0, "of": 1, "results": [{"user": fu["username"], "ok": False, "text": f"error: {type(e).__name__}"}], "auto": APCOPY_NAME[agent]})
+
+
+@app.get("/api/apcopy")
+def api_apcopy(request: Request):
+    u = request.state.user
+    if u["role"] != "admin":
+        return {"admin": False}
+    return {"admin": True, "agents": {a: a in APCOPY.get(u["id"], {}) for a in APCOPY_AGENTS}, "followers": len(copy_followers()), "log": [l for l in COPY_LOG if l.get("auto")][:8]}
+
+
+@app.post("/api/apcopy")
+def api_apcopy_set(request: Request, payload: dict = Body(...)):
+    u = request.state.user
+    if u["role"] != "admin":
+        return {"error": "Only the admin can copy autopilot trades to followers."}
+    agent, on = str(payload.get("agent", "")), bool(payload.get("on"))
+    if agent not in APCOPY_AGENTS:
+        return {"error": "Unknown autopilot."}
+    flags = APCOPY.setdefault(u["id"], {})
+    if on:
+        flags[agent] = time.time()   # only trades the autopilot takes from now on are copied
+    else:
+        flags.pop(agent, None)
+    apcopy_persist(u["id"])
+    return api_apcopy(request)
 
 
 @app.get("/api/copy")
@@ -15667,9 +15882,9 @@ function initModes(){paintTheme();
  $("modeSw").onclick=async e=>{const b=e.target.closest("button");if(!b||!tradeInfo)return;const want=b.dataset.tm;if(want===tradeInfo.mode)return;
   if(want==="live"){if(tradeInfo.live_blocker){alert(tradeInfo.live_blocker);return}
    const pin=prompt("Switching to LIVE trading. Orders will go to your real broker account.\nEnter your order PIN to continue.");if(pin===null)return;
-   const d=await post("/api/trading/mode",{mode:"live",pin});if(d.error){alert(d.error);return}}
-  else{const d=await post("/api/trading/mode",{mode:"paper"});if(d.error){alert(d.error);return}}
-  await loadTrading();if(typeof loadOrders==="function")try{loadOrders()}catch(x){}}}
+   const d=await post("/api/trading/mode",{mode:"live",pin});if(d.error){alert(d.error);return}if(d.stopped)alert(`${d.stopped} autopilot(s) were stopped. Open positions keep their stop-loss. Press Play on the autopilots you want in Live mode.`)}
+  else{const d=await post("/api/trading/mode",{mode:"paper"});if(d.error){alert(d.error);return}if(d.stopped)alert(`${d.stopped} autopilot(s) were stopped. Open positions keep their stop-loss. Press Play on the autopilots you want in Paper mode.`)}
+  await loadTrading();try{botLoad()}catch(x){}if(typeof loadOrders==="function")try{loadOrders()}catch(x){}}}
 // ── Intraday Scanner tab ──
 let cmTf="15m",cmTimer=null,cmData=null;
 try{const t=localStorage.getItem("cmTf");if(["5m","15m","1d"].includes(t))cmTf=t}catch(e){}
@@ -15937,6 +16152,14 @@ async function cbCtl(action){const D=window.cbD||{};const body={action,mode:$("c
  if(action==="stop"&&D.open&&D.open.length&&!confirm("Stop the commodity autopilot? Open positions keep their stop-loss and are closed at the end of the session, but it will no longer close them on a signal."))return;
  const d=await post("/api/combot",body);$("cbMsg").textContent=d.error||({play:"Running.",pause:"Paused. No new trades; open positions are still managed.",stop:"Stopped. Open positions keep their stop-loss.",save:"Saved.",close_all:d.left?`${d.left} position(s) could not be closed. Check your broker app.`:"All positions closed."})[action]||"";cbLoad()}
 function cbInit(){$("botHost").insertAdjacentHTML("beforeend",cbHtml());$("cbSave").onclick=()=>cbCtl("save");$("cbPlay").onclick=()=>cbCtl("play");$("cbPause").onclick=()=>cbCtl("pause");$("cbStop").onclick=()=>cbCtl("stop");$("cbCloseAll").onclick=()=>cbCtl("close_all")}
+let apcD=null;
+const APC_PANELS={bot:"scanner",nbot:"nifty",sbot:"sensex",fs:"swing",is:"intraday",cb:"commodity"};
+async function apcLoad(){try{const d=await (await api("/api/apcopy")).json();apcD=d;if(!d.admin)return;
+ for(const [p,a] of Object.entries(APC_PANELS)){const box=$(p+"Box");if(!box)continue;let el=box.querySelector(".apc");
+  if(!el){box.querySelector(".botctl").insertAdjacentHTML("afterend",`<div class="apc"><label class="chk" title="Every trade this autopilot takes from now on is copied to the followers who switched copying on under Account, in their own mode and scale, and closed when this one closes"><input type="checkbox" data-apc="${a}"> Copy this autopilot's trades to followers</label> <span class="sub" data-apcn="${a}"></span></div>`);el=box.querySelector(".apc");el.querySelector("input").onchange=async e=>{const r=await post("/api/apcopy",{agent:a,on:e.target.checked});if(r.error){e.target.checked=!e.target.checked;alert(r.error)}else{apcD=r;apcPaint()}}}}
+ apcPaint()}catch(e){}}
+function apcPaint(){if(!apcD||!apcD.admin)return;document.querySelectorAll("[data-apc]").forEach(i=>{if(document.activeElement!==i)i.checked=!!apcD.agents[i.dataset.apc]});
+ document.querySelectorAll("[data-apcn]").forEach(s=>{const on=apcD.agents[s.dataset.apcn];s.textContent=on?`On. ${apcD.followers} follower${apcD.followers===1?"":"s"} opted in. New trades only.`:""})}
 function spInit(){$("botHost").insertAdjacentHTML("beforeend",spHtml());$("spSave").onclick=()=>spCtl("save");$("spPlay").onclick=()=>spCtl("play");$("spPause").onclick=()=>spCtl("pause");$("spStop").onclick=()=>spCtl("stop");$("spCloseAll").onclick=()=>spCtl("close_all");$("spRp").onclick=()=>{document.querySelector('[data-m="perf"]').click();document.querySelector('[data-pf="backtest"]').click();$("btStrategy").value="spread";$("btStrategy").onchange();$("btDays").value=+$("spRpDays").value;window.spD=Object.assign(window.spD||{},{lots:+$("spLots").value,width:+$("spWidth").value,capture:+$("spCap").value,max_open:+$("spMax").value,min_dte:+$("spDte").value,loss_limit:+$("spLoss").value,puts:$("spPuts").checked,calls:$("spCalls").checked});btRun()}}
 function botHtml(p,t){return `<div class="card botbox" id="${p}Box">
  <div class="ixrow"><b>${t}</b><span class="sub" id="${p}State"></span></div>
@@ -15981,7 +16204,7 @@ async function botLoad(){clearTimeout(botTimer);if(mode!=="autopilot")return;
   sigPaint(p);
   $(p+"Sig").parentElement.hidden=false;
   $(p+"Log").innerHTML=d.log.slice(0,6).map(l=>`${l.t} ${esc(l.text)}`).join("<br>")}catch(e){}}
- FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();cbLoad();botTimer=setTimeout(botLoad,8000)}
+ FS_BOTS.forEach(([p,k])=>fsLoad(p,k));spLoad();cbLoad();apcLoad();botTimer=setTimeout(botLoad,8000)}
 async function botCtl(p,action,extra){const D=window.botD[p]||{};const body={action,bot:BOTS[p].kind,mode:$(p+"Mode").value,entries:$(p+"Ent").value,min_grade:$(p+"Grade").value,book_at:+$(p+"Book").value,delta_on:$(p+"Delta").checked,max_trades:+$(p+"Max").value,lots:+$(p+"Lots").value,fund:+$(p+"Fund").value||0,loss_limit:+$(p+"Loss").value,...extra};
  if(action==="play"&&body.mode==="live"&&!(D.mode==="live"&&D.armed)){const pin=prompt("Order PIN, to arm this live autopilot for today");if(pin===null)return;body.pin=pin}
  if(action==="stop"&&!confirm(D.open?`Stop this autopilot and sell ${D.open} open position(s) now?`:"Stop this autopilot?"))return;
