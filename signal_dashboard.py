@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06k"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-06m"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2495,6 +2495,14 @@ ALERT_DDL = [
     "CREATE TABLE IF NOT EXISTS user_plan(user_id INTEGER PRIMARY KEY, modules TEXT NOT NULL DEFAULT '[]', updated TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS user_trial(user_id INTEGER PRIMARY KEY, started TEXT NOT NULL DEFAULT '', ends TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS bill_price(module TEXT PRIMARY KEY, price REAL NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS ref_code(user_id INTEGER PRIMARY KEY, code TEXT NOT NULL)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ref_code_code ON ref_code(code)",
+    "CREATE TABLE IF NOT EXISTS ref_staff(user_id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS ref_link(user_id INTEGER PRIMARY KEY, referrer_id INTEGER NOT NULL, ts TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS ref_comm(id TEXT PRIMARY KEY, pay_id TEXT NOT NULL, referrer_id INTEGER NOT NULL, user_id INTEGER NOT NULL, month TEXT NOT NULL, base REAL NOT NULL, pct REAL NOT NULL, amount REAL NOT NULL, ts TEXT NOT NULL DEFAULT '')",
+    "CREATE INDEX IF NOT EXISTS ref_comm_pay ON ref_comm(pay_id)",
+    "CREATE INDEX IF NOT EXISTS ref_comm_ref ON ref_comm(referrer_id)",
+    "CREATE TABLE IF NOT EXISTS ref_payout(id TEXT PRIMARY KEY, referrer_id INTEGER NOT NULL, amount REAL NOT NULL, note TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS bill_pay(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, month TEXT NOT NULL, amount REAL NOT NULL, note TEXT NOT NULL DEFAULT '', ts TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS journal(id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, day TEXT NOT NULL, data TEXT NOT NULL, note TEXT NOT NULL DEFAULT '', tag TEXT NOT NULL DEFAULT '')",
     "CREATE INDEX IF NOT EXISTS journal_user_day ON journal(user_id, day)",
@@ -8992,12 +9000,21 @@ def api_signup(request: Request, payload: dict = Body(...)):
         return JSONResponse({"error": bad}, status_code=400)
     if q("SELECT 1 FROM users WHERE username=?", (name,)):
         return JSONResponse({"error": "That username is taken."}, status_code=400)
+    ref_code = str(payload.get("ref", "")).strip()
+    referrer = ref_find(ref_code) if ref_code else None
+    if ref_code and not referrer:
+        return JSONResponse({"error": "That referral code was not found. Check it, or leave it empty."}, status_code=400)
     try:
         uid = x("INSERT INTO users(username, pw_hash, role, active, live_allowed, created) VALUES(?,?,?,?,?,?)",
                 (name, hash_secret(pw), "user", 1, 0, ist_now().isoformat()))
     except DuplicateUser:
         return JSONResponse({"error": "That username is taken."}, status_code=400)
     plan_new_user(uid)
+    if referrer:
+        try:
+            ref_attach(uid, referrer["id"])
+        except Exception as e:
+            print("referral link:", e, flush=True)
     resp = JSONResponse({"ok": True, "recovery_key": set_recovery(uid)})
     session_cookie(resp, request, uid)
     return resp
@@ -11291,6 +11308,107 @@ def plan_new_user(uid):
         print("plan new user:", e, flush=True)
 
 
+# ── referrals: everyone gets a code; a person who signs up with it is linked to the referrer for good, and each payment the admin records for that person earns the referrer REFERRAL_PCT percent ──
+REF_PCT = float(os.getenv("REFERRAL_PCT", "20"))
+REF_PCT_STAFF = float(os.getenv("REFERRAL_PCT_EMPLOYEE", "25"))   # employees earn this share instead
+REF_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def ref_is_staff(uid):
+    return bool(q("SELECT 1 FROM ref_staff WHERE user_id=?", (uid,)))
+
+
+def ref_pct_for(uid):
+    return REF_PCT_STAFF if ref_is_staff(uid) else REF_PCT
+
+
+def ref_code_for(uid):
+    r = q("SELECT code FROM ref_code WHERE user_id=?", (uid,))
+    if r:
+        return r[0]["code"]
+    for _ in range(20):
+        code = "".join(secrets.choice(REF_ALPHA) for _ in range(7))
+        try:
+            x("INSERT INTO ref_code(user_id, code) VALUES(?,?)", (uid, code))
+            return code
+        except Exception:
+            again = q("SELECT code FROM ref_code WHERE user_id=?", (uid,))
+            if again:
+                return again[0]["code"]
+    return ""
+
+
+def ref_find(code):
+    """The active person (not an admin) who owns a referral code, or None."""
+    code = re.sub(r"[^A-Za-z0-9]", "", str(code or "")).upper()[:20]
+    if not code:
+        return None
+    r = q("SELECT u.id, u.username FROM ref_code c JOIN users u ON u.id=c.user_id WHERE c.code=? AND u.role='user' AND u.active=1", (code,))
+    return r[0] if r else None
+
+
+def ref_attach(uid, referrer_id):
+    """Link a person to the one who referred them. A person has one referrer, and nobody refers themselves. Returns an error text or None."""
+    if referrer_id == uid:
+        return "A person cannot refer themselves."
+    if q("SELECT 1 FROM ref_link WHERE user_id=?", (uid,)):
+        return "This person already has a referrer."
+    x("INSERT INTO ref_link(user_id, referrer_id, ts) VALUES(?,?,?)", (uid, referrer_id, ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+    return None
+
+
+def ref_commission(pay_id, uid, month, amount):
+    """Called for every payment the admin records: if the payer was referred, the referrer earns REF_PCT percent of it."""
+    try:
+        r = q("SELECT referrer_id FROM ref_link WHERE user_id=?", (uid,))
+        pct = ref_pct_for(r[0]["referrer_id"]) if r else 0
+        if not r or pct <= 0:
+            return 0.0
+        com = round(amount * pct / 100, 2)
+        x("INSERT INTO ref_comm(id, pay_id, referrer_id, user_id, month, base, pct, amount, ts) VALUES(?,?,?,?,?,?,?,?,?)",
+          (secrets.token_hex(8), pay_id, r[0]["referrer_id"], uid, month, amount, pct, com, ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+        return com
+    except Exception as e:
+        print("referral commission:", e, flush=True)
+        return 0.0
+
+
+def ref_mask(name):
+    name = str(name or "")
+    return (name[:2] + "***") if len(name) > 2 else name[:1] + "***"
+
+
+def ref_totals(uid):
+    earned = sum(r["amount"] for r in q("SELECT amount FROM ref_comm WHERE referrer_id=?", (uid,)))
+    paid = sum(r["amount"] for r in q("SELECT amount FROM ref_payout WHERE referrer_id=?", (uid,)))
+    return round(earned, 2), round(paid, 2), round(earned - paid, 2)
+
+
+def ref_view(u):
+    """What a person sees on the Billing tab about their referrals. Names of the people they referred are partly hidden."""
+    uid = u["id"]
+    earned, paid, pending = ref_totals(uid)
+    kids = q("SELECT l.user_id, l.ts, u.username FROM ref_link l JOIN users u ON u.id=l.user_id WHERE l.referrer_id=? ORDER BY l.ts DESC", (uid,))
+    by_kid = {}
+    for c in q("SELECT user_id, amount FROM ref_comm WHERE referrer_id=?", (uid,)):
+        by_kid[c["user_id"]] = by_kid.get(c["user_id"], 0.0) + c["amount"]
+    people = []
+    for k in kids:
+        left = plan_trial({"id": k["user_id"], "role": "user"})
+        got = round(by_kid.get(k["user_id"], 0.0), 2)
+        people.append({"name": ref_mask(k["username"]), "joined": k["ts"][:10], "earned": got, "status": "paying" if got > 0 else "trial" if left is not None else "not paying yet"})
+    comms = [{"ts": c["ts"][:10], "name": ref_mask(c["username"]), "month": c["month"], "base": c["base"], "pct": c["pct"], "amount": c["amount"]}
+             for c in q("SELECT c.ts, c.month, c.base, c.pct, c.amount, u.username FROM ref_comm c LEFT JOIN users u ON u.id=c.user_id WHERE c.referrer_id=? ORDER BY c.ts DESC", (uid,))[:30]]
+    pays = [{"ts": p["ts"][:10], "amount": p["amount"], "note": p["note"]} for p in q("SELECT ts, amount, note FROM ref_payout WHERE referrer_id=? ORDER BY ts DESC", (uid,))[:20]]
+    staff = ref_is_staff(uid)
+    team = None
+    if staff:   # employees can see every payment (read-only); only the administrator records them
+        allp = [dict(p) for p in q("SELECT p.ts, p.month, p.amount, p.note, u.username FROM bill_pay p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.ts DESC")]
+        team = {"total": round(sum(p["amount"] for p in allp), 2), "count": len(allp), "payments": allp[:200]}
+    return {"staff": staff, "team": team, "pct": ref_pct_for(uid), "code": ref_code_for(uid), "signup_open": bool(ALLOW_SIGNUP), "count": len(people), "paying": sum(1 for p in people if p["status"] == "paying"),
+            "earned": earned, "paid": paid, "pending": pending, "people": people, "commissions": comms, "payouts": pays}
+
+
 def bill_month():
     return ist_now().strftime("%Y-%m")
 
@@ -11314,7 +11432,7 @@ def api_billing(request: Request):
     u = request.state.user
     if u["role"] == "admin":
         return {"admin": True}
-    return {"admin": False, **bill_user_row(u), "prices": plan_prices(), "labels": PLAN_LABELS}
+    return {"admin": False, **bill_user_row(u), "prices": plan_prices(), "labels": PLAN_LABELS, "referral": ref_view(u)}
 
 
 def _bill_admin_only(request):
@@ -11334,7 +11452,8 @@ def api_admin_billing(request: Request):
         b = bill_user_row(u)
         exp += b["monthly"] if u["active"] and b["trial_left"] is None else 0
         got += b["paid"]
-        users.append({"id": u["id"], "username": u["username"], "active": u["active"], "modules": mods, "monthly": b["monthly"], "paid": b["paid"],
+        rf = q("SELECT r.username FROM ref_link l JOIN users r ON r.id=l.referrer_id WHERE l.user_id=?", (u["id"],))
+        users.append({"id": u["id"], "username": u["username"], "active": u["active"], "modules": mods, "monthly": b["monthly"], "paid": b["paid"], "referrer": rf[0]["username"] if rf else "",
                       "balance": b["balance"] if u["active"] else 0, "status": b["status"], "last": b["payments"][0] if b["payments"] else None,
                       "trial_left": b["trial_left"], "trial_ends": b["trial_ends"]})
     month = bill_month()
@@ -11411,9 +11530,11 @@ def api_admin_bill_pay(request: Request, payload: dict = Body(...)):
         return {"error": "Month should look like 2026-12."}
     if amount <= 0 or amount > 10000000 or not q("SELECT 1 FROM users WHERE id=?", (uid,)):
         return {"error": "Enter an amount above zero."}
+    pid = secrets.token_hex(8)
     x("INSERT INTO bill_pay(id, user_id, month, amount, note, ts) VALUES(?,?,?,?,?,?)",
-      (secrets.token_hex(8), uid, month, amount, str(payload.get("note") or "")[:200], ist_now().strftime("%Y-%m-%d %H:%M:%S")))
-    return {"ok": True}
+      (pid, uid, month, amount, str(payload.get("note") or "")[:200], ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+    com = ref_commission(pid, uid, month, amount)
+    return {"ok": True, "referral_commission": com}
 
 
 @app.delete("/api/admin/billing/pay/{pid}")
@@ -11422,7 +11543,102 @@ def api_admin_bill_unpay(request: Request, pid: str):
     if denied:
         return denied
     x("DELETE FROM bill_pay WHERE id=?", (pid,))
+    x("DELETE FROM ref_comm WHERE pay_id=?", (pid,))   # a payment that is taken back takes its referral commission with it
     return {"ok": True}
+
+
+@app.get("/api/admin/referrals")
+def api_admin_referrals(request: Request):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    rows = []
+    for r in q("SELECT id, username, active FROM users WHERE role='user' ORDER BY id"):
+        n = q("SELECT COUNT(*) AS n FROM ref_link WHERE referrer_id=?", (r["id"],))[0]["n"]
+        earned, paid, pending = ref_totals(r["id"])
+        if n or earned or paid or ref_is_staff(r["id"]):
+            rows.append({"staff": ref_is_staff(r["id"]), "pct": ref_pct_for(r["id"]), "id": r["id"], "username": r["username"], "active": bool(r["active"]), "code": ref_code_for(r["id"]), "referred": n, "earned": earned, "paid": paid, "pending": pending})
+    rows.sort(key=lambda r: -r["pending"])
+    comms = [dict(c) for c in q("SELECT c.ts, c.month, c.base, c.pct, c.amount, a.username AS referrer, b.username AS person FROM ref_comm c LEFT JOIN users a ON a.id=c.referrer_id LEFT JOIN users b ON b.id=c.user_id ORDER BY c.ts DESC")[:40]]
+    pays = [dict(p) for p in q("SELECT p.id, p.ts, p.amount, p.note, a.username AS referrer FROM ref_payout p LEFT JOIN users a ON a.id=p.referrer_id ORDER BY p.ts DESC")[:40]]
+    return {"pct": REF_PCT, "pct_staff": REF_PCT_STAFF, "rows": rows, "commissions": comms, "payouts": pays,
+            "earned": round(sum(r["earned"] for r in rows), 2), "paid": round(sum(r["paid"] for r in rows), 2), "pending": round(sum(r["pending"] for r in rows), 2)}
+
+
+@app.post("/api/admin/referrals/payout")
+def api_admin_ref_payout(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+        amount = round(float(payload.get("amount")), 2)
+    except (TypeError, ValueError):
+        return {"error": "Choose a person and enter the amount."}
+    if not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
+        return {"error": "Choose a person."}
+    _, _, pending = ref_totals(uid)
+    if amount <= 0:
+        return {"error": "Enter an amount above zero."}
+    if amount > pending + 0.005:
+        return {"error": f"Only {rs_txt(pending)} is waiting to be paid to this person."}
+    x("INSERT INTO ref_payout(id, referrer_id, amount, note, ts) VALUES(?,?,?,?,?)",
+      (secrets.token_hex(8), uid, amount, str(payload.get("note") or "")[:200], ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+    return {"ok": True}
+
+
+def rs_txt(v):
+    return "₹" + format(round(v, 2), ",.2f")
+
+
+@app.delete("/api/admin/referrals/payout/{pid}")
+def api_admin_ref_unpayout(request: Request, pid: str):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    x("DELETE FROM ref_payout WHERE id=?", (pid,))
+    return {"ok": True}
+
+
+@app.post("/api/admin/referrals/staff")
+def api_admin_ref_staff(request: Request, payload: dict = Body(...)):
+    """Mark a person as an employee (higher share, and can see every payment) or take it away. Past earnings keep the share they were made at."""
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+    except (TypeError, ValueError):
+        return {"error": "Choose a person."}
+    if not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
+        return {"error": "Choose a person."}
+    x("DELETE FROM ref_staff WHERE user_id=?", (uid,))
+    if payload.get("on"):
+        x("INSERT INTO ref_staff(user_id, ts) VALUES(?,?)", (uid, ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+    return {"ok": True, "staff": bool(payload.get("on"))}
+
+
+@app.post("/api/admin/referrals/link")
+def api_admin_ref_link(request: Request, payload: dict = Body(...)):
+    """Set (or clear, with an empty referrer) who referred an existing person. It only affects payments recorded from now on."""
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        uid = int(payload.get("user_id"))
+    except (TypeError, ValueError):
+        return {"error": "Choose a person."}
+    if not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
+        return {"error": "Choose a person."}
+    who = str(payload.get("referrer") or "").strip()
+    x("DELETE FROM ref_link WHERE user_id=?", (uid,))
+    if not who:
+        return {"ok": True, "referrer": ""}
+    r = q("SELECT id, username FROM users WHERE role='user' AND active=1 AND (username=? OR id IN (SELECT user_id FROM ref_code WHERE code=?))", (who, who.upper()))
+    if not r:
+        return {"error": "No active person has that username or referral code."}
+    bad = ref_attach(uid, r[0]["id"])
+    return {"error": bad} if bad else {"ok": True, "referrer": r[0]["username"]}
 
 
 # ── Money flow: where buying and selling pressure is building, from what the other tabs already collect ──
@@ -14551,8 +14767,9 @@ def api_admin_delete(request: Request, uid: int):
         return {"error": "User not found."}
     if rows[0]["role"] == "admin" and rows[0]["active"] and active_admins() <= 1:
         return {"error": "There must be at least one active admin."}
-    for t in ("sessions", "creds", "alerts"):
+    for t in ("sessions", "creds", "alerts", "ref_code", "ref_link", "ref_staff"):
         x(f"DELETE FROM {t} WHERE user_id=?", (uid,))
+    x("DELETE FROM ref_link WHERE referrer_id=?", (uid,))   # their referrals stop earning for a person who is gone
     x("DELETE FROM users WHERE id=?", (uid,))
     for k in [k for k in ACCOUNTS if k[0] == uid]:
         ACCOUNTS.pop(k, None)
@@ -14613,6 +14830,7 @@ AUTH_BODIES = {
 <label>Username<input id="u" autocomplete="username" required autofocus></label>
 <label>Password (at least 10 characters)<input id="p" type="password" autocomplete="new-password" minlength="10" required></label>
 <!--CODE-->
+<label>Referral code (optional)<input id="rc" autocomplete="off" maxlength="20"></label>
 <button id="go">Create account</button><div id="msg" role="alert"></div>
 <div class="alt"><a href="/login">I already have an account</a></div></form>
 <div class="box" id="done" hidden><h1>Save your recovery key</h1>
@@ -14640,8 +14858,9 @@ f.onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="";
  try{const [ok,d]=await post("/api/login",{username:u.value,password:p.value,admin:true});if(ok)location.href="/?m=admin";else msg.textContent=d.error||"Could not sign in."}
  catch(x){msg.textContent="Cannot reach the server."}finally{go.disabled=false}};""",
  "signup": """const post=async(u,b)=>{const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});return [r.ok,await r.json()]};
+{const q=new URLSearchParams(location.search).get("ref");if(q)rc.value=q.replace(/[^A-Za-z0-9]/g,"").toUpperCase().slice(0,20)}
 f.onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="";
- try{const c=document.getElementById("c");const [ok,d]=await post("/api/signup",{username:u.value,password:p.value,code:c?c.value:""});
+ try{const c=document.getElementById("c");const [ok,d]=await post("/api/signup",{username:u.value,password:p.value,code:c?c.value:"",ref:rc.value});
   if(ok){f.hidden=true;key.textContent=d.recovery_key;done.hidden=false}else msg.textContent=d.error||"Could not sign up."}
  catch(x){msg.textContent="Cannot reach the server."}finally{go.disabled=false}};
 cont.onclick=()=>{location.href="/"};""",
@@ -15407,6 +15626,15 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <h3 style="margin:14px 0 6px">Payments</h3>
  <div class="wrap"><table id="blPays"></table></div>
  <div class="sub" style="margin-top:8px">Payments are recorded here by the administrator after you pay. To add or remove a view, ask the administrator.</div>
+ <div class="card" style="margin-top:14px" id="rfCard"><h3>Refer and earn <span class="sub" id="rfRate"></span></h3>
+  <div class="sub" id="rfNote"></div>
+  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0"><label>Your code <input id="rfCode" size="10" readonly></label><label>Your link <input id="rfLink" size="38" readonly></label><button class="btn" id="rfCopy">Copy link</button><span class="sub" id="rfMsg"></span></div>
+  <div class="hkpi" id="rfKpi"></div>
+  <div id="rfTeam" hidden><h4 style="margin:12px 0 4px">All payments <span class="sub" id="rfTeamSum"></span></h4><div class="wrap"><table id="rfTeamT"></table></div></div>
+  <div class="wrap"><table id="rfPeople"></table></div>
+  <h4 style="margin:12px 0 4px">Your earnings</h4><div class="wrap"><table id="rfComms"></table></div>
+  <h4 style="margin:12px 0 4px">Paid out to you</h4><div class="wrap"><table id="rfPaid"></table></div>
+  <div class="sub" style="margin-top:6px">You earn the percentage above of every payment the administrator records for a person who signed up with your code, for as long as they keep paying. Payouts are made by the administrator and recorded here. Names of the people you refer are partly hidden.</div></div>
 </section>
 <section id="view-abilling" hidden>
  <div class="hkpi" id="abKpi"></div>
@@ -15421,6 +15649,14 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <div class="sub" id="abMsg"></div></div>
  <h3 style="margin:14px 0 6px">Recent payments</h3>
  <div class="wrap"><table id="abPays"></table></div>
+ <div class="card" style="margin-top:14px"><h3>Referrals <span class="sub" id="arRate"></span></h3>
+  <div class="hkpi" id="arKpi"></div>
+  <div class="wrap"><table id="arTable"></table></div>
+  <div class="sub" id="arMsg"></div>
+  <h4 style="margin:12px 0 4px">Link a person to who referred them</h4>
+  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:flex-end"><label>Person <select id="arUser"></select></label> <button class="btn" id="arStaff">Make employee</button><label>Referrer (username or code, empty to clear) <input id="arWho" size="16"></label><button class="btn" id="arLink">Save</button><span class="sub">Applies to payments recorded from now on.</span></div>
+  <h4 style="margin:12px 0 4px">Recent earnings</h4><div class="wrap"><table id="arComms"></table></div>
+  <h4 style="margin:12px 0 4px">Recent payouts</h4><div class="wrap"><table id="arPaid"></table></div></div>
 </section>
 <section id="view-account" hidden>
  <div class="card"><h3>Your account</h3><div class="sub" id="acctInfo"></div></div>
@@ -16015,9 +16251,27 @@ async function billLoad(){try{if(me&&me.user.role==="admin")return abLoad();cons
  $("blNote").textContent=(d.trial_left!=null?`Free trial: every view is open until ${d.trial_ends} (${d.trial_left+1} day${d.trial_left?"s":""} including today). After that only the views below stay open. `:"")+(d.lines.length?(d.trial_left!=null?"Your plan after the trial, per month:":"The views on your account and what each costs per month."):"No paid views are chosen for you yet. Ask the administrator to set up your plan before the trial ends.");
  $("blLines").innerHTML=d.lines.length?`<thead><tr><th>View</th><th>Per month</th></tr></thead><tbody>`+d.lines.map(l=>`<tr><td>${esc(l.name)}</td><td>${l.included?"Included with Swing":rs(l.price)}</td></tr>`).join("")+`<tr><td><b>Total per month</b></td><td><b>${rs(d.monthly)}</b></td></tr></tbody>`:"";
  $("blKpi").innerHTML=`<div><span class="l">${d.trial_left!=null?"Per month after the trial":"Monthly total"}</span><span class="v">${rs(d.monthly)}</span></div><div><span class="l">Paid for ${esc(d.month)}</span><span class="v ${d.paid?"pnlup":""}">${rs(d.paid)}</span></div><div><span class="l">Balance</span><span class="v ${d.balance?"pnldn":""}">${rs(d.balance)}</span><span class="s">${stTxt[d.status]}</span></div>`;
+ rfPaint(d.referral);
  $("blPays").innerHTML=d.payments.length?`<thead><tr><th>Date</th><th>For month</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+d.payments.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":"";
  }catch(e){}}
-async function abLoad(){try{const d=await (await api("/api/admin/billing")).json();if(d.error)return;
+function rfPaint(r){if(!r)return;const link=location.origin+"/signup?ref="+r.code;
+ $("rfRate").textContent=r.pct+"% of every payment"+(r.staff?" (employee)":"");
+ $("rfTeam").hidden=!r.team;if(r.team){$("rfTeamSum").textContent=r.team.count+" payments, "+rs(r.team.total)+" in total";$("rfTeamT").innerHTML=r.team.payments.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+r.team.payments.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.username||"")}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":""}
+ $("rfCode").value=r.code;$("rfLink").value=link;
+ $("rfNote").textContent=r.signup_open?"Share your link. When someone signs up with it and pays for their plan, you earn "+r.pct+"% of each monthly payment.":"Sign-up is closed on this server at the moment, so new people cannot join with your code until the administrator opens it.";
+ $("rfKpi").innerHTML=`<div><span class="l">People referred</span><span class="v">${r.count}</span><span class="s">${r.paying} paying</span></div><div><span class="l">Earned</span><span class="v pnlup">${rs(r.earned)}</span></div><div><span class="l">Paid to you</span><span class="v">${rs(r.paid)}</span></div><div><span class="l">Waiting to be paid</span><span class="v ${r.pending?"pnlup":""}">${rs(r.pending)}</span></div>`;
+ $("rfPeople").innerHTML=r.people.length?`<thead><tr><th>Person</th><th>Joined</th><th>Status</th><th>You earned</th></tr></thead><tbody>`+r.people.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.joined)}</td><td>${esc(p.status)}</td><td>${rs(p.earned)}</td></tr>`).join("")+"</tbody>":"";
+ $("rfComms").innerHTML=r.commissions.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Their payment</th><th>Your share</th></tr></thead><tbody>`+r.commissions.map(c=>`<tr><td>${esc(c.ts)}</td><td>${esc(c.name)}</td><td>${esc(c.month)}</td><td>${rs(c.base)}</td><td>${rs(c.amount)} <span class="sub">(${c.pct}%)</span></td></tr>`).join("")+"</tbody>":"";
+ $("rfPaid").innerHTML=r.payouts.length?`<thead><tr><th>Date</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+r.payouts.map(p=>`<tr><td>${esc(p.ts)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":""}
+document.getElementById("rfCopy").onclick=async()=>{const v=$("rfLink").value;try{await navigator.clipboard.writeText(v);$("rfMsg").textContent="Copied."}catch(e){$("rfLink").select();$("rfMsg").textContent="Press copy on your keyboard."}};
+async function arLoad(){try{const d=await (await api("/api/admin/referrals")).json();if(d.error)return;
+ $("arRate").textContent=d.pct+"% of every payment (employees get "+d.pct_staff+"%; set REFERRAL_PCT and REFERRAL_PCT_EMPLOYEE on the server to change them)";
+ $("arKpi").innerHTML=`<div><span class="l">Earned by referrers</span><span class="v">${rs(d.earned)}</span></div><div><span class="l">Paid out</span><span class="v pnlup">${rs(d.paid)}</span></div><div><span class="l">Waiting to be paid</span><span class="v ${d.pending?"pnldn":""}">${rs(d.pending)}</span></div>`;
+ $("arTable").innerHTML=d.rows.length?`<thead><tr><th>Referrer</th><th>Share</th><th>Code</th><th>Referred</th><th>Earned</th><th>Paid</th><th>Waiting</th><th>Pay out</th></tr></thead><tbody>`+d.rows.map(r=>`<tr><td><b>${esc(r.username)}</b>${r.active?"":' <span class="sub">(off)</span>'}${r.staff?' <span class="sub">employee</span>':""}</td><td>${r.pct}%</td><td>${esc(r.code)}</td><td>${r.referred}</td><td>${rs(r.earned)}</td><td>${rs(r.paid)}</td><td class="${r.pending?"pnldn":""}">${rs(r.pending)}</td><td style="white-space:nowrap"><input data-po="${r.id}" size="7" inputmode="decimal" value="${r.pending||""}"> <button class="mini" data-pset="${r.id}">Record payout</button> <button class="mini" data-pstaff="${r.id}" data-on="${r.staff?0:1}">${r.staff?"Remove employee":"Make employee"}</button></td></tr>`).join("")+"</tbody>":"";
+ const u=$("arUser"),cur=u.value;if(!u.options.length||cur===""){const b=await (await api("/api/admin/billing")).json();u.innerHTML=(b.users||[]).map(x=>`<option value="${x.id}">${esc(x.username)}${x.referrer?" (referred by "+esc(x.referrer)+")":""}</option>`).join("")}
+ $("arComms").innerHTML=d.commissions.length?`<thead><tr><th>Date</th><th>Referrer</th><th>Person</th><th>For month</th><th>Their payment</th><th>Share</th></tr></thead><tbody>`+d.commissions.map(c=>`<tr><td>${esc(c.ts.slice(0,10))}</td><td>${esc(c.referrer||"")}</td><td>${esc(c.person||"")}</td><td>${esc(c.month)}</td><td>${rs(c.base)}</td><td>${rs(c.amount)} <span class="sub">(${c.pct}%)</span></td></tr>`).join("")+"</tbody>":"";
+ $("arPaid").innerHTML=d.payouts.length?`<thead><tr><th>Date</th><th>Referrer</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>`+d.payouts.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.referrer||"")}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td><td><button class="mini" data-prm="${esc(p.id)}">Remove</button></td></tr>`).join("")+"</tbody>":""}catch(e){}}
+async function abLoad(){try{arLoad();const d=await (await api("/api/admin/billing")).json();if(d.error)return;
  $("abKpi").innerHTML=`<div><span class="l">Expected, ${esc(d.month)}</span><span class="v">${rs(d.expected)}</span></div><div><span class="l">Collected</span><span class="v pnlup">${rs(d.collected)}</span></div><div><span class="l">Outstanding</span><span class="v ${d.outstanding?"pnldn":""}">${rs(d.outstanding)}</span></div>`;
  if(!$("abPrices").contains(document.activeElement))$("abPrices").innerHTML=Object.keys(d.prices).map(k=>`<label>${esc(d.labels[k])}<input data-pk="${k}" size="7" inputmode="numeric" value="${d.prices[k]}"></label>`).join("")+`<button class="btn go" id="abPSave">Save prices</button>`;
  $("abMonth").textContent="for "+d.month;
@@ -16030,7 +16284,12 @@ document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
  if(b.id==="abPSave"){const o={};document.querySelectorAll("#abPrices [data-pk]").forEach(i=>o[i.dataset.pk]=i.value);const r=await send("POST","/api/admin/billing/prices",o);$("abPMsg").textContent=r.error||"Saved.";abLoad()}
  else if(b.id==="abPay"){const r=await send("POST","/api/admin/billing/pay",{user_id:$("abUser").value,amount:$("abAmt").value,month:$("abMon").value,note:$("abNote").value});$("abMsg").textContent=r.error||"Recorded.";if(!r.error){$("abAmt").value="";$("abNote").value="";abLoad()}}
  else if(b.dataset.tset){const i=document.querySelector(`#abTable [data-td="${b.dataset.tset}"]`);const r=await send("POST","/api/admin/billing/trial",{user_id:b.dataset.tset,days:i.value});if(r.error)alert(r.error);abLoad()}
- else if(b.dataset.pd){if(confirm("Remove this payment?")){await api("/api/admin/billing/pay/"+encodeURIComponent(b.dataset.pd),{method:"DELETE"});abLoad()}}};
+ else if(b.dataset.pd){if(confirm("Remove this payment? Any referral commission on it is removed too.")){await api("/api/admin/billing/pay/"+encodeURIComponent(b.dataset.pd),{method:"DELETE"});abLoad()}}
+ else if(b.dataset.pset){const i=document.querySelector(`#arTable [data-po="${b.dataset.pset}"]`);const r=await send("POST","/api/admin/referrals/payout",{user_id:b.dataset.pset,amount:i.value});$("arMsg").textContent=r.error||"Payout recorded.";arLoad()}
+ else if(b.dataset.pstaff){const r=await send("POST","/api/admin/referrals/staff",{user_id:b.dataset.pstaff,on:b.dataset.on==="1"});$("arMsg").textContent=r.error||"Saved.";arLoad()}
+ else if(b.id==="arStaff"){const r=await send("POST","/api/admin/referrals/staff",{user_id:$("arUser").value,on:true});$("arMsg").textContent=r.error||"Marked as employee.";arLoad()}
+ else if(b.dataset.prm){if(confirm("Remove this payout record?")){await api("/api/admin/referrals/payout/"+encodeURIComponent(b.dataset.prm),{method:"DELETE"});arLoad()}}
+ else if(b.id==="arLink"){const r=await send("POST","/api/admin/referrals/link",{user_id:$("arUser").value,referrer:$("arWho").value});$("arMsg").textContent=r.error||(r.referrer?"Linked to "+r.referrer+".":"Referrer cleared.");if(!r.error){$("arWho").value="";$("arUser").innerHTML="";abLoad()}}};
 document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(!b.dataset.bu)return;const mods=[...document.querySelectorAll(`#abTable [data-bu="${b.dataset.bu}"]`)].filter(i=>i.checked).map(i=>i.dataset.bm);
  if(!mods.includes("autopilot")&&b.dataset.bm==="autopilot"&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){b.checked=true;return}
  const r=await send("POST","/api/admin/billing/modules",{user_id:b.dataset.bu,modules:mods});if(r.error)alert(r.error);abLoad()};

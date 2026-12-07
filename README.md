@@ -449,3 +449,13 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Replay "Starting with ₹ … → ₹ …": every trade used the whole account, so a run of stop-outs compounded into a huge fall even when the trade list looked profitable. Each trade is now sized by risk: a new "Risk per trade (%)" box (default 2) buys only as much option as loses that share of the funds if the stop is hit (never more than the account share it had before). The charge box works as before.
 - The NIFTY pivot backtest now respects the entry cut-off time (entries after it, up to the square-off, were being taken).
 - The Backtest tab's own money sizing (risk per trade from the funds) was checked and is unchanged.
+
+## Referrals (build 2026-12-06l)
+- Every person gets a referral code and a sign-up link (Billing tab, "Refer and earn"). The sign-up page also has an optional "Referral code" box, filled in automatically from `?ref=CODE`. A wrong code is rejected; a person has one referrer, and nobody can refer themselves.
+- Each payment the administrator records for a referred person earns the referrer 20% (set `REFERRAL_PCT` on the server to change it; the percentage in force is kept on each earning). Removing the payment removes its commission. This repeats for every monthly payment.
+- Payouts are manual, like payments: the administrator records what was paid on the Admin Billing tab (cannot exceed what is waiting). The user sees people referred (names partly hidden), earned, paid and waiting amounts, with history.
+- Admin Billing tab: new Referrals card (per referrer totals, record payout, link or clear a person's referrer, recent earnings and payouts); the people table shows who referred whom. Deleting a person stops their referral links.
+
+## Employees (build 2026-12-06m)
+- Admin Billing, Referrals card: "Make employee" on a person (or from the referrers table). Employees earn 25% of each payment from people they referred (`REFERRAL_PCT_EMPLOYEE`, default 25) instead of 20%. Earnings already made keep the share they were made at.
+- Employees keep an ordinary account and see an extra "All payments" list on their Billing tab (read-only, every person's payments). They cannot record payments or payouts, or see other admin screens; the administrator records both.
