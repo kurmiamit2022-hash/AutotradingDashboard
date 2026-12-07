@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07g"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2497,6 +2497,9 @@ ALERT_DDL = [
     "CREATE TABLE IF NOT EXISTS bill_price(module TEXT PRIMARY KEY, price REAL NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS ref_code(user_id INTEGER PRIMARY KEY, code TEXT NOT NULL)",
     "CREATE UNIQUE INDEX IF NOT EXISTS ref_code_code ON ref_code(code)",
+    "CREATE TABLE IF NOT EXISTS user_email(user_id INTEGER PRIMARY KEY, email TEXT NOT NULL, norm TEXT NOT NULL, ts TEXT NOT NULL DEFAULT '')",
+    "CREATE UNIQUE INDEX IF NOT EXISTS user_email_norm ON user_email(norm)",
+    "CREATE TABLE IF NOT EXISTS signup_otp(norm TEXT PRIMARY KEY, email TEXT NOT NULL, salt TEXT NOT NULL, code_hash TEXT NOT NULL, payload TEXT NOT NULL, expires REAL NOT NULL, tries INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS ref_staff(user_id INTEGER PRIMARY KEY, ts TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS ref_link(user_id INTEGER PRIMARY KEY, referrer_id INTEGER NOT NULL, ts TEXT NOT NULL DEFAULT '')",
     "CREATE TABLE IF NOT EXISTS ref_comm(id TEXT PRIMARY KEY, pay_id TEXT NOT NULL, referrer_id INTEGER NOT NULL, user_id INTEGER NOT NULL, month TEXT NOT NULL, base REAL NOT NULL, pct REAL NOT NULL, amount REAL NOT NULL, ts TEXT NOT NULL DEFAULT '')",
@@ -7541,7 +7544,7 @@ class SmartGZip(GZipMiddleware):
 app.add_middleware(SmartGZip, minimum_size=1000, compresslevel=5)
 
 
-PUBLIC_PATHS = {"/login", "/api/login", "/signup", "/api/signup", "/forgot", "/api/forgot", "/admin"}
+PUBLIC_PATHS = {"/login", "/api/login", "/signup", "/api/signup", "/api/signup/verify", "/forgot", "/api/forgot", "/api/forgot/email", "/api/forgot/email/verify", "/admin"}
 
 
 # ── Signal history and win rates ──
@@ -8979,6 +8982,74 @@ def forgot_page(request: Request):
     return auth_page("forgot")
 
 
+# ── email check at sign-up: when SMTP_HOST is set, a new person must confirm a 6 digit code sent to their email before the account exists. Accounts made earlier are left as they are. ──
+SMTP_HOST = os.getenv("SMTP_HOST", "")
+EMAIL_ON = bool(SMTP_HOST) and os.getenv("EMAIL_VERIFY", "1") == "1"
+EMAIL_LOG = {}
+
+
+def email_norm(addr):
+    addr = str(addr or "").strip().lower()
+    if not re.fullmatch(r"[a-z0-9._%+\-]{1,64}@[a-z0-9.\-]{1,190}\.[a-z]{2,24}", addr):
+        return ""
+    local, dom = addr.split("@")
+    local = local.split("+")[0]
+    if dom in ("gmail.com", "googlemail.com"):
+        local, dom = local.replace(".", ""), "gmail.com"
+    return f"{local}@{dom}" if local else ""
+
+
+def user_email_of(uid):
+    r = q("SELECT email FROM user_email WHERE user_id=?", (uid,))
+    return r[0]["email"] if r else ""
+
+
+def email_mask(addr):
+    local, dom = addr.split("@")
+    return local[:2] + "***@" + dom
+
+
+def send_mail(to, subject, body):
+    import smtplib
+    from email.message import EmailMessage
+    msg = EmailMessage()
+    msg["From"] = os.getenv("SMTP_FROM") or os.getenv("SMTP_USER") or "no-reply@localhost"
+    msg["To"] = to
+    msg["Subject"] = subject
+    msg.set_content(body)
+    port = int(os.getenv("SMTP_PORT", "587"))
+    cls = smtplib.SMTP_SSL if port == 465 else smtplib.SMTP
+    with cls(SMTP_HOST, port, timeout=15) as sm:
+        if port != 465:
+            sm.starttls()
+        if os.getenv("SMTP_USER"):
+            sm.login(os.getenv("SMTP_USER"), os.getenv("SMTP_PASS", ""))
+        sm.send_message(msg)
+
+
+def signup_create(request, name, pw_hash, referrer_id, email=None):
+    """Make the account (and link the referrer, store the verified email) and sign the person in."""
+    try:
+        uid = x("INSERT INTO users(username, pw_hash, role, active, live_allowed, created) VALUES(?,?,?,?,?,?)",
+                (name, pw_hash, "user", 1, 0, ist_now().isoformat()))
+    except DuplicateUser:
+        return JSONResponse({"error": "That username is taken."}, status_code=400)
+    plan_new_user(uid)
+    if email:
+        try:
+            x("INSERT INTO user_email(user_id, email, norm, ts) VALUES(?,?,?,?)", (uid, email, email_norm(email), ist_now().strftime("%Y-%m-%d %H:%M:%S")))
+        except Exception as e:
+            print("email save:", e, flush=True)
+    if referrer_id:
+        try:
+            ref_attach(uid, referrer_id)
+        except Exception as e:
+            print("referral link:", e, flush=True)
+    resp = JSONResponse({"ok": True, "recovery_key": set_recovery(uid)})
+    session_cookie(resp, request, uid)
+    return resp
+
+
 @app.post("/api/signup")
 def api_signup(request: Request, payload: dict = Body(...)):
     if not ALLOW_SIGNUP:
@@ -9004,20 +9075,53 @@ def api_signup(request: Request, payload: dict = Body(...)):
     referrer = ref_find(ref_code) if ref_code else None
     if ref_code and not referrer:
         return JSONResponse({"error": "That referral code was not found. Check it, or leave it empty."}, status_code=400)
+    if not EMAIL_ON:
+        return signup_create(request, name, hash_secret(pw), referrer["id"] if referrer else None)
+    email = str(payload.get("email", "")).strip()
+    norm = email_norm(email)
+    if not norm:
+        return JSONResponse({"error": "Enter a valid email address."}, status_code=400)
+    if q("SELECT 1 FROM user_email WHERE norm=?", (norm,)):
+        return JSONResponse({"error": "That email address is already used by an account."}, status_code=400)
+    sent = [t for t in EMAIL_LOG.get(norm, []) if now - t < 3600]
+    if len(sent) >= 3:
+        return JSONResponse({"error": "Too many codes were sent to this email. Try again in an hour."}, status_code=429)
+    code = f"{secrets.randbelow(1000000):06d}"
+    salt = secrets.token_hex(8)
     try:
-        uid = x("INSERT INTO users(username, pw_hash, role, active, live_allowed, created) VALUES(?,?,?,?,?,?)",
-                (name, hash_secret(pw), "user", 1, 0, ist_now().isoformat()))
-    except DuplicateUser:
-        return JSONResponse({"error": "That username is taken."}, status_code=400)
-    plan_new_user(uid)
-    if referrer:
-        try:
-            ref_attach(uid, referrer["id"])
-        except Exception as e:
-            print("referral link:", e, flush=True)
-    resp = JSONResponse({"ok": True, "recovery_key": set_recovery(uid)})
-    session_cookie(resp, request, uid)
-    return resp
+        send_mail(email, f"Your {BRAND} sign-up code", f"Your sign-up code is {code}\n\nIt works for 15 minutes. If you did not ask for it, ignore this email.")
+    except Exception as e:
+        print("email send failed:", e, flush=True)
+        return JSONResponse({"error": "Could not send the email right now. Check the address or try again later."}, status_code=502)
+    EMAIL_LOG[norm] = sent + [now]
+    x("DELETE FROM signup_otp WHERE norm=?", (norm,))
+    x("INSERT INTO signup_otp(norm, email, salt, code_hash, payload, expires, tries) VALUES(?,?,?,?,?,?,0)",
+      (norm, email, salt, hashlib.sha256((salt + code).encode()).hexdigest(),
+       json.dumps({"u": name, "h": hash_secret(pw), "r": referrer["id"] if referrer else None}), now + 900))
+    return {"verify": True, "email": email_mask(email)}
+
+
+@app.post("/api/signup/verify")
+def api_signup_verify(request: Request, payload: dict = Body(...)):
+    if not ALLOW_SIGNUP or not EMAIL_ON:
+        return JSONResponse({"error": "Sign-up is closed."}, status_code=403)
+    norm = email_norm(payload.get("email"))
+    row = q("SELECT * FROM signup_otp WHERE norm=?", (norm,)) if norm else []
+    if not row or row[0]["expires"] < time.time():
+        return JSONResponse({"error": "The code has expired. Go back and ask for a new one."}, status_code=400)
+    row = row[0]
+    if row["tries"] >= 5:
+        x("DELETE FROM signup_otp WHERE norm=?", (norm,))
+        return JSONResponse({"error": "Too many wrong codes. Go back and ask for a new one."}, status_code=400)
+    given = re.sub(r"\D", "", str(payload.get("otp", "")))
+    if not hmac.compare_digest(hashlib.sha256((row["salt"] + given).encode()).hexdigest(), row["code_hash"]):
+        x("UPDATE signup_otp SET tries=tries+1 WHERE norm=?", (norm,))
+        return JSONResponse({"error": "That code is not right."}, status_code=400)
+    d = json.loads(row["payload"])
+    x("DELETE FROM signup_otp WHERE norm=?", (norm,))
+    if q("SELECT 1 FROM user_email WHERE norm=?", (norm,)):
+        return JSONResponse({"error": "That email address is already used by an account."}, status_code=400)
+    return signup_create(request, d["u"], d["h"], d["r"], row["email"])
 
 
 @app.post("/api/forgot")
@@ -9050,6 +9154,76 @@ def api_forgot(request: Request, payload: dict = Body(...)):
     PIN_STATE.pop(uid, None)
     DEFAULT_PW_USERS.discard(uid)
     return {"ok": True, "recovery_key": set_recovery(uid)}  # a recovery key works once; here is the next one
+
+
+RESET_LOG = {}
+
+
+@app.post("/api/forgot/email")
+def api_forgot_email(request: Request, payload: dict = Body(...)):
+    """Send a reset code to the email a person signed up with. The answer is the same whether or not the address belongs to an account."""
+    if not EMAIL_ON:
+        return JSONResponse({"error": "Reset by email is not switched on. Use your recovery key or ask the admin."}, status_code=400)
+    email = str(payload.get("email", "")).strip()
+    norm = email_norm(email)
+    if not norm:
+        return JSONResponse({"error": "Enter a valid email address."}, status_code=400)
+    now = time.time()
+    ip = client_ip(request)
+    recent = [t for t in RESET_LOG.get(ip, []) if now - t < 3600]
+    if len(recent) >= 5:
+        return JSONResponse({"error": "Too many requests from this address. Try again later."}, status_code=429)
+    RESET_LOG[ip] = recent + [now]
+    sent = [t for t in EMAIL_LOG.get("pw:" + norm, []) if now - t < 3600]
+    out = {"ok": True, "email": email_mask(email)}
+    if len(sent) >= 3:
+        return out
+    rows = q("SELECT u.id, u.username FROM user_email e JOIN users u ON u.id=e.user_id WHERE e.norm=? AND u.active=1 AND u.role='user'", (norm,))
+    if not rows:
+        return out
+    code = f"{secrets.randbelow(1000000):06d}"
+    salt = secrets.token_hex(8)
+    try:
+        send_mail(email, f"Your {BRAND} password reset code", f"Your password reset code is {code}\n\nIt works for 15 minutes. If you did not ask for it, ignore this email: your password has not changed.")
+    except Exception as e:
+        print("reset email failed:", e, flush=True)
+        return out
+    EMAIL_LOG["pw:" + norm] = sent + [now]
+    x("DELETE FROM signup_otp WHERE norm=?", ("pw:" + norm,))
+    x("INSERT INTO signup_otp(norm, email, salt, code_hash, payload, expires, tries) VALUES(?,?,?,?,?,?,0)",
+      ("pw:" + norm, email, salt, hashlib.sha256((salt + code).encode()).hexdigest(), json.dumps({"uid": rows[0]["id"], "u": rows[0]["username"]}), now + 900))
+    return out
+
+
+@app.post("/api/forgot/email/verify")
+def api_forgot_email_verify(request: Request, payload: dict = Body(...)):
+    if not EMAIL_ON:
+        return JSONResponse({"error": "Reset by email is not switched on."}, status_code=400)
+    norm = email_norm(payload.get("email"))
+    key = "pw:" + norm
+    row = q("SELECT * FROM signup_otp WHERE norm=?", (key,)) if norm else []
+    if not row or row[0]["expires"] < time.time():
+        return JSONResponse({"error": "The code is wrong or has expired. Go back and ask for a new one."}, status_code=400)
+    row = row[0]
+    if row["tries"] >= 5:
+        x("DELETE FROM signup_otp WHERE norm=?", (key,))
+        return JSONResponse({"error": "Too many wrong codes. Go back and ask for a new one."}, status_code=400)
+    given = re.sub(r"\D", "", str(payload.get("otp", "")))
+    if not hmac.compare_digest(hashlib.sha256((row["salt"] + given).encode()).hexdigest(), row["code_hash"]):
+        x("UPDATE signup_otp SET tries=tries+1 WHERE norm=?", (key,))
+        return JSONResponse({"error": "The code is wrong or has expired. Go back and ask for a new one."}, status_code=400)
+    d = json.loads(row["payload"])
+    pw = str(payload.get("password", ""))
+    bad = valid_new_password(d["u"], pw)
+    if bad:
+        return JSONResponse({"error": bad}, status_code=400)   # the code stays valid so the person can pick a better password
+    x("DELETE FROM signup_otp WHERE norm=?", (key,))
+    uid = d["uid"]
+    x("UPDATE users SET pw_hash=? WHERE id=?", (hash_secret(pw), uid))
+    x("DELETE FROM sessions WHERE user_id=?", (uid,))
+    PIN_STATE.pop(uid, None)
+    DEFAULT_PW_USERS.discard(uid)
+    return {"ok": True}
 
 
 @app.get("/api/signals")
@@ -11458,7 +11632,7 @@ def api_admin_billing(request: Request):
         exp += b["monthly"] if u["active"] and b["trial_left"] is None else 0
         got += b["paid"]
         rf = q("SELECT r.username FROM ref_link l JOIN users r ON r.id=l.referrer_id WHERE l.user_id=?", (u["id"],))
-        users.append({"id": u["id"], "username": u["username"], "active": u["active"], "modules": mods, "monthly": b["monthly"], "paid": b["paid"], "referrer": rf[0]["username"] if rf else "",
+        users.append({"id": u["id"], "username": u["username"], "active": u["active"], "modules": mods, "monthly": b["monthly"], "paid": b["paid"], "referrer": rf[0]["username"] if rf else "", "email": user_email_of(u["id"]),
                       "balance": b["balance"] if u["active"] else 0, "status": b["status"], "last": b["payments"][0] if b["payments"] else None,
                       "trial_left": b["trial_left"], "trial_ends": b["trial_ends"]})
     month = bill_month()
@@ -11702,17 +11876,18 @@ def api_admin_ref_csv(request: Request, month: str = ""):
     month = slip_month(month)
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["month", "referrer", "employee", "row", "date", "person", "for_month", "their_payment", "rate_pct", "amount", "note", "opening", "earned", "paid", "balance_due"])
+    w.writerow(["month", "referrer", "referrer_email", "employee", "row", "date", "person", "for_month", "their_payment", "rate_pct", "amount", "note", "opening", "earned", "paid", "balance_due"])
     for r in q("SELECT id, username FROM users WHERE role='user' ORDER BY id"):
         d = slip_data(r["id"], month, mask=False)
         if not (d["items"] or d["payouts"] or d["opening"]):
             continue
         st = "yes" if d["staff"] else "no"
+        mail = user_email_of(r["id"])
         for i in d["items"]:
-            w.writerow([month, d["name"], st, "earning", i["date"], i["person"], i["for_month"], i["payment"], i["pct"], i["share"], "", "", "", "", ""])
+            w.writerow([month, d["name"], mail, st, "earning", i["date"], i["person"], i["for_month"], i["payment"], i["pct"], i["share"], "", "", "", "", ""])
         for p in d["payouts"]:
-            w.writerow([month, d["name"], st, "payout", p["date"], "", "", "", "", p["amount"], p["note"], "", "", "", ""])
-        w.writerow([month, d["name"], st, "summary", "", "", "", "", "", "", "", d["opening"], d["earned"], d["paid"], d["closing"]])
+            w.writerow([month, d["name"], mail, st, "payout", p["date"], "", "", "", "", p["amount"], p["note"], "", "", "", ""])
+        w.writerow([month, d["name"], mail, st, "summary", "", "", "", "", "", "", "", d["opening"], d["earned"], d["paid"], d["closing"]])
     return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=referral_payslips_{month}.csv"})
 
 
@@ -14792,7 +14967,7 @@ def api_admin_users(request: Request):
     for r in q("SELECT * FROM users ORDER BY id"):
         r["csrf"] = None
         u = build_user(r)
-        out.append({**public_user(u), "created": r["created"]})
+        out.append({**public_user(u), "created": r["created"], "email": user_email_of(r["id"])})
     return {"users": out}
 
 
@@ -14883,7 +15058,7 @@ def api_admin_delete(request: Request, uid: int):
         return {"error": "User not found."}
     if rows[0]["role"] == "admin" and rows[0]["active"] and active_admins() <= 1:
         return {"error": "There must be at least one active admin."}
-    for t in ("sessions", "creds", "alerts", "ref_code", "ref_link", "ref_staff"):
+    for t in ("sessions", "creds", "alerts", "ref_code", "ref_link", "ref_staff", "user_email"):
         x(f"DELETE FROM {t} WHERE user_id=?", (uid,))
     x("DELETE FROM ref_link WHERE referrer_id=?", (uid,))   # their referrals stop earning for a person who is gone
     x("DELETE FROM users WHERE id=?", (uid,))
@@ -14945,7 +15120,7 @@ AUTH_BODIES = {
  "signup": """<form id="f"><h1>Create your account</h1><p>You start in paper mode. Live trading is switched on later by an admin.</p>
 <label>Username<input id="u" autocomplete="username" required autofocus></label>
 <label>Password (at least 10 characters)<input id="p" type="password" autocomplete="new-password" minlength="10" required></label>
-<!--CODE-->
+<!--CODE--><!--EMAIL-->
 <label>Referral coupon code (optional)<input id="rc" autocomplete="off" maxlength="20"></label>
 <button id="go">Create account</button><div id="msg" role="alert"></div>
 <div class="alt"><a href="/login">I already have an account</a></div></form>
@@ -14958,7 +15133,7 @@ AUTH_BODIES = {
 <label>Recovery key<input id="k" autocomplete="off" placeholder="XXXX-XXXX-XXXX-XXXX" required></label>
 <label>New password (at least 10 characters)<input id="p" type="password" autocomplete="new-password" minlength="10" required></label>
 <button id="go">Reset password</button><div id="msg" role="alert"></div>
-<div class="alt"><a href="/login">Back to sign in</a></div></form>
+<div class="alt"><a href="/login">Back to sign in</a></div></form><!--EMAILRESET-->
 <div class="box" id="done" hidden><h1>Password changed</h1>
 <p>Your old recovery key has been used up. Here is your new one. It is shown once.</p>
 <div class="key" id="key"></div><button id="cont">I have saved it, sign in</button></div>""",
@@ -14975,9 +15150,12 @@ f.onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="";
  catch(x){msg.textContent="Cannot reach the server."}finally{go.disabled=false}};""",
  "signup": """const post=async(u,b)=>{const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});return [r.ok,await r.json()]};
 {const q=new URLSearchParams(location.search).get("ref");if(q)rc.value=q.replace(/[^A-Za-z0-9]/g,"").toUpperCase().slice(0,20)}
+let stage=0;
 f.onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="";
- try{const c=document.getElementById("c");const [ok,d]=await post("/api/signup",{username:u.value,password:p.value,code:c?c.value:"",ref:rc.value});
-  if(ok){f.hidden=true;key.textContent=d.recovery_key;done.hidden=false}else msg.textContent=d.error||"Could not sign up."}
+ try{const c=document.getElementById("c"),em=document.getElementById("em"),ot=document.getElementById("ot");
+  const [ok,d]=stage&&ot?await post("/api/signup/verify",{email:em.value,otp:ot.value}):await post("/api/signup",{username:u.value,password:p.value,code:c?c.value:"",ref:rc.value,email:em?em.value:""});
+  if(ok&&d.verify){stage=1;document.getElementById("otl").hidden=false;ot.required=true;ot.focus();go.textContent="Verify and create account";msg.textContent="We sent a code to "+d.email+". It works for 15 minutes. Wrong address? Reload this page."}
+  else if(ok){f.hidden=true;key.textContent=d.recovery_key;done.hidden=false}else msg.textContent=d.error||"Could not sign up."}
  catch(x){msg.textContent="Cannot reach the server."}finally{go.disabled=false}};
 cont.onclick=()=>{location.href="/"};""",
  "forgot": """const post=async(u,b)=>{const r=await fetch(u,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(b)});return [r.ok,await r.json()]};
@@ -14985,7 +15163,14 @@ f.onsubmit=async e=>{e.preventDefault();go.disabled=true;msg.textContent="";
  try{const [ok,d]=await post("/api/forgot",{username:u.value,key:k.value,password:p.value});
   if(ok){f.hidden=true;key.textContent=d.recovery_key;done.hidden=false}else msg.textContent=d.error||"Could not reset."}
  catch(x){msg.textContent="Cannot reach the server."}finally{go.disabled=false}};
-cont.onclick=()=>{location.href="/login"};""",
+cont.onclick=()=>{location.href="/login"};
+{const fe=document.getElementById("fe");if(fe){let st=0;fe.onsubmit=async e=>{e.preventDefault();rg.disabled=true;rm.textContent="";
+ try{if(!st){const [ok,d]=await post("/api/forgot/email",{email:re.value});
+   if(ok){st=1;rtl.hidden=false;rpl.hidden=false;rt.required=true;rp.required=true;rt.focus();rg.textContent="Set new password";rm.textContent="If that address belongs to an account, a code is on its way. It works for 15 minutes."}else rm.textContent=d.error||"Could not send."}
+  else{const [ok,d]=await post("/api/forgot/email/verify",{email:re.value,otp:rt.value,password:rp.value});
+   if(ok){fe.hidden=true;document.getElementById("f").hidden=true;done2.hidden=false}else rm.textContent=d.error||"Could not reset."}}
+ catch(x){rm.textContent="Cannot reach the server."}finally{rg.disabled=false}};
+ const c2=document.getElementById("cont2");if(c2)c2.onclick=()=>{location.href="/login"}}}""",
 }
 
 
@@ -14997,7 +15182,15 @@ def auth_page(kind):
         if not ALLOW_SIGNUP:
             body = '<div class="box"><h1>Sign-up is closed</h1><p>Ask the admin to create an account for you.</p><a href="/login">Back to sign in</a></div>'
         else:
+            body = body.replace("<!--EMAIL-->", '<label>Email address<input id="em" type="email" autocomplete="email" required></label><label id="otl" hidden>6 digit code from the email<input id="ot" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>' if EMAIL_ON else "")
             body = body.replace("<!--CODE-->", '<label>Invite code<input id="c" autocomplete="off" required></label>' if SIGNUP_CODE else "")
+    if kind == "forgot":
+        body = body.replace("<!--EMAILRESET-->", """<form id="fe" style="margin-top:14px"><h1 style="font-size:18px">Or reset by email</h1><p>We send a 6 digit code to the email you signed up with.</p>
+<label>Email address<input id="re" type="email" autocomplete="email" required></label>
+<label id="rtl" hidden>6 digit code from the email<input id="rt" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>
+<label id="rpl" hidden>New password (at least 10 characters)<input id="rp" type="password" autocomplete="new-password" minlength="10"></label>
+<button id="rg">Send me a code</button><div id="rm" role="alert"></div></form>
+<div class="box" id="done2" hidden><h1>Password changed</h1><p>You can sign in with your new password. Any open sessions were signed out.</p><button id="cont2">Sign in</button></div>""" if EMAIL_ON else "")
     title = {"login": "Sign in", "admin": "Admin console", "signup": "Create account", "forgot": "Reset password"}[kind]
     return brand(f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">'
                  f'{pwa_head()}{EARLY_THEME}<title>{title} · {BRAND}</title><style>{AUTH_CSS}</style></head><body>{body}<script>{AUTH_JS[kind]}</script></body></html>')
@@ -16398,7 +16591,7 @@ async function abLoad(){try{arLoad();const d=await (await api("/api/admin/billin
  if(!$("abPrices").contains(document.activeElement))$("abPrices").innerHTML=Object.keys(d.prices).map(k=>`<label>${esc(d.labels[k])}<input data-pk="${k}" size="7" inputmode="numeric" value="${d.prices[k]}"></label>`).join("")+`<button class="btn go" id="abPSave">Save prices</button>`;
  $("abMonth").textContent="for "+d.month;
  const mk=Object.keys(d.prices);
- $("abTable").innerHTML=d.users.length?`<thead><tr><th>Person</th>${mk.map(k=>`<th>${esc(d.labels[k])}</th>`).join("")}<th>Per month</th><th>Paid</th><th>Balance</th><th>Status</th><th>Trial</th></tr></thead><tbody>`+d.users.map(u=>`<tr><td><b>${esc(u.username)}</b>${u.active?"":' <span class="sub">(off)</span>'}${u.trial_left!=null?` <span class="sub">trial to ${esc(u.trial_ends)}</span>`:""}</td>${mk.map(k=>`<td><input type="checkbox" style="width:auto" data-bu="${u.id}" data-bm="${k}" ${u.modules.includes(k)?"checked":""}></td>`).join("")}<td>${rs(u.monthly)}</td><td>${rs(u.paid)}</td><td class="${u.balance?"pnldn":""}">${rs(u.balance)}</td><td>${stTxt[u.status]}</td><td style="white-space:nowrap"><input data-td="${u.id}" size="3" inputmode="numeric" placeholder="days" title="Set the trial to this many days from today (0 ends it)"> <button class="mini" data-tset="${u.id}">Set</button></td></tr>`).join("")+"</tbody>":"";
+ $("abTable").innerHTML=d.users.length?`<thead><tr><th>Person</th>${mk.map(k=>`<th>${esc(d.labels[k])}</th>`).join("")}<th>Per month</th><th>Paid</th><th>Balance</th><th>Status</th><th>Trial</th></tr></thead><tbody>`+d.users.map(u=>`<tr><td><b>${esc(u.username)}</b>${u.email?`<div class="sub">${esc(u.email)}</div>`:""}${u.active?"":' <span class="sub">(off)</span>'}${u.trial_left!=null?` <span class="sub">trial to ${esc(u.trial_ends)}</span>`:""}</td>${mk.map(k=>`<td><input type="checkbox" style="width:auto" data-bu="${u.id}" data-bm="${k}" ${u.modules.includes(k)?"checked":""}></td>`).join("")}<td>${rs(u.monthly)}</td><td>${rs(u.paid)}</td><td class="${u.balance?"pnldn":""}">${rs(u.balance)}</td><td>${stTxt[u.status]}</td><td style="white-space:nowrap"><input data-td="${u.id}" size="3" inputmode="numeric" placeholder="days" title="Set the trial to this many days from today (0 ends it)"> <button class="mini" data-tset="${u.id}">Set</button></td></tr>`).join("")+"</tbody>":"";
  const sel=$("abUser"),cur=sel.value;sel.innerHTML=d.users.map(u=>`<option value="${u.id}">${esc(u.username)}</option>`).join("");if(cur)sel.value=cur;if(!$("abMon").value)$("abMon").value=d.month;
  $("abPays").innerHTML=d.recent.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>`+d.recent.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.username||"")}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td><td><button class="mini" data-pd="${esc(p.id)}">Remove</button></td></tr>`).join("")+"</tbody>":"";
  }catch(e){}}
@@ -17495,7 +17688,7 @@ async function srcSet(w){const d=await post("/api/admin/source",{source:w});if(d
 async function ssSet(b){const d=await post("/api/admin/session",b);if(d.error)$("ssNote").textContent=d.error;else loadSession()}
 async function loadUsers(){admCopyLoad();loadSession();loadSource();loadOverview();const d=await (await api("/api/admin/users")).json();if(d.error){$("admNote").textContent=d.error;return}users=d.users;renderUsers()}
 function renderUsers(){const bn=(me&&me.broker_names)||{};
- $("usrTable").innerHTML=`<thead><tr><th>User</th><th>Role</th><th>Active</th><th>Live trading</th><th>Brokers</th><th>Order PIN</th><th></th></tr></thead><tbody>`+users.map(u=>`<tr><td><b>${esc(u.username)}</b></td><td>${u.role}</td><td><input type="checkbox" data-act="active" data-id="${u.id}" ${u.active?"checked":""} aria-label="Active"></td><td><input type="checkbox" data-act="live" data-id="${u.id}" ${u.live_allowed?"checked":""} aria-label="Live trading"></td><td>${u.brokers.map(b=>esc(bn[b]||b)).join(", ")||"–"}</td><td>${u.pin_set?"Set":"Not set"}</td><td><button class="mini" data-act="limits" data-id="${u.id}">Limits</button> <button class="mini" data-act="role" data-id="${u.id}">Make ${u.role==="admin"?"user":"admin"}</button> <button class="mini" data-act="reset" data-id="${u.id}">Reset password</button> <button class="mini" data-act="del" data-id="${u.id}">Delete</button></td></tr>`).join("")+"</tbody>"}
+ $("usrTable").innerHTML=`<thead><tr><th>User</th><th>Email</th><th>Role</th><th>Active</th><th>Live trading</th><th>Brokers</th><th>Order PIN</th><th></th></tr></thead><tbody>`+users.map(u=>`<tr><td><b>${esc(u.username)}</b></td><td>${u.email?esc(u.email):'<span class="sub">–</span>'}</td><td>${u.role}</td><td><input type="checkbox" data-act="active" data-id="${u.id}" ${u.active?"checked":""} aria-label="Active"></td><td><input type="checkbox" data-act="live" data-id="${u.id}" ${u.live_allowed?"checked":""} aria-label="Live trading"></td><td>${u.brokers.map(b=>esc(bn[b]||b)).join(", ")||"–"}</td><td>${u.pin_set?"Set":"Not set"}</td><td><button class="mini" data-act="limits" data-id="${u.id}">Limits</button> <button class="mini" data-act="role" data-id="${u.id}">Make ${u.role==="admin"?"user":"admin"}</button> <button class="mini" data-act="reset" data-id="${u.id}">Reset password</button> <button class="mini" data-act="del" data-id="${u.id}">Delete</button></td></tr>`).join("")+"</tbody>"}
 $("usrTable").onchange=async e=>{const c=e.target.closest("input[data-act]");if(!c)return;
  if(c.dataset.act==="live"&&c.checked&&!confirm("Enable live trading for this user? Their orders will go to their real broker account. Check that their broker allows this from your server's IP."))  {c.checked=false;return}
  const d=await send("PATCH","/api/admin/users/"+c.dataset.id,c.dataset.act==="active"?{active:c.checked}:{live_allowed:c.checked});$("admNote").textContent=d.error||"Saved.";loadUsers()};

@@ -474,3 +474,16 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Referral sharing (build 2026-12-07d)
 - The sign-up page's "Referral coupon code" box (also filled from `?ref=CODE`) links the new person to the referrer straight away; the administrator can still link or change it by hand on the Referrals card.
 - The Billing tab's "Refer now on WhatsApp" button opens WhatsApp with a ready message holding the person's code and link, so they can send it to any contact.
+
+## Email check at sign-up (build 2026-12-07e)
+- Set `SMTP_HOST` (and `SMTP_PORT`, default 587, or 465 for SSL; `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`) in Render Environment with the details from your email provider (Brevo, Amazon SES, Resend and similar all give SMTP details). Enter them there only. With `SMTP_HOST` set, the sign-up page asks for an email address and sends a 6 digit code (valid 15 minutes, 5 wrong tries, 3 codes per email per hour). The account is created only after the code is entered. Without `SMTP_HOST`, sign-up works as before.
+- One account per email address (dots and the part after + are ignored, so a.b+1@gmail.com is the same as ab@gmail.com). A referral code entered at sign-up is kept through the email step.
+- Accounts made before this are not touched and do not need an email. `EMAIL_VERIFY=0` switches the check off even when `SMTP_HOST` is set.
+
+## Password reset by email (build 2026-12-07f)
+- When the email check is switched on (`SMTP_HOST` set), the "Forgot password" page also offers "Or reset by email": the person enters the email they signed up with, gets a 6 digit code (15 minutes, 5 wrong tries, 3 codes per email per hour), then sets a new password. The page says the same thing whether or not the address belongs to an account, and no email is sent for unknown addresses.
+- A reset signs the person out everywhere. The code works once, and a too-weak password does not use it up.
+- Only people who signed up with an email can use it. Older accounts and admin accounts keep using the recovery key or the admin's reset.
+
+## Emails visible to the admin (build 2026-12-07g)
+- Admin, Users tab: new Email column. Admin Billing, people table: the email under each name. The referral CSV has a referrer_email column. Only the administrator sees emails; they are not shown to other users or on payslips. People who signed up before the email check show a dash.
