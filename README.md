@@ -500,3 +500,12 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Order PIN once per login (build 2026-12-07k)
 - In the order window, the first live order of a login asks for the order PIN; later live orders in the same login place straight after the review. Signing out, signing in again (including on another device), changing the password or PIN, or a server restart asks for the PIN again. Cancelling an order, placing a stop-loss, arming an autopilot and the other PIN-protected actions still ask for the PIN every time.
+
+## Sign-up page fix (build 2026-12-07l)
+- The email code box on the sign-up page (and the code and new-password boxes on the reset-by-email form) showed from the start instead of after the code was sent. They are now hidden until needed. The Account page's Order PIN text now says the PIN is asked for the first live order of each login.
+
+## Build 2026-12-07m: Dhan token renews itself for every user
+- Account > Dhan now has two optional boxes: Dhan login PIN and TOTP secret. Save them with your Client ID and a first access token and the server signs in for you each morning (DHAN_REFRESH_AT, default 06:00 IST), saves the new token (encrypted) and shows "Auto-renew is on" with the last renewal time.
+- Works for the admin and every user. Leave both boxes empty to keep pasting the token yourself. Saving again with them empty keeps the saved values; Remove clears everything.
+- If a renewal fails you get one alert a day (secrets are stripped from the message) and the next try is 20 minutes later.
+- If a person saves both Angel One and Dhan, the order ticket shows a broker drop-down; the default is BROKER_PREF if set, otherwise Angel One. Autopilot uses the default broker.

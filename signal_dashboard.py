@@ -1198,9 +1198,10 @@ def _token_result(res):
     return str(tok), float(exp)
 
 
-def dhan_generate(c):
+def dhan_generate(c, pin=None, sec=None):
     """Sign in with the PIN and the authenticator code, the same as the Dhan web page does."""
-    pin, sec = os.getenv("DHAN_PIN", "").strip(), os.getenv("DHAN_TOTP_SECRET", "").strip()
+    pin = (pin if pin is not None else os.getenv("DHAN_PIN", "")).strip()
+    sec = (sec if sec is not None else os.getenv("DHAN_TOTP_SECRET", "")).strip()
     if not (pin and sec):
         raise RuntimeError("DHAN_PIN and DHAN_TOTP_SECRET are not set")
     if time.time() % 30 > 27:
@@ -1330,6 +1331,74 @@ def dhan_token_due():
     elif not TOKEN["issued"] or now - TOKEN["issued"] > DHAN_RENEW_EVERY_H * 3600:
         return "extend"
     return None
+
+
+# ── each person's own Dhan token: with the optional login PIN and TOTP secret saved under Account, the server signs in for them every morning (DHAN_REFRESH_AT) ──
+USER_TOKEN = {}   # user id -> {"ok": time, "error": text, "next": time, "alerted": time}
+
+
+def user_token_status(uid):
+    st = USER_TOKEN.get(uid)
+    try:
+        c = json.loads(fernet().decrypt(q("SELECT blob FROM creds WHERE user_id=? AND broker='dhan'", (uid,))[0]["blob"].encode()))
+    except Exception:
+        return None
+    on = bool(c.get("pin") and c.get("totp_secret"))
+    exp = _jwt_exp(c.get("access_token", ""))
+    return {"on": on, "token_until": pd.Timestamp(exp, unit="s", tz="UTC").tz_convert(IST).strftime("%d %b %H:%M") if exp else "",
+            "last_ok": pd.Timestamp(st["ok"], unit="s", tz="UTC").tz_convert(IST).strftime("%d %b %H:%M") if st and st.get("ok") else "", "error": (st or {}).get("error")}
+
+
+def user_token_due(c, now):
+    exp = _jwt_exp(c.get("access_token", ""))
+    if not exp or now >= exp - 600:
+        return True
+    try:
+        hh, mm = [int(v) for v in DHAN_REFRESH_AT.split(":")]
+    except ValueError:
+        hh, mm = 6, 0
+    at = ist_now().replace(hour=hh, minute=mm, second=0, microsecond=0).timestamp()
+    return now >= at and (exp - 24 * 3600) < at
+
+
+def user_token_tick():
+    now = time.time()
+    for r in q("SELECT user_id, blob FROM creds WHERE broker='dhan' AND user_id>0"):
+        uid = r["user_id"]
+        st = USER_TOKEN.setdefault(uid, {"ok": 0.0, "error": None, "next": 0.0, "alerted": 0.0})
+        if now < st["next"]:
+            continue
+        try:
+            c = json.loads(fernet().decrypt(r["blob"].encode()))
+        except Exception:
+            continue
+        if not (c.get("pin") and c.get("totp_secret") and c.get("client_id")) or not user_token_due(c, now):
+            continue
+        try:
+            tok, exp = dhan_generate(c, c["pin"], c["totp_secret"])
+        except Exception as e:
+            msg = str(e)
+            for v in (c.get("pin"), c.get("totp_secret"), c.get("access_token")):
+                if v and len(str(v)) >= 4:
+                    msg = msg.replace(str(v), "…")
+            st.update(error=re.sub(r"eyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{5,}", "…", msg)[:160], next=now + 1200)
+            if now - st["alerted"] > 20 * 3600:
+                st["alerted"] = now
+                notify_user(uid, "Dhan token could not be renewed", f"{st['error']}. Check the Dhan login PIN and TOTP secret under Account, or paste a new access token. Live orders stop when the current token runs out.")
+            continue
+        c["access_token"] = tok
+        save_creds(uid, "dhan", c)
+        st.update(ok=time.time(), error=None, next=0.0)
+        time.sleep(3)    # one sign-in at a time, a few seconds apart
+
+
+def user_token_loop():
+    while True:
+        try:
+            user_token_tick()
+        except Exception as e:
+            print("user token loop:", e, flush=True)
+        time.sleep(120)
 
 
 def dhan_token_loop():
@@ -2334,7 +2403,8 @@ DEFAULT_CAPS = {                                                    # an admin c
 EQ_PRICE_BAND, OPT_PRICE_BAND = 5.0, 30.0                           # limit price may differ from last price by this %
 BROKER_NAMES = {"angel": "Angel One", "dhan": "Dhan", "paper": "Paper"}
 BROKER_FIELDS = {"angel": [("api_key", "API key"), ("client_id", "Client ID"), ("pin", "Login PIN"), ("totp_secret", "TOTP secret")],
-                 "dhan": [("client_id", "Client ID"), ("access_token", "Access token")]}
+                 "dhan": [("client_id", "Client ID"), ("access_token", "Access token"), ("pin", "Dhan login PIN (optional, for daily auto-renew)"), ("totp_secret", "TOTP secret (optional, for daily auto-renew)")]}
+BROKER_OPTIONAL = {"dhan": {"pin", "totp_secret"}}
 ORDERS, PENDING, PIN_STATE, LOGIN_FAILS, SYNC, ACCOUNTS = [], {}, {}, {}, {}, {}
 SIGNUP_LOG = {}
 DEFAULT_ADMIN_PW = "Admin@12345"   # used only when ADMIN_PASSWORD is not set; the sign-in page warns until it is changed
@@ -2358,7 +2428,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07k"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07m"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3964,6 +4034,7 @@ def start_engine():
     engine_start("kill_loop", kill_loop)
     engine_start("quote_loop", quote_loop)
     engine_start("pf_loop", pf_loop)
+    engine_start("user_token_loop", user_token_loop)
     if DATA_BROKER in ("angel", "dhan"):
         FEED["source"] = DATA_BROKER
         engine_start("feed_loop", feed_loop)
@@ -14805,7 +14876,7 @@ def api_me(request: Request):
     mode, note = user_mode(u)
     hints = {r["broker"]: r["hint"] for r in q("SELECT broker, hint FROM creds WHERE user_id=?", (u["id"],))}
     return {"user": public_user(u), "csrf": u["csrf"], "mode": mode, "note": note, "hints": hints, "default_password": u["id"] in DEFAULT_PW_USERS,
-            "broker_fields": BROKER_FIELDS, "broker_names": BROKER_NAMES, "build": BUILD_ID}
+            "broker_fields": BROKER_FIELDS, "broker_names": BROKER_NAMES, "build": BUILD_ID, "dhan_auto": user_token_status(u["id"])}
 
 
 @app.post("/api/account/password")
@@ -14858,8 +14929,19 @@ def api_broker_save(request: Request, payload: dict = Body(...)):
     if b not in BROKER_FIELDS:
         return {"error": "Unknown broker."}
     clean = {}
+    old = {}
+    if BROKER_OPTIONAL.get(b):
+        try:
+            old = json.loads(fernet().decrypt(q("SELECT blob FROM creds WHERE user_id=? AND broker=?", (u["id"], b))[0]["blob"].encode()))
+        except Exception:
+            old = {}
     for key, label in BROKER_FIELDS[b]:
         v = str(fields.get(key, "")).strip()
+        if key in BROKER_OPTIONAL.get(b, ()):
+            v = "".join(v.split()) or old.get(key, "")   # left empty: keep what was saved (use Remove to clear)
+            if v:
+                clean[key] = v
+            continue
         if v[:7].lower() == "bearer ":
             v = v[7:]
         v = "".join(v.split())  # drop spaces and line breaks picked up when pasting
@@ -15148,6 +15230,7 @@ def index():
 EARLY_THEME = '<script>var t="dark";try{if(localStorage.getItem("theme")==="light")t="light"}catch(e){}document.documentElement.setAttribute("data-theme",t)</script>'
 
 AUTH_CSS = """
+[hidden]{display:none!important}
 :root{--bg:#eef1f4;--panel:#fff;--ink:#16202a;--mute:#6a7783;--line:#d9dfe5;--sell:#b3261e;--buy:#0b7a63}
 @media(prefers-color-scheme:dark){:root:not([data-theme=light]){--bg:#12181e;--panel:#1a222a;--ink:#e6ebf0;--mute:#8a98a6;--line:#2a343e;--sell:#ff8a80;--buy:#4cc9a8}}
 :root[data-theme=dark]{--bg:#12181e;--panel:#1a222a;--ink:#e6ebf0;--mute:#8a98a6;--line:#2a343e;--sell:#ff8a80;--buy:#4cc9a8;color-scheme:dark}
@@ -16059,7 +16142,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
    <label>New password (at least 10 characters)<input id="pwNew" type="password" autocomplete="new-password"></label>
    <div class="tkbtns"><span class="sub" id="pwMsg"></span><button class="btn" id="pwBtn">Change password</button></div></div>
   <div class="card"><h3>Order PIN</h3>
-   <div class="sub" style="margin-bottom:8px">Asked before every live order, and when you cancel one. It is separate from your password.</div>
+   <div class="sub" style="margin-bottom:8px">Asked for your first live order of each login, and whenever you cancel an order. It is separate from your password.</div>
    <label>Your account password<input id="pinPw" type="password" autocomplete="current-password"></label>
    <label>New order PIN<input id="pinNew" type="password" autocomplete="off"></label>
    <div class="tkbtns"><span class="sub" id="pinMsg"></span><button class="btn" id="pinBtn">Save PIN</button></div></div>
@@ -17637,7 +17720,7 @@ function renderAccount(d){
  $("acctInfo").textContent=d.mode==="live"?"Live trading is enabled for your account.":d.note;
  $("recInfo").textContent=d.user.recovery_set?"You have a recovery key. If you forget your password, the Forgot password page accepts it once. Creating a new key cancels the old one.":"You have no recovery key yet, so you could not reset your own password. Create one and keep it somewhere safe.";
  $("brokerCards").innerHTML=Object.keys(d.broker_fields).map(b=>{const f=d.broker_fields[b],hint=d.hints[b];
-  return `<div class="bcard" data-b="${b}"><h4>${esc(d.broker_names[b])} <span class="tag">${hint?"Saved "+esc(hint):"Not set up"}</span></h4><div class="tkgrid">${f.map(x=>`<label>${esc(x[1])}<input data-f="${x[0]}" type="${x[0]==="client_id"?"text":"password"}" autocomplete="off" placeholder="${hint?"Enter again to replace":""}"></label>`).join("")}</div><div class="tkbtns"><span class="sub" data-msg></span>${hint?'<button class="mini" data-rm>Remove</button>':""}<button class="btn" data-save>Save</button></div></div>`}).join("")}
+  return `<div class="bcard" data-b="${b}"><h4>${esc(d.broker_names[b])} <span class="tag">${hint?"Saved "+esc(hint):"Not set up"}</span></h4>${b==="dhan"?`<div class="sub" style="margin:4px 0 8px">Optional: add your Dhan login PIN and TOTP secret and the server gets you a new access token every morning, so you never paste one again. The token is renewed once a day. Leave both empty to keep pasting it yourself.${d.dhan_auto&&d.dhan_auto.on?` <b>Auto-renew is on.</b> Token valid until ${esc(d.dhan_auto.token_until)}${d.dhan_auto.last_ok?", last renewed "+esc(d.dhan_auto.last_ok):""}.${d.dhan_auto.error?` <span style="color:var(--sell)">Last try failed: ${esc(d.dhan_auto.error)}</span>`:""}`:""}</div>`:""}<div class="tkgrid">${f.map(x=>`<label>${esc(x[1])}<input data-f="${x[0]}" type="${x[0]==="client_id"?"text":"password"}" autocomplete="off" placeholder="${hint?"Enter again to replace":""}"></label>`).join("")}</div><div class="tkbtns"><span class="sub" data-msg></span>${hint?'<button class="mini" data-rm>Remove</button>':""}<button class="btn" data-save>Save</button></div></div>`}).join("")}
 $("brokerCards").onclick=async e=>{const card=e.target.closest(".bcard");if(!card)return;const b=card.dataset.b,msg=card.querySelector("[data-msg]");
  if(e.target.closest("[data-save]")){const fields={};card.querySelectorAll("[data-f]").forEach(i=>fields[i.dataset.f]=i.value);
   const d=await send("PUT","/api/account/broker",{broker:b,fields});if(d.error){msg.textContent=d.error;return}await loadMe();loadTrading()}
