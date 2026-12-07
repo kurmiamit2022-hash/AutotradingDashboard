@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-06m"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -11309,7 +11309,7 @@ def plan_new_user(uid):
 
 
 # ── referrals: everyone gets a code; a person who signs up with it is linked to the referrer for good, and each payment the admin records for that person earns the referrer REFERRAL_PCT percent ──
-REF_PCT = float(os.getenv("REFERRAL_PCT", "20"))
+REF_PCT = float(os.getenv("REFERRAL_PCT", "10"))
 REF_PCT_STAFF = float(os.getenv("REFERRAL_PCT_EMPLOYEE", "25"))   # employees earn this share instead
 REF_ALPHA = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
@@ -11358,19 +11358,24 @@ def ref_attach(uid, referrer_id):
 
 
 def ref_commission(pay_id, uid, month, amount):
-    """Called for every payment the admin records: if the payer was referred, the referrer earns REF_PCT percent of it."""
+    """Called for every payment the admin records. Every employee earns REF_PCT_STAFF percent of it (except on their own payment), and the person who referred the payer earns REF_PCT percent (an employee who referred them is already covered by the employee share)."""
+    got = 0.0
     try:
-        r = q("SELECT referrer_id FROM ref_link WHERE user_id=?", (uid,))
-        pct = ref_pct_for(r[0]["referrer_id"]) if r else 0
-        if not r or pct <= 0:
-            return 0.0
-        com = round(amount * pct / 100, 2)
-        x("INSERT INTO ref_comm(id, pay_id, referrer_id, user_id, month, base, pct, amount, ts) VALUES(?,?,?,?,?,?,?,?,?)",
-          (secrets.token_hex(8), pay_id, r[0]["referrer_id"], uid, month, amount, pct, com, ist_now().strftime("%Y-%m-%d %H:%M:%S")))
-        return com
+        now = ist_now().strftime("%Y-%m-%d %H:%M:%S")
+        pays = [(r["user_id"], REF_PCT_STAFF) for r in q("SELECT user_id FROM ref_staff") if r["user_id"] != uid]
+        ref = q("SELECT referrer_id FROM ref_link WHERE user_id=?", (uid,))
+        if ref and not ref_is_staff(ref[0]["referrer_id"]) and ref[0]["referrer_id"] != uid:
+            pays.append((ref[0]["referrer_id"], REF_PCT))
+        for rid, pct in pays:
+            if pct <= 0:
+                continue
+            com = round(amount * pct / 100, 2)
+            x("INSERT INTO ref_comm(id, pay_id, referrer_id, user_id, month, base, pct, amount, ts) VALUES(?,?,?,?,?,?,?,?,?)",
+              (secrets.token_hex(8), pay_id, rid, uid, month, amount, pct, com, now))
+            got += com
     except Exception as e:
         print("referral commission:", e, flush=True)
-        return 0.0
+    return round(got, 2)
 
 
 def ref_mask(name):
@@ -11405,7 +11410,7 @@ def ref_view(u):
     if staff:   # employees can see every payment (read-only); only the administrator records them
         allp = [dict(p) for p in q("SELECT p.ts, p.month, p.amount, p.note, u.username FROM bill_pay p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.ts DESC")]
         team = {"total": round(sum(p["amount"] for p in allp), 2), "count": len(allp), "payments": allp[:200]}
-    return {"staff": staff, "team": team, "pct": ref_pct_for(uid), "code": ref_code_for(uid), "signup_open": bool(ALLOW_SIGNUP), "count": len(people), "paying": sum(1 for p in people if p["status"] == "paying"),
+    return {"staff": staff, "team": team, "pct_user": REF_PCT, "pct": ref_pct_for(uid), "code": ref_code_for(uid), "signup_open": bool(ALLOW_SIGNUP), "count": len(people), "paying": sum(1 for p in people if p["status"] == "paying"),
             "earned": earned, "paid": paid, "pending": pending, "people": people, "commissions": comms, "payouts": pays}
 
 
@@ -15634,7 +15639,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <div class="wrap"><table id="rfPeople"></table></div>
   <h4 style="margin:12px 0 4px">Your earnings</h4><div class="wrap"><table id="rfComms"></table></div>
   <h4 style="margin:12px 0 4px">Paid out to you</h4><div class="wrap"><table id="rfPaid"></table></div>
-  <div class="sub" style="margin-top:6px">You earn the percentage above of every payment the administrator records for a person who signed up with your code, for as long as they keep paying. Payouts are made by the administrator and recorded here. Names of the people you refer are partly hidden.</div></div>
+  <div class="sub" style="margin-top:6px">Each month you earn the percentage above of every payment the administrator records for a person who signed up with your code (employees: for every person), for as long as they keep paying. Payouts are made by the administrator and recorded here. Names of the people you refer are partly hidden.</div></div>
 </section>
 <section id="view-abilling" hidden>
  <div class="hkpi" id="abKpi"></div>
@@ -16258,14 +16263,14 @@ function rfPaint(r){if(!r)return;const link=location.origin+"/signup?ref="+r.cod
  $("rfRate").textContent=r.pct+"% of every payment"+(r.staff?" (employee)":"");
  $("rfTeam").hidden=!r.team;if(r.team){$("rfTeamSum").textContent=r.team.count+" payments, "+rs(r.team.total)+" in total";$("rfTeamT").innerHTML=r.team.payments.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+r.team.payments.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.username||"")}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":""}
  $("rfCode").value=r.code;$("rfLink").value=link;
- $("rfNote").textContent=r.signup_open?"Share your link. When someone signs up with it and pays for their plan, you earn "+r.pct+"% of each monthly payment.":"Sign-up is closed on this server at the moment, so new people cannot join with your code until the administrator opens it.";
+ $("rfNote").textContent=r.signup_open?(r.staff?"As an employee you earn "+r.pct+"% of every payment made by every other person, every month. People you refer count towards that too.":"Share your link. When someone signs up with it and pays for their plan, you earn "+r.pct+"% of each of their monthly payments, every month they pay."):"Sign-up is closed on this server at the moment, so new people cannot join with your code until the administrator opens it.";
  $("rfKpi").innerHTML=`<div><span class="l">People referred</span><span class="v">${r.count}</span><span class="s">${r.paying} paying</span></div><div><span class="l">Earned</span><span class="v pnlup">${rs(r.earned)}</span></div><div><span class="l">Paid to you</span><span class="v">${rs(r.paid)}</span></div><div><span class="l">Waiting to be paid</span><span class="v ${r.pending?"pnlup":""}">${rs(r.pending)}</span></div>`;
  $("rfPeople").innerHTML=r.people.length?`<thead><tr><th>Person</th><th>Joined</th><th>Status</th><th>You earned</th></tr></thead><tbody>`+r.people.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.joined)}</td><td>${esc(p.status)}</td><td>${rs(p.earned)}</td></tr>`).join("")+"</tbody>":"";
  $("rfComms").innerHTML=r.commissions.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Their payment</th><th>Your share</th></tr></thead><tbody>`+r.commissions.map(c=>`<tr><td>${esc(c.ts)}</td><td>${esc(c.name)}</td><td>${esc(c.month)}</td><td>${rs(c.base)}</td><td>${rs(c.amount)} <span class="sub">(${c.pct}%)</span></td></tr>`).join("")+"</tbody>":"";
  $("rfPaid").innerHTML=r.payouts.length?`<thead><tr><th>Date</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+r.payouts.map(p=>`<tr><td>${esc(p.ts)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":""}
 document.getElementById("rfCopy").onclick=async()=>{const v=$("rfLink").value;try{await navigator.clipboard.writeText(v);$("rfMsg").textContent="Copied."}catch(e){$("rfLink").select();$("rfMsg").textContent="Press copy on your keyboard."}};
 async function arLoad(){try{const d=await (await api("/api/admin/referrals")).json();if(d.error)return;
- $("arRate").textContent=d.pct+"% of every payment (employees get "+d.pct_staff+"%; set REFERRAL_PCT and REFERRAL_PCT_EMPLOYEE on the server to change them)";
+ $("arRate").textContent=d.pct+"% of every payment (employees get "+d.pct_staff+"% of every payment from everyone; set REFERRAL_PCT and REFERRAL_PCT_EMPLOYEE on the server to change them)";
  $("arKpi").innerHTML=`<div><span class="l">Earned by referrers</span><span class="v">${rs(d.earned)}</span></div><div><span class="l">Paid out</span><span class="v pnlup">${rs(d.paid)}</span></div><div><span class="l">Waiting to be paid</span><span class="v ${d.pending?"pnldn":""}">${rs(d.pending)}</span></div>`;
  $("arTable").innerHTML=d.rows.length?`<thead><tr><th>Referrer</th><th>Share</th><th>Code</th><th>Referred</th><th>Earned</th><th>Paid</th><th>Waiting</th><th>Pay out</th></tr></thead><tbody>`+d.rows.map(r=>`<tr><td><b>${esc(r.username)}</b>${r.active?"":' <span class="sub">(off)</span>'}${r.staff?' <span class="sub">employee</span>':""}</td><td>${r.pct}%</td><td>${esc(r.code)}</td><td>${r.referred}</td><td>${rs(r.earned)}</td><td>${rs(r.paid)}</td><td class="${r.pending?"pnldn":""}">${rs(r.pending)}</td><td style="white-space:nowrap"><input data-po="${r.id}" size="7" inputmode="decimal" value="${r.pending||""}"> <button class="mini" data-pset="${r.id}">Record payout</button> <button class="mini" data-pstaff="${r.id}" data-on="${r.staff?0:1}">${r.staff?"Remove employee":"Make employee"}</button></td></tr>`).join("")+"</tbody>":"";
  const u=$("arUser"),cur=u.value;if(!u.options.length||cur===""){const b=await (await api("/api/admin/billing")).json();u.innerHTML=(b.users||[]).map(x=>`<option value="${x.id}">${esc(x.username)}${x.referrer?" (referred by "+esc(x.referrer)+")":""}</option>`).join("")}

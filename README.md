@@ -452,10 +452,15 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Referrals (build 2026-12-06l)
 - Every person gets a referral code and a sign-up link (Billing tab, "Refer and earn"). The sign-up page also has an optional "Referral code" box, filled in automatically from `?ref=CODE`. A wrong code is rejected; a person has one referrer, and nobody can refer themselves.
-- Each payment the administrator records for a referred person earns the referrer 20% (set `REFERRAL_PCT` on the server to change it; the percentage in force is kept on each earning). Removing the payment removes its commission. This repeats for every monthly payment.
+- Each payment the administrator records for a referred person earns the referrer 10% (see the later rate change; set `REFERRAL_PCT` on the server to change it; the percentage in force is kept on each earning). Removing the payment removes its commission. This repeats for every monthly payment.
 - Payouts are manual, like payments: the administrator records what was paid on the Admin Billing tab (cannot exceed what is waiting). The user sees people referred (names partly hidden), earned, paid and waiting amounts, with history.
 - Admin Billing tab: new Referrals card (per referrer totals, record payout, link or clear a person's referrer, recent earnings and payouts); the people table shows who referred whom. Deleting a person stops their referral links.
 
 ## Employees (build 2026-12-06m)
-- Admin Billing, Referrals card: "Make employee" on a person (or from the referrers table). Employees earn 25% of each payment from people they referred (`REFERRAL_PCT_EMPLOYEE`, default 25) instead of 20%. Earnings already made keep the share they were made at.
+- Admin Billing, Referrals card: "Make employee" on a person (or from the referrers table). Employees earn 25% (`REFERRAL_PCT_EMPLOYEE`, default 25; see the later rate change for what it applies to). Earnings already made keep the share they were made at.
 - Employees keep an ordinary account and see an extra "All payments" list on their Billing tab (read-only, every person's payments). They cannot record payments or payouts, or see other admin screens; the administrator records both.
+
+## Referral rates changed (build 2026-12-07a)
+- A person who refers others earns 10% of each of their referred people's monthly payments, every month they pay (`REFERRAL_PCT`, default 10).
+- An employee earns 25% of every payment from every other person, every month (`REFERRAL_PCT_EMPLOYEE`, default 25), not only from people they referred. Their own payments earn them nothing, and an employee who referred someone gets the 25% only (no extra 10%).
+- Earnings already recorded keep the share they were made at. Removing a payment removes the commissions on it.
