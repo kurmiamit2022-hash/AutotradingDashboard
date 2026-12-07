@@ -464,3 +464,13 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - A person who refers others earns 10% of each of their referred people's monthly payments, every month they pay (`REFERRAL_PCT`, default 10).
 - An employee earns 25% of every payment from every other person, every month (`REFERRAL_PCT_EMPLOYEE`, default 25), not only from people they referred. Their own payments earn them nothing, and an employee who referred someone gets the 25% only (no extra 10%).
 - Earnings already recorded keep the share they were made at. Removing a payment removes the commissions on it.
+
+## Payslips on the 28th (build 2026-12-07c)
+- A payslip is issued on the 28th of every month. A pay cycle runs from the 29th of the month before to the 28th, counted by the date each payment or payout was recorded, and a payment recorded on the 29th or later goes to the next payslip.
+- Every person and employee picks a cycle on their Billing tab ("Payslip") and opens a print-ready slip (balance brought forward, earned, paid out, balance due, every earning and payout; names of referred people partly hidden). The running cycle can be opened too and is marked as not issued yet. Use the browser's print to save a PDF.
+- Admin Billing, Referrals card, Payslips: pick a cycle and download one CSV covering everyone, or open any person's payslip with full names.
+- Nothing is scheduled: slips are built from the recorded payments and payouts when opened, so removing a payment afterwards changes the slip.
+
+## Referral sharing (build 2026-12-07d)
+- The sign-up page's "Referral coupon code" box (also filled from `?ref=CODE`) links the new person to the referrer straight away; the administrator can still link or change it by hand on the Referrals card.
+- The Billing tab's "Refer now on WhatsApp" button opens WhatsApp with a ready message holding the person's code and link, so they can send it to any contact.

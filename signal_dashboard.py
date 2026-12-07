@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -11410,7 +11410,7 @@ def ref_view(u):
     if staff:   # employees can see every payment (read-only); only the administrator records them
         allp = [dict(p) for p in q("SELECT p.ts, p.month, p.amount, p.note, u.username FROM bill_pay p LEFT JOIN users u ON u.id=p.user_id ORDER BY p.ts DESC")]
         team = {"total": round(sum(p["amount"] for p in allp), 2), "count": len(allp), "payments": allp[:200]}
-    return {"staff": staff, "team": team, "pct_user": REF_PCT, "pct": ref_pct_for(uid), "code": ref_code_for(uid), "signup_open": bool(ALLOW_SIGNUP), "count": len(people), "paying": sum(1 for p in people if p["status"] == "paying"),
+    return {"cycles": slip_cycles(), "staff": staff, "team": team, "pct_user": REF_PCT, "pct": ref_pct_for(uid), "code": ref_code_for(uid), "signup_open": bool(ALLOW_SIGNUP), "count": len(people), "paying": sum(1 for p in people if p["status"] == "paying"),
             "earned": earned, "paid": paid, "pending": pending, "people": people, "commissions": comms, "payouts": pays}
 
 
@@ -11566,7 +11566,7 @@ def api_admin_referrals(request: Request):
     rows.sort(key=lambda r: -r["pending"])
     comms = [dict(c) for c in q("SELECT c.ts, c.month, c.base, c.pct, c.amount, a.username AS referrer, b.username AS person FROM ref_comm c LEFT JOIN users a ON a.id=c.referrer_id LEFT JOIN users b ON b.id=c.user_id ORDER BY c.ts DESC")[:40]]
     pays = [dict(p) for p in q("SELECT p.id, p.ts, p.amount, p.note, a.username AS referrer FROM ref_payout p LEFT JOIN users a ON a.id=p.referrer_id ORDER BY p.ts DESC")[:40]]
-    return {"pct": REF_PCT, "pct_staff": REF_PCT_STAFF, "rows": rows, "commissions": comms, "payouts": pays,
+    return {"cycles": slip_cycles(), "pct": REF_PCT, "pct_staff": REF_PCT_STAFF, "rows": rows, "commissions": comms, "payouts": pays,
             "earned": round(sum(r["earned"] for r in rows), 2), "paid": round(sum(r["paid"] for r in rows), 2), "pending": round(sum(r["pending"] for r in rows), 2)}
 
 
@@ -11603,6 +11603,117 @@ def api_admin_ref_unpayout(request: Request, pid: str):
         return denied
     x("DELETE FROM ref_payout WHERE id=?", (pid,))
     return {"ok": True}
+
+
+SLIP_DAY = 28   # payslips are issued on the 28th; a pay cycle runs from the 29th of the month before to the 28th
+
+
+def slip_bounds(month):
+    y, m = int(month[:4]), int(month[5:7])
+    py, pm = (y - 1, 12) if m == 1 else (y, m - 1)
+    return f"{py:04d}-{pm:02d}-{SLIP_DAY:02d}", f"{y:04d}-{m:02d}-{SLIP_DAY:02d}"
+
+
+def slip_cycles(n=12):
+    """The pay cycles to offer: the one running now, then the issued ones, newest first. A cycle is named by the month it ends in."""
+    t = ist_now()
+    y, m = t.year, t.month
+    if t.day > SLIP_DAY:
+        y, m = (y + 1, 1) if m == 12 else (y, m + 1)
+    out = []
+    for k in range(n):
+        yy, mm = y, m - k
+        while mm < 1:
+            yy, mm = yy - 1, mm + 12
+        key = f"{yy:04d}-{mm:02d}"
+        st, en = slip_bounds(key)
+        out.append({"m": key, "label": f"{SLIP_DAY + 1} {MONTHS3[int(st[5:7]) - 1]} to {en[8:]} {MONTHS3[mm - 1]} {yy}" + (" (running, issues on the 28th)" if k == 0 and en > t.strftime("%Y-%m-%d") else ""), "issued": en <= t.strftime("%Y-%m-%d")})
+    return out
+
+
+MONTHS3 = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+
+
+def slip_month(m):
+    m = str(m or "").strip()
+    if re.fullmatch(r"20\d\d-(0[1-9]|1[0-2])", m):
+        return m
+    cyc = slip_cycles()
+    return next((c["m"] for c in cyc if c["issued"]), cyc[0]["m"])   # no month given: the latest issued slip
+
+
+def slip_data(uid, month, mask=True):
+    """One person's referral statement for one pay cycle (29th to 28th), by the date each earning or payout was recorded."""
+    nm = lambda n: ref_mask(n) if mask else str(n or "")
+    st, en = slip_bounds(month)
+    u = q("SELECT username FROM users WHERE id=?", (uid,))
+    rows = q("SELECT c.ts, c.month, c.base, c.pct, c.amount, b.username FROM ref_comm c LEFT JOIN users b ON b.id=c.user_id WHERE c.referrer_id=? ORDER BY c.ts", (uid,))
+    pays = q("SELECT ts, amount, note FROM ref_payout WHERE referrer_id=? ORDER BY ts", (uid,))
+    before = round(sum(r["amount"] for r in rows if r["ts"][:10] <= st) - sum(p["amount"] for p in pays if p["ts"][:10] <= st), 2)
+    inn = lambda ts: st < ts[:10] <= en
+    items = [{"date": r["ts"][:10], "person": nm(r["username"]), "for_month": r["month"], "payment": r["base"], "pct": r["pct"], "share": r["amount"]} for r in rows if inn(r["ts"])]
+    paid = [{"date": p["ts"][:10], "amount": p["amount"], "note": p["note"]} for p in pays if inn(p["ts"])]
+    earned = round(sum(i["share"] for i in items), 2)
+    got = round(sum(p["amount"] for p in paid), 2)
+    issued = en <= ist_now().strftime("%Y-%m-%d")
+    return {"name": u[0]["username"] if u else "", "month": month, "from": st, "to": en, "issued": issued, "staff": ref_is_staff(uid), "opening": before, "items": items, "earned": earned, "payouts": paid, "paid": got, "closing": round(before + earned - got, 2)}
+
+
+def slip_html(d, brand="SignalDesk"):
+    from html import escape as e
+    rs = lambda v: "₹" + format(v, ",.2f")
+    ir = "".join(f"<tr><td>{e(i['date'])}</td><td>{e(i['person'])}</td><td>{e(i['for_month'])}</td><td class=r>{rs(i['payment'])}</td><td class=r>{i['pct']:g}%</td><td class=r>{rs(i['share'])}</td></tr>" for i in d["items"]) or "<tr><td colspan=6>No earnings this month.</td></tr>"
+    pr = "".join(f"<tr><td>{e(p['date'])}</td><td>{e(p['note'] or '')}</td><td class=r>{rs(p['amount'])}</td></tr>" for p in d["payouts"]) or "<tr><td colspan=3>No payouts this month.</td></tr>"
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Payslip {e(d['to'])} - {e(d['name'])}</title>
+<style>body{{font:14px/1.5 system-ui,sans-serif;margin:0;background:#f4f5f7;color:#111}}.pg{{max-width:820px;margin:20px auto;background:#fff;padding:28px 32px;border:1px solid #ddd}}h1{{font-size:20px;margin:0}}h2{{font-size:15px;margin:22px 0 6px}}
+table{{width:100%;border-collapse:collapse}}th,td{{padding:6px 8px;border-bottom:1px solid #e5e5e5;text-align:left}}th{{background:#f0f1f3;font-size:12px}}.r{{text-align:right}}.sum td{{font-weight:600}}.sub{{color:#666;font-size:12px}}
+.bar{{max-width:820px;margin:14px auto 0;text-align:right}}button{{padding:6px 14px}}@media print{{.bar{{display:none}}body{{background:#fff}}.pg{{border:0;margin:0;padding:0}}}}</style></head><body>
+<div class="bar"><button onclick="window.print()">Print or save as PDF</button></div>
+<div class="pg"><h1>{e(brand)} payslip</h1><div class="sub">{e(d['name'])}{' (employee)' if d['staff'] else ''} &middot; Pay cycle {e(d['from'])} (after) to {e(d['to'])} &middot; {'Issued ' + e(d['to']) if d['issued'] else 'Not issued yet: figures so far, final on ' + e(d['to'])}</div>
+<h2>Summary</h2><table><tr><td>Balance brought forward</td><td class=r>{rs(d['opening'])}</td></tr><tr><td>Earned this month</td><td class=r>{rs(d['earned'])}</td></tr><tr><td>Paid out this month</td><td class=r>{rs(d['paid'])}</td></tr><tr class="sum"><td>Balance due</td><td class=r>{rs(d['closing'])}</td></tr></table>
+<h2>Earnings</h2><table><tr><th>Date</th><th>Person</th><th>For month</th><th class=r>Their payment</th><th class=r>Rate</th><th class=r>Your share</th></tr>{ir}</table>
+<h2>Payouts</h2><table><tr><th>Date</th><th>Note</th><th class=r>Amount</th></tr>{pr}</table>
+<p class="sub" style="margin-top:18px">Payslips are issued automatically on the 28th of every month and cover everything recorded from the 29th of the month before to the 28th. If a payment is removed afterwards, the slip changes with it.</p></div></body></html>"""
+
+
+@app.get("/slip", response_class=HTMLResponse)
+def page_slip(request: Request, month: str = ""):
+    u = request.state.user
+    return HTMLResponse(slip_html(slip_data(u["id"], slip_month(month))))
+
+
+@app.get("/api/admin/referrals/slip", response_class=HTMLResponse)
+def page_admin_slip(request: Request, user_id: int = 0, month: str = ""):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    if not q("SELECT 1 FROM users WHERE id=? AND role='user'", (user_id,)):
+        return JSONResponse({"error": "Choose a person."}, status_code=400)
+    return HTMLResponse(slip_html(slip_data(user_id, slip_month(month), mask=False)))
+
+
+@app.get("/api/admin/referrals/csv")
+def api_admin_ref_csv(request: Request, month: str = ""):
+    """One CSV for the whole month: every earning and payout of every referrer and employee, plus a summary line each."""
+    denied = need_admin(request)
+    if denied:
+        return denied
+    import csv, io
+    month = slip_month(month)
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["month", "referrer", "employee", "row", "date", "person", "for_month", "their_payment", "rate_pct", "amount", "note", "opening", "earned", "paid", "balance_due"])
+    for r in q("SELECT id, username FROM users WHERE role='user' ORDER BY id"):
+        d = slip_data(r["id"], month, mask=False)
+        if not (d["items"] or d["payouts"] or d["opening"]):
+            continue
+        st = "yes" if d["staff"] else "no"
+        for i in d["items"]:
+            w.writerow([month, d["name"], st, "earning", i["date"], i["person"], i["for_month"], i["payment"], i["pct"], i["share"], "", "", "", "", ""])
+        for p in d["payouts"]:
+            w.writerow([month, d["name"], st, "payout", p["date"], "", "", "", "", p["amount"], p["note"], "", "", "", ""])
+        w.writerow([month, d["name"], st, "summary", "", "", "", "", "", "", "", d["opening"], d["earned"], d["paid"], d["closing"]])
+    return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=referral_payslips_{month}.csv"})
 
 
 @app.post("/api/admin/referrals/staff")
@@ -14835,7 +14946,7 @@ AUTH_BODIES = {
 <label>Username<input id="u" autocomplete="username" required autofocus></label>
 <label>Password (at least 10 characters)<input id="p" type="password" autocomplete="new-password" minlength="10" required></label>
 <!--CODE-->
-<label>Referral code (optional)<input id="rc" autocomplete="off" maxlength="20"></label>
+<label>Referral coupon code (optional)<input id="rc" autocomplete="off" maxlength="20"></label>
 <button id="go">Create account</button><div id="msg" role="alert"></div>
 <div class="alt"><a href="/login">I already have an account</a></div></form>
 <div class="box" id="done" hidden><h1>Save your recovery key</h1>
@@ -15633,12 +15744,13 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="sub" style="margin-top:8px">Payments are recorded here by the administrator after you pay. To add or remove a view, ask the administrator.</div>
  <div class="card" style="margin-top:14px" id="rfCard"><h3>Refer and earn <span class="sub" id="rfRate"></span></h3>
   <div class="sub" id="rfNote"></div>
-  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0"><label>Your code <input id="rfCode" size="10" readonly></label><label>Your link <input id="rfLink" size="38" readonly></label><button class="btn" id="rfCopy">Copy link</button><span class="sub" id="rfMsg"></span></div>
+  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:center;margin:8px 0"><label>Your code <input id="rfCode" size="10" readonly></label><label>Your link <input id="rfLink" size="38" readonly></label><button class="btn" id="rfCopy">Copy link</button><button class="btn" id="rfWa">Refer now on WhatsApp</button><span class="sub" id="rfMsg"></span></div>
   <div class="hkpi" id="rfKpi"></div>
   <div id="rfTeam" hidden><h4 style="margin:12px 0 4px">All payments <span class="sub" id="rfTeamSum"></span></h4><div class="wrap"><table id="rfTeamT"></table></div></div>
   <div class="wrap"><table id="rfPeople"></table></div>
   <h4 style="margin:12px 0 4px">Your earnings</h4><div class="wrap"><table id="rfComms"></table></div>
   <h4 style="margin:12px 0 4px">Paid out to you</h4><div class="wrap"><table id="rfPaid"></table></div>
+  <div class="botrow" style="gap:8px;align-items:center;margin-top:10px"><label>Payslip <select id="rfSlipM"></select></label><button class="btn" id="rfSlip">Open payslip</button><span class="sub">A new payslip is issued on the 28th of every month. Print it or save it as a PDF from the page that opens.</span></div>
   <div class="sub" style="margin-top:6px">Each month you earn the percentage above of every payment the administrator records for a person who signed up with your code (employees: for every person), for as long as they keep paying. Payouts are made by the administrator and recorded here. Names of the people you refer are partly hidden.</div></div>
 </section>
 <section id="view-abilling" hidden>
@@ -15660,6 +15772,8 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
   <div class="sub" id="arMsg"></div>
   <h4 style="margin:12px 0 4px">Link a person to who referred them</h4>
   <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:flex-end"><label>Person <select id="arUser"></select></label> <button class="btn" id="arStaff">Make employee</button><label>Referrer (username or code, empty to clear) <input id="arWho" size="16"></label><button class="btn" id="arLink">Save</button><span class="sub">Applies to payments recorded from now on.</span></div>
+  <h4 style="margin:12px 0 4px">Payslips (issued on the 28th of every month)</h4>
+  <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:flex-end"><label>Pay cycle <select id="arSlipM"></select></label><button class="btn" id="arCsv">Download CSV (everyone)</button><button class="btn" id="arSlipOne">Open slip for the person chosen above</button></div>
   <h4 style="margin:12px 0 4px">Recent earnings</h4><div class="wrap"><table id="arComms"></table></div>
   <h4 style="margin:12px 0 4px">Recent payouts</h4><div class="wrap"><table id="arPaid"></table></div></div>
 </section>
@@ -16256,7 +16370,7 @@ async function billLoad(){try{if(me&&me.user.role==="admin")return abLoad();cons
  $("blNote").textContent=(d.trial_left!=null?`Free trial: every view is open until ${d.trial_ends} (${d.trial_left+1} day${d.trial_left?"s":""} including today). After that only the views below stay open. `:"")+(d.lines.length?(d.trial_left!=null?"Your plan after the trial, per month:":"The views on your account and what each costs per month."):"No paid views are chosen for you yet. Ask the administrator to set up your plan before the trial ends.");
  $("blLines").innerHTML=d.lines.length?`<thead><tr><th>View</th><th>Per month</th></tr></thead><tbody>`+d.lines.map(l=>`<tr><td>${esc(l.name)}</td><td>${l.included?"Included with Swing":rs(l.price)}</td></tr>`).join("")+`<tr><td><b>Total per month</b></td><td><b>${rs(d.monthly)}</b></td></tr></tbody>`:"";
  $("blKpi").innerHTML=`<div><span class="l">${d.trial_left!=null?"Per month after the trial":"Monthly total"}</span><span class="v">${rs(d.monthly)}</span></div><div><span class="l">Paid for ${esc(d.month)}</span><span class="v ${d.paid?"pnlup":""}">${rs(d.paid)}</span></div><div><span class="l">Balance</span><span class="v ${d.balance?"pnldn":""}">${rs(d.balance)}</span><span class="s">${stTxt[d.status]}</span></div>`;
- rfPaint(d.referral);
+ rfPaint(d.referral);cycPaint($("rfSlipM"),d.referral&&d.referral.cycles);
  $("blPays").innerHTML=d.payments.length?`<thead><tr><th>Date</th><th>For month</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+d.payments.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":"";
  }catch(e){}}
 function rfPaint(r){if(!r)return;const link=location.origin+"/signup?ref="+r.code;
@@ -16268,8 +16382,11 @@ function rfPaint(r){if(!r)return;const link=location.origin+"/signup?ref="+r.cod
  $("rfPeople").innerHTML=r.people.length?`<thead><tr><th>Person</th><th>Joined</th><th>Status</th><th>You earned</th></tr></thead><tbody>`+r.people.map(p=>`<tr><td>${esc(p.name)}</td><td>${esc(p.joined)}</td><td>${esc(p.status)}</td><td>${rs(p.earned)}</td></tr>`).join("")+"</tbody>":"";
  $("rfComms").innerHTML=r.commissions.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Their payment</th><th>Your share</th></tr></thead><tbody>`+r.commissions.map(c=>`<tr><td>${esc(c.ts)}</td><td>${esc(c.name)}</td><td>${esc(c.month)}</td><td>${rs(c.base)}</td><td>${rs(c.amount)} <span class="sub">(${c.pct}%)</span></td></tr>`).join("")+"</tbody>":"";
  $("rfPaid").innerHTML=r.payouts.length?`<thead><tr><th>Date</th><th>Amount</th><th>Note</th></tr></thead><tbody>`+r.payouts.map(p=>`<tr><td>${esc(p.ts)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td></tr>`).join("")+"</tbody>":""}
+document.getElementById("rfSlip").onclick=()=>window.open("/slip?month="+encodeURIComponent(document.getElementById("rfSlipM").value||""),"_blank");
+function cycPaint(el,cy){const keep=el.value;el.innerHTML=(cy||[]).map(c=>`<option value="${c.m}">${esc(c.label)}${c.issued?"":""}</option>`).join("");if(keep)el.value=keep}
+document.getElementById("rfWa").onclick=()=>{const l=document.getElementById("rfLink").value,c=document.getElementById("rfCode").value;const t="Join me on SignalDesk. Sign up with my referral code "+c+" using this link: "+l;window.open("https://wa.me/?text="+encodeURIComponent(t),"_blank","noopener")};
 document.getElementById("rfCopy").onclick=async()=>{const v=$("rfLink").value;try{await navigator.clipboard.writeText(v);$("rfMsg").textContent="Copied."}catch(e){$("rfLink").select();$("rfMsg").textContent="Press copy on your keyboard."}};
-async function arLoad(){try{const d=await (await api("/api/admin/referrals")).json();if(d.error)return;
+async function arLoad(){try{const d=await (await api("/api/admin/referrals")).json();if(d.error)return;cycPaint($("arSlipM"),d.cycles);
  $("arRate").textContent=d.pct+"% of every payment (employees get "+d.pct_staff+"% of every payment from everyone; set REFERRAL_PCT and REFERRAL_PCT_EMPLOYEE on the server to change them)";
  $("arKpi").innerHTML=`<div><span class="l">Earned by referrers</span><span class="v">${rs(d.earned)}</span></div><div><span class="l">Paid out</span><span class="v pnlup">${rs(d.paid)}</span></div><div><span class="l">Waiting to be paid</span><span class="v ${d.pending?"pnldn":""}">${rs(d.pending)}</span></div>`;
  $("arTable").innerHTML=d.rows.length?`<thead><tr><th>Referrer</th><th>Share</th><th>Code</th><th>Referred</th><th>Earned</th><th>Paid</th><th>Waiting</th><th>Pay out</th></tr></thead><tbody>`+d.rows.map(r=>`<tr><td><b>${esc(r.username)}</b>${r.active?"":' <span class="sub">(off)</span>'}${r.staff?' <span class="sub">employee</span>':""}</td><td>${r.pct}%</td><td>${esc(r.code)}</td><td>${r.referred}</td><td>${rs(r.earned)}</td><td>${rs(r.paid)}</td><td class="${r.pending?"pnldn":""}">${rs(r.pending)}</td><td style="white-space:nowrap"><input data-po="${r.id}" size="7" inputmode="decimal" value="${r.pending||""}"> <button class="mini" data-pset="${r.id}">Record payout</button> <button class="mini" data-pstaff="${r.id}" data-on="${r.staff?0:1}">${r.staff?"Remove employee":"Make employee"}</button></td></tr>`).join("")+"</tbody>":"";
@@ -16292,6 +16409,8 @@ document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
  else if(b.dataset.pd){if(confirm("Remove this payment? Any referral commission on it is removed too.")){await api("/api/admin/billing/pay/"+encodeURIComponent(b.dataset.pd),{method:"DELETE"});abLoad()}}
  else if(b.dataset.pset){const i=document.querySelector(`#arTable [data-po="${b.dataset.pset}"]`);const r=await send("POST","/api/admin/referrals/payout",{user_id:b.dataset.pset,amount:i.value});$("arMsg").textContent=r.error||"Payout recorded.";arLoad()}
  else if(b.dataset.pstaff){const r=await send("POST","/api/admin/referrals/staff",{user_id:b.dataset.pstaff,on:b.dataset.on==="1"});$("arMsg").textContent=r.error||"Saved.";arLoad()}
+ else if(b.id==="arCsv"){location.href="/api/admin/referrals/csv?month="+encodeURIComponent($("arSlipM").value||"")}
+ else if(b.id==="arSlipOne"){window.open("/api/admin/referrals/slip?user_id="+encodeURIComponent($("arUser").value)+"&month="+encodeURIComponent($("arSlipM").value||""),"_blank")}
  else if(b.id==="arStaff"){const r=await send("POST","/api/admin/referrals/staff",{user_id:$("arUser").value,on:true});$("arMsg").textContent=r.error||"Marked as employee.";arLoad()}
  else if(b.dataset.prm){if(confirm("Remove this payout record?")){await api("/api/admin/referrals/payout/"+encodeURIComponent(b.dataset.prm),{method:"DELETE"});arLoad()}}
  else if(b.id==="arLink"){const r=await send("POST","/api/admin/referrals/link",{user_id:$("arUser").value,referrer:$("arWho").value});$("arMsg").textContent=r.error||(r.referrer?"Linked to "+r.referrer+".":"Referrer cleared.");if(!r.error){$("arWho").value="";$("arUser").innerHTML="";abLoad()}}};
