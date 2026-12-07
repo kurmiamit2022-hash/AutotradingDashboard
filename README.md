@@ -497,3 +497,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Stock options autopilot: chart stops (build 2026-12-07j)
 - The F&O stock options autopilot's early-mover entries now use the stop and targets T1 to T4 that the stock's 5 minute chart shows for its latest signal. A stock is traded only if that chart has an open signal in the trade's direction (not stopped out, no target reached yet) and the price is not already a full stop-distance past its entry or next to its stop. Otherwise it is skipped and the reason is logged.
 - The setting `AUTO_MOM_ATR` is no longer used. Replay and Backtest of this autopilot use the same rule.
+
+## Order PIN once per login (build 2026-12-07k)
+- In the order window, the first live order of a login asks for the order PIN; later live orders in the same login place straight after the review. Signing out, signing in again (including on another device), changing the password or PIN, or a server restart asks for the PIN again. Cancelling an order, placing a stop-loss, arming an autopilot and the other PIN-protected actions still ask for the PIN every time.

@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07j"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07k"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3481,6 +3481,18 @@ def paper_id():
 
 def public(o):
     return {k: v for k, v in o.items() if k not in ("token", "key", "t", "user")}
+
+
+PIN_OK = {}   # (user id, hash of the session cookie) -> when the order PIN was last entered correctly in that login; asked again after signing in again
+
+
+def pin_key(request, u):
+    return (u["id"], sha(request.cookies.get("sid", "")))
+
+
+def pin_forget(uid):
+    for k in [k for k in PIN_OK if k[0] == uid]:
+        PIN_OK.pop(k, None)
 
 
 def pin_error(u, pin, live):
@@ -8955,6 +8967,7 @@ def api_logout(request: Request):
         except Exception:
             pass
         x("DELETE FROM sessions WHERE token_hash=?", (sha(tok),))
+        pin_forget(request.state.user["id"]) if getattr(request.state, "user", None) else None
     resp = JSONResponse({"ok": True})
     resp.delete_cookie("sid", path="/")
     return resp
@@ -9159,6 +9172,7 @@ def api_forgot(request: Request, payload: dict = Body(...)):
     x("UPDATE users SET pw_hash=? WHERE id=?", (hash_secret(pw), uid))
     x("DELETE FROM sessions WHERE user_id=?", (uid,))
     PIN_STATE.pop(uid, None)
+    pin_forget(uid)
     DEFAULT_PW_USERS.discard(uid)
     return {"ok": True, "recovery_key": set_recovery(uid)}  # a recovery key works once; here is the next one
 
@@ -9229,6 +9243,7 @@ def api_forgot_email_verify(request: Request, payload: dict = Body(...)):
     x("UPDATE users SET pw_hash=? WHERE id=?", (hash_secret(pw), uid))
     x("DELETE FROM sessions WHERE user_id=?", (uid,))
     PIN_STATE.pop(uid, None)
+    pin_forget(uid)
     DEFAULT_PW_USERS.discard(uid)
     return {"ok": True}
 
@@ -14647,7 +14662,7 @@ def api_preview(request: Request, payload: dict = Body(...)):
         for k in [k for k, v in PENDING.items() if v["exp"] < now]:
             PENDING.pop(k, None)
         PENDING[token] = {"order": order, "exp": now + 90, "user": u["id"]}
-    return {"token": token, "lines": lines, "warnings": warnings, "mode": order["mode"]}
+    return {"token": token, "lines": lines, "warnings": warnings, "mode": order["mode"], "pin_needed": order["mode"] == "live" and pin_key(request, u) not in PIN_OK}
 
 
 @app.post("/api/orders/confirm")
@@ -14659,9 +14674,17 @@ def api_confirm(request: Request, payload: dict = Body(...)):
     if not item or item["exp"] < time.time() or item["user"] != u["id"]:
         return {"error": "This review expired or was already used. Review the order again."}
     live = item["order"]["mode"] == "live"
-    err = pin_error(u, payload.get("pin"), live)
+    pk = pin_key(request, u)
+    if live and pk in PIN_OK and not str(payload.get("pin") or ""):
+        err = None   # the PIN was already entered in this login
+    elif live and not str(payload.get("pin") or ""):
+        return {"error": "Enter your order PIN.", "pin_needed": True}
+    else:
+        err = pin_error(u, payload.get("pin"), live)
     if err:
-        return {"error": err}
+        return {"error": err, "pin_needed": True}
+    if live:
+        PIN_OK[pk] = time.time()
     if live and user_mode(u)[0] != "live":
         return {"error": "Live trading is no longer enabled for your account."}
     if live and not order_open_now(item["order"]["symbol"]):
@@ -14812,6 +14835,7 @@ def api_pin(request: Request, payload: dict = Body(...)):
         return {"error": "The order PIN needs 4 to 32 characters."}
     x("UPDATE users SET pin_hash=? WHERE id=?", (hash_secret(pin), u["id"]))
     PIN_STATE.pop(u["id"], None)
+    pin_forget(u["id"])
     return {"ok": True}
 
 
@@ -17549,11 +17573,11 @@ $("tkReviewBtn").onclick=async()=>{
  if(d.error){$("tkMsg").textContent=d.error;return}
  tkToken=d.token;$("tkReview").hidden=false;
  $("tkReview").innerHTML=d.lines.map(l=>`<div><span>${esc(l[0])}</span><b>${esc(l[1])}</b></div>`).join("")+d.warnings.map(w=>`<p class="warn">${esc(w)}</p>`).join("");
- $("tkConfirm").hidden=d.mode!=="live";$("tkPinL").hidden=d.mode!=="live";$("tkPlace").hidden=false;$("tkReviewBtn").hidden=true;
- $("tkMsg").textContent=(d.mode==="live"?"Check the details, enter your PIN and place the order. This review is valid for 90 seconds.":"Check the details and place the order. This review is valid for 90 seconds.")};
+ $("tkConfirm").hidden=!(d.mode==="live"&&d.pin_needed);$("tkPinL").hidden=!(d.mode==="live"&&d.pin_needed);$("tkPlace").hidden=false;$("tkReviewBtn").hidden=true;
+ $("tkMsg").textContent=(d.mode==="live"&&d.pin_needed?"Check the details, enter your PIN and place the order. This review is valid for 90 seconds.":"Check the details and place the order. This review is valid for 90 seconds.")};
 $("tkPlace").onclick=async()=>{const b=$("tkPlace");b.disabled=true;
  try{const d=await post("/api/orders/confirm",{token:tkToken,pin:$("tkPin").value});
-  if(d.error){$("tkMsg").textContent=d.error;return}
+  if(d.error){$("tkMsg").textContent=d.error;if(d.pin_needed){$("tkConfirm").hidden=false;$("tkPinL").hidden=false}return}
   $("tkMsg").textContent=`Order sent. ID ${d.order.id}, status ${d.order.status}.`+(d.order.sl?" Place the stop-loss from the Portfolio tab once it is filled.":"");
   if(!$("tkCopyL").hidden&&$("tkCopy").checked){$("tkMsg").textContent+=" "+await copyOrder(d.order.id)}
   tkToken=null;$("tkPlace").hidden=true;$("tkConfirm").hidden=true;$("tkPin").value="";loadOrders()}
