@@ -487,3 +487,13 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Emails visible to the admin (build 2026-12-07g)
 - Admin, Users tab: new Email column. Admin Billing, people table: the email under each name. The referral CSV has a referrer_email column. Only the administrator sees emails; they are not shown to other users or on payslips. People who signed up before the email check show a dash.
+
+## Diagnostics download (build 2026-12-07h)
+- Admin tab, under Add user: "Download diagnostics" (last 1, 2 or 5 days). It gives one JSON file with recent trades (entry, stop, targets, option prices, exit reasons), the autopilot logs, the autopilot settings in force, a few server settings and the feed status. Keys, tokens, PINs, broker order ids and emails are left out. Admins only.
+
+## Early-mover start time (build 2026-12-07i)
+- The F&O stock options autopilot's early-mover entries now start at 09:25 (new server setting `AUTO_MOM_START`, default 09:25; they end at `AUTO_MOM_END`, default 10:30). The Replay and Backtest of that autopilot use the same start. Other autopilots keep their own start times.
+
+## Stock options autopilot: chart stops (build 2026-12-07j)
+- The F&O stock options autopilot's early-mover entries now use the stop and targets T1 to T4 that the stock's 5 minute chart shows for its latest signal. A stock is traded only if that chart has an open signal in the trade's direction (not stopped out, no target reached yet) and the price is not already a full stop-distance past its entry or next to its stop. Otherwise it is skipped and the reason is logged.
+- The setting `AUTO_MOM_ATR` is no longer used. Replay and Backtest of this autopilot use the same rule.

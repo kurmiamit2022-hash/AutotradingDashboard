@@ -2358,7 +2358,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-07j"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4200,6 +4200,7 @@ def cont_window_open():
 AUTO_MOVE_MIN = float(os.getenv("AUTO_MOVE_MIN", "1.8"))   # the scanner autopilot only trades stocks whose move today (up or down) is between these percentages
 AUTO_MOVE_MAX = float(os.getenv("AUTO_MOVE_MAX", "3.6"))
 AUTO_MOM = os.getenv("AUTO_MOM", "1") != "0"   # extra OR entry for the stock autopilot: a big mover early in the day, with no indicator signal needed
+AUTO_MOM_START = os.getenv("AUTO_MOM_START", "09:25")   # such entries are only taken from this time (the first minutes after the open are too jumpy)
 AUTO_MOM_END = os.getenv("AUTO_MOM_END", "10:30")   # such entries are only taken before this time
 AUTO_MOM_PCT = float(os.getenv("AUTO_MOM_PCT", "1.8"))   # a stock must have moved at least this percent either way ...
 AUTO_MOM_MAX = float(os.getenv("AUTO_MOM_MAX", "3.6"))   # ... and not more than this (a stock that has run further is not chased)
@@ -4237,7 +4238,7 @@ def bot_rules(kind):
 
 
 def mom_window_open():
-    return AUTO_MOM and "09:15" <= ist_now().strftime("%H:%M") < AUTO_MOM_END
+    return AUTO_MOM and AUTO_MOM_START <= ist_now().strftime("%H:%M") < AUTO_MOM_END
 
 
 def nifty_sentiment():
@@ -4269,7 +4270,7 @@ def mom_hot(avg, nside):
 def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
     """Before AUTO_MOM_END, by the NIFTY trend. NIFTY down: a PE on stocks in the AUTO_MOM_TOP worst sectors and a CE on stocks in the AUTO_MOM_COUNTER best sector.
     NIFTY up: a CE on stocks in the AUTO_MOM_TOP best sectors and a PE on stocks in the AUTO_MOM_COUNTER worst sector. The stock itself must have moved more than
-    AUTO_MOM_PCT percent the same way as its sector. The trades that go with NIFTY come first. Stop and targets are from the stock's own range."""
+    AUTO_MOM_PCT percent the same way as its sector. The trades that go with NIFTY come first. The stock must also have an open signal on its 5 minute chart in the same direction, and the stop and targets are the chart's."""
     out = []
     if kind != "scanner" or not rows or not mom_window_open():
         return out
@@ -4306,14 +4307,20 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
         sg = 1 if side == "BUY" else -1
         aligned = nside == side   # goes the same way as NIFTY
         why = f"{sec} is one of the top {hot[sec]} sectors ({avg[sec]:+.2f}%) and the stock moved {m:+.2f}%"
-        it = INTERNAL.get((sym, "5m")) or {}
-        atr = it.get("atr")
         px = float(r.get("ltp") or r["close"])
-        if not atr or atr <= 0:
-            no(f"{sym} early mover", "no average range yet, skipped")
+        # the stop and targets are the ones the chart shows for this stock's latest signal, in the same direction (nothing is traded without one)
+        if r.get("side") != side or (r.get("signal") or "–") == "–" or r.get("sl_hit") or not r.get("entry") or not r.get("sl") or not all(r.get(f"tp{i}") for i in range(1, 5)):
+            no(f"{sym} early mover", f"skipped: no open {side} signal on its 5 minute chart, so there is no chart stop to use")
             continue
-        risk = max(1.0, min(3.0, AUTO_MOM_ATR)) * float(atr)
-        lv = {"sl": round(px - sg * risk, 2), **{f"tp{i}": round(px + sg * risk * i, 2) for i in range(1, 5)}}
+        if r.get("hits"):
+            no(f"{sym} early mover", "skipped: its chart signal has already reached a target")
+            continue
+        risk = abs(float(r["entry"]) - float(r["sl"]))
+        moved = (px - float(r["entry"])) * sg
+        if not risk or moved >= risk or moved <= -0.8 * risk:
+            no(f"{sym} early mover", "skipped: the price is already a full stop-distance past the signal's entry, or next to its stop")
+            continue
+        lv = {"sl": round(float(r["sl"]), 2), **{f"tp{i}": round(float(r[f"tp{i}"]), 2) for i in range(1, 5)}}
         g = None
         try:
             if cctx:
@@ -4336,7 +4343,7 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
                     "taken": bool(done), "time": ist_now().strftime("%H:%M"), "status": "taken" if done else "passed" if passed else "open", "reason": passed,
                     "chg": round(m, 2), "sector": sec,
                     "mom": (1 if aligned else 0, abs(m)),
-                    "note": f"early mover: {why}, so a {'CE' if side == 'BUY' else 'PE'}; {ntxt}, {'with' if aligned else 'against'} this trade; no signal needed"})
+                    "note": f"early mover: {why}, so a {'CE' if side == 'BUY' else 'PE'}; {ntxt}, {'with' if aligned else 'against'} this trade; stop and targets as on the chart"})
     if against and not day:
         no("early movers", f"{against} stock{'s' if against != 1 else ''} in the top sectors moved against their sector and {'were' if against != 1 else 'was'} skipped")
     return out
@@ -11891,6 +11898,47 @@ def api_admin_ref_csv(request: Request, month: str = ""):
     return Response(out.getvalue(), media_type="text/csv", headers={"Content-Disposition": f"attachment; filename=referral_payslips_{month}.csv"})
 
 
+# ── Diagnostics: one file the administrator downloads (and can attach to a chat) with recent trades, autopilot logs and the settings in force. Nothing secret goes in it. ──
+DIAG_BAD = ("id", "orderid", "token", "pin", "key", "secret", "pass", "raw", "resp", "hash", "cred", "cookie", "proxy", "client", "auth", "otp", "mail", "phone")
+DIAG_ENV = ("AUTO_MOM_START", "AUTO_MOM_END", "AUTO_MOM_PCT", "AUTO_MOM_MAX", "AUTO_MOM_TOP", "AUTO_MOM_COUNTER", "AUTO_MOM_ATR", "AUTO_MOVE_MIN", "AUTO_MOVE_MAX", "AUTO_SENT_MIN",
+            "OPTBOT_MAX_LOSS_PCT", "OPTBOT_LAST_ENTRY", "OPTBOT_SQUAREOFF", "DELTA_NEED_OPT", "DELTA_NEED_FUT", "REFERRAL_PCT", "REFERRAL_PCT_EMPLOYEE")
+
+
+def diag_clean(d, depth=0):
+    """Drop anything that could be a secret or an identifier from a record; the rest is kept as it is."""
+    if isinstance(d, dict):
+        return {k: diag_clean(v, depth + 1) for k, v in d.items() if not any(b == k.lower() or k.lower().endswith("_" + b) or k.lower().startswith(b + "_") or (len(b) > 3 and b in k.lower()) for b in DIAG_BAD)} if depth < 4 else {}
+    if isinstance(d, (list, tuple)):
+        return [diag_clean(v, depth + 1) for v in list(d)[:60]]
+    return d if isinstance(d, (str, int, float, bool)) or d is None else str(d)
+
+
+@app.get("/api/admin/diagnostics")
+def api_admin_diagnostics(request: Request, days: int = 2):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    days = max(1, min(int(days), 14))
+    since = (ist_now() - timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    names = {r["id"]: r["username"] for r in q("SELECT id, username FROM users")}
+    with ORDER_LOCK:
+        orders = [dict(o) for o in ORDERS if str(o.get("date") or "") >= since]
+    trades = []
+    for o in orders[-600:]:
+        c = diag_clean(o)
+        c["user"] = names.get(o.get("user"), "?")
+        trades.append(c)
+    cfgs = []
+    for (uid, kind), cfg in list(OPTBOT.items()):
+        cfgs.append({"user": names.get(uid, "?"), "autopilot": kind, **diag_clean({k: v for k, v in cfg.items() if not isinstance(v, (dict, list)) or k in ("sectors",)})})
+    logs = [{**{k: v for k, v in e.items() if k != "uid"}, "user": names.get(e.get("uid"), "?")} for e in list(OPTBOT_LOG)] + \
+           [{**{k: v for k, v in e.items() if k != "uid"}, "user": names.get(e.get("uid"), "?")} for e in list(FUT_LOG)]
+    body = {"build": BUILD_ID, "made": ist_now().strftime("%Y-%m-%d %H:%M:%S IST"), "days": days, "feed": diag_clean({k: FEED.get(k) for k in ("source", "error", "count", "t")}),
+            "env": {k: os.getenv(k) for k in DIAG_ENV if os.getenv(k) is not None}, "autopilot_settings": cfgs, "trades": trades, "autopilot_log": logs}
+    return Response(json.dumps(body, indent=1, default=str), media_type="application/json",
+                    headers={"Content-Disposition": f"attachment; filename=diagnostics_{ist_now().strftime('%Y%m%d_%H%M')}.json"})
+
+
 @app.post("/api/admin/referrals/staff")
 def api_admin_ref_staff(request: Request, payload: dict = Body(...)):
     """Mark a person as an employee (higher share, and can see every payment) or take it away. Past earnings keep the share they were made at."""
@@ -12950,12 +12998,13 @@ def replay_mom_cands(data, syms, day, T, endt):
         side = "BUY" if hot[sec] == "gainers" else "SELL"
         if (m > 0) != (side == "BUY"):
             continue
-        at = float(S5["atr"][k5])
-        if not at == at or at <= 0:
+        g = replay_state(S5, k5)   # the chart's own latest signal for the stock, as it stood at this candle
+        if not g or g["side"] != side or not g["open"] or g["hits"] or not g.get("risk"):
             continue
         sg = 1 if side == "BUY" else -1
-        risk = max(1.0, min(3.0, AUTO_MOM_ATR)) * at
-        g = {"side": side, "dir": sg, "entry": ltp, "sl": ltp - sg * risk, "tps": [ltp + sg * risk * i for i in range(1, 5)], "risk": risk, "date": day, "time": endt, "j": k5, "hits": 0, "open": True, "bars_ago": 0}
+        moved = (ltp - g["entry"]) * sg
+        if moved >= g["risk"] or moved <= -0.8 * g["risk"]:
+            continue
         out.append({"symbol": s_, "tf": "5m", "g": g, "px": ltp, "key": (s_, "mom", day, side), "etype": "momentum", "dist": 0.0, "at": endt, "chg": m, "S5": S5, "k5": k5, "sts": int(S5["ts"][k5]),
                     "mom": (1 if nside == side else 0, abs(m))})
     return out, None
@@ -13036,7 +13085,7 @@ def replay_run(data, kind, day, cfg):
         return {"error": f"No candles for {day} in the data loaded."}
     ref = max(steps, key=lambda s: len(steps[s]))
     grid = [(data[ref]["5m"]["close_ts"][k], data[ref]["5m"]["tm"][k]) for k in steps[ref]]
-    first = OPTBOT_FIRST_ENTRY.strftime("%H:%M")
+    first = max(OPTBOT_FIRST_ENTRY.strftime("%H:%M"), AUTO_MOM_START) if mom else OPTBOT_FIRST_ENTRY.strftime("%H:%M")
     last = OPTBOT_LAST_ENTRY.strftime("%H:%M")
     seen, signals, skips, trades, taken_keys = set(), [], {}, [], set()
     sigmap = {}
@@ -16053,7 +16102,8 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
  <div class="card"><h3>Everyone's orders today</h3><div class="wrap"><table id="admOrd"></table></div></div>
  <div class="card"><h3>Add a user</h3>
   <div class="grid2" style="margin-bottom:0"><label>Username<input id="nuName" autocomplete="off"></label><label>Temporary password (at least 10 characters)<input id="nuPw" type="password" autocomplete="new-password"></label></div>
-  <div class="tkbtns"><select id="nuRole" aria-label="Role"><option value="user">User</option><option value="admin">Admin</option></select><button class="btn" id="addUser">Add user</button></div></div>
+  <div class="tkbtns"><select id="nuRole" aria-label="Role"><option value="user">User</option><option value="admin">Admin</option></select><button class="btn" id="addUser">Add user</button></div>
+  <div class="botrow" style="gap:8px;align-items:center;margin-top:10px"><label>Last <select id="dgDays"><option value="1">1 day</option><option value="2" selected>2 days</option><option value="5">5 days</option></select></label><button class="btn" id="dgGo">Download diagnostics</button><span class="sub">Recent trades, autopilot logs and settings in one file, without keys, PINs or personal details.</span></div></div>
  <div class="wrap"><table id="usrTable"></table></div>
  <div class="note" id="admNote">Anyone can create their own account unless you set ALLOW_SIGNUP=0 (or require an invite code with SIGNUP_CODE). New accounts start in paper mode. Live trading is off for every new user until you enable it here, and it also needs LIVE_TRADING=1 on the server. Brokers allow one static IP per client, and sharing it is limited to family members. A platform that trades for unrelated clients has to be an exchange-empanelled algo provider. Enable live trading only where that is allowed, and check with your brokers.</div>
 </section>
@@ -17702,6 +17752,7 @@ $("limClose").onclick=()=>$("limDlg").close();
 $("ssOpen").onclick=()=>ssSet({start:$("ssFrom").value,end:$("ssTo").value});$("ssClear").onclick=()=>ssSet({clear:true});$("oipGo").onclick=oipCheck;$("memGo").onclick=memCheck;$("srcDhan").onclick=()=>srcSet("dhan");$("srcYahoo").onclick=()=>srcSet("yahoo");
 $("limSave").onclick=async()=>{const d=await send("PATCH","/api/admin/users/"+limUser.id,{caps:{max_order_value:$("limValue").value,max_qty:$("limQty").value,max_orders:$("limOrders").value,max_fut_lots:$("limLots").value,max_fut_value:$("limFut").value,allow_option_selling:$("limSell").value==="1"}});
  if(d.error){$("limMsg").textContent=d.error;return}$("limDlg").close();loadUsers()};
+$("dgGo").onclick=()=>{location.href="/api/admin/diagnostics?days="+$("dgDays").value};
 $("addUser").onclick=async()=>{const d=await send("POST","/api/admin/users",{username:$("nuName").value,password:$("nuPw").value,role:$("nuRole").value});$("admNote").textContent=d.error||"User added. Live trading is off for them until you enable it.";if(!d.error){$("nuName").value="";$("nuPw").value=""}loadUsers()};
 let hReq=0,hTimer=null,hDeb=null;
 const pct=n=>n==null?"–":n.toFixed(1)+"%";
