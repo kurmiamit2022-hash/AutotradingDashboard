@@ -531,3 +531,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-08d: charts and the day's trades on the Signals tab
 - Every live and waiting card has a small chart of the stock (last 48 five-minute candles, or 40 daily candles for the futures) with lines for entry, stop, T1 and T2, and an "Open full chart" button. Candles come from the normal chart service and are reused for a minute.
 - Older trades sit below the live cards as a table for the rest of the day: time, symbol, trade, entry, stop, T1, move, what happened (stop hit, reached T1, older signal, past T1, or no longer meets the rules), and a Chart button. A trade that disappears from the feed stays on the list. The list is saved in the database, so a restart keeps it, and it starts empty each morning.
+
+## Build 2026-12-08e: separate tabs inside Signals, and Swing Daily
+- The Signals page now has four tabs with live counts: Stock Options, Futures, NIFTY and Swing Daily. Only the chosen tab is shown, and the choice is remembered. A tab pulses when it holds a new trade.
+- Swing Daily: daily signals from the last 4 daily candles (SG_SWING_BARS) whose own day's delta score is at +20 or more for a buy, or -20 or less for a sell (SG_SWING_DELTA). Delta is only kept for the last few days, so older signals cannot be checked and are left out. A signal from today whose day is not over yet and is below the line waits under "Waiting for confirmation". A finished day below the line is not listed. Cards show a daily chart, the daily signal date and the delta bar; older and finished ones go in the table below.
+
+## Build 2026-12-08f: the signal is highlighted in yellow
+- On every Signals chart the candle where the signal fired gets a yellow band, a yellow outline, an arrow and a "Signal" label. The chart window moves back to include it, even when the signal is hours old. The card also shows a yellow "Signal 10:05 · 5m" chip.
+- The candle is found by the signal time (daily signals by their date). Futures cards show only the chip, as their signal is daily while the chart is 15 minute.

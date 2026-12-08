@@ -2428,7 +2428,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-08d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-08f"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13704,6 +13704,8 @@ SG_MOVE_MIN = float(os.getenv("SG_MOVE_MIN", "1.5"))
 SG_MOVE_MAX = float(os.getenv("SG_MOVE_MAX", "3.5"))
 SG_NEW_SECS = int(os.getenv("SG_NEW_SECS", "600"))        # a trade is flagged NEW for this long after it first shows up
 SG_FRESH_BARS = int(os.getenv("SG_FRESH_BARS", "2"))      # a stock signal is live while it is at most this many 5 minute candles old
+SG_SWING_DELTA = float(os.getenv("SG_SWING_DELTA", "20"))  # daily swing: the signal day's delta score must be this much in the trade's direction
+SG_SWING_BARS = int(os.getenv("SG_SWING_BARS", "4"))      # daily signals from the last this many daily candles (today included)
 SG_USER = {"id": 0, "role": "user", "caps": {"max_qty": 10 ** 9, "max_order_value": 10 ** 12}}   # the feed belongs to nobody: it is the same for everyone
 SG = {"t": 0.0, "data": None, "boot": time.time(), "seen": {}, "day": "", "err": None}
 SG_OPT = {}   # symbol -> (time, chain) so the option prices are not asked for again and again
@@ -13779,6 +13781,43 @@ def sg_stock_options(today, now_hm):
     return out
 
 
+def sg_swing(today, now_hm):
+    """Daily signals from the last SG_SWING_BARS days whose own day's delta score is SG_SWING_DELTA or more in the trade's direction (buy at +, sell at -). Delta is only kept for the last few days, so older signals cannot be checked and are left out."""
+    out = []
+    for r in auto_rows("scanner", "1d") or []:
+        sym, side, sig = r["symbol"], r.get("side"), r.get("signal") or "–"
+        if sig == "–" or side not in ("BUY", "SELL") or not r.get("entry") or not r.get("sl") or r.get("bars_ago") is None or r["bars_ago"] > SG_SWING_BARS - 1 or not r.get("signal_date"):
+            continue
+        day = r["signal_date"]
+        x = delta_series(sym, "1d", [pd.Timestamp(day)])[0]
+        if not x or x[0] + x[1] <= 0:
+            continue   # nothing was collected for that day
+        score = round((x[0] - x[1]) / (x[0] + x[1]) * 100, 0)
+        ok = score >= SG_SWING_DELTA if side == "BUY" else score <= -SG_SWING_DELTA
+        if not ok and day != today:
+            continue   # a finished day's delta will not change
+        px = float(r.get("ltp") or r["close"])
+        lv = {k: r.get(k) for k in ("sl", "tp1", "tp2", "tp3", "tp4")}
+        if not all(lv.values()):
+            continue
+        why, grp = None, "live"
+        if r.get("sl_hit"):
+            why, grp = "stop was hit", "done"
+        elif r.get("hits"):
+            why, grp = f"already reached T{r['hits']}", "done"
+        elif (side == "BUY" and not (lv["sl"] < px < lv["tp1"])) or (side == "SELL" and not (lv["tp1"] < px < lv["sl"])):
+            why, grp = "price is past T1 or the stop", "done"
+        if grp == "live" and not ok:
+            grp, why = "wait", f"waiting for delta: today's delta {score:+.0f}, needs {'+' if side == 'BUY' else '-'}{SG_SWING_DELTA:g} (the day is not over)"
+        dl = {"ok": bool(ok), "score": score, "need": SG_SWING_DELTA, "text": f"{day} delta {score:+.0f}"}
+        mv = r.get("ltp_chg", r.get("chg"))
+        cf = r.get("conf") or {}
+        out.append({"cat": "swing", "id": f"swing|{day}|{sym}|{side}", "symbol": sym, "side": side, "right": "LONG" if side == "BUY" else "SHORT", "time": pd.Timestamp(day).strftime("%d %b"), "ago": r["bars_ago"],
+                    "entry": r["entry"], "px": round(px, 2), "sl": lv["sl"], "t": [lv["tp1"], lv["tp2"], lv["tp3"], lv["tp4"]], "chg": None if mv is None else round(float(mv), 2), "sector": r.get("sector") or sector_of(sym),
+                    "grade": cf.get("g"), "delta": dl, "option": {"lot": bt_lot_for(sym)}, "group": grp, "reason": why, "tf": "1d", "sdate": day})
+    return out
+
+
 def sg_futures(today, now_hm):
     """The swing futures autopilot's manual list: signals with the move band and the 15 minute delta rule."""
     out = []
@@ -13834,7 +13873,7 @@ def sg_build():
         except Exception:
             SG["keep"] = {}
     parts, errs = {}, []
-    for name, fn in (("stock", sg_stock_options), ("future", sg_futures), ("nifty", sg_nifty)):
+    for name, fn in (("stock", sg_stock_options), ("future", sg_futures), ("nifty", sg_nifty), ("swing", sg_swing)):
         try:
             parts[name] = fn(today, hm)
         except Exception as e:
@@ -13890,9 +13929,10 @@ def api_signaltab(request: Request):
             sg_build()
         except Exception as e:
             print("signals:", e, flush=True)
-    d = SG["data"] or {"stock": [], "future": [], "nifty": []}
-    return {"now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "error": SG["err"],
-            "rules": {"stock": f"5 minute signals on stocks up or down {SG_MOVE_MIN:g}% to {SG_MOVE_MAX:g}% today, with the delta rule", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups"},
+    d = SG["data"] or {"stock": [], "future": [], "nifty": [], "swing": []}
+    return {"now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
+            "rules": {"stock": f"5 minute signals on stocks up or down {SG_MOVE_MIN:g}% to {SG_MOVE_MAX:g}% today, with the delta rule", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups",
+                      "swing": f"Daily signals from the last {SG_SWING_BARS} days with the day's delta at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
             "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
 
 
@@ -16238,9 +16278,10 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .sg-hero .sub{color:#b6c3dd;margin-top:4px;font-size:13px}
 .sg-tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
 .sg-pill{display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.16);color:#eaf2ff;font-size:13px;cursor:pointer}
+.sg-pill{font:inherit}.sg-pill.sg-tab[aria-selected=true],.sg-pill.sg-tab[aria-selected=true].hot{background:#fff;color:#0f172a;border-color:#fff;box-shadow:0 2px 10px rgba(0,0,0,.25)}.sg-tab b{background:rgba(255,255,255,.2);border-radius:999px;padding:0 8px}.sg-tab[aria-selected=true] b{background:#0f172a;color:#fff}
 .sg-pill b{font-size:15px}.sg-pill.hot{background:rgba(245,158,11,.22);border-color:rgba(245,158,11,.8);animation:sgGlowS 1.1s ease-in-out infinite}
 .sg-sec{margin:0 0 22px}.sg-sech{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-radius:14px 14px 0 0;color:#fff}
-.sg-sech.stock{background:linear-gradient(90deg,#0f766e,#14b8a6)}.sg-sech.future{background:linear-gradient(90deg,#4338ca,#7c3aed)}.sg-sech.nifty{background:linear-gradient(90deg,#b45309,#f59e0b)}
+.sg-sech.stock{background:linear-gradient(90deg,#0f766e,#14b8a6)}.sg-sech.future{background:linear-gradient(90deg,#4338ca,#7c3aed)}.sg-sech.nifty{background:linear-gradient(90deg,#b45309,#f59e0b)}.sg-sech.swing{background:linear-gradient(90deg,#0369a1,#0ea5e9)}
 .sg-sech h3{margin:0;font-size:17px}.sg-sech .ru{font-size:12px;opacity:.9;flex:1 1 240px}
 .sg-cnt{font-weight:800;font-size:13px;padding:3px 11px;border-radius:999px;background:rgba(255,255,255,.22)}.sg-cnt.hot{background:#fff;color:#b45309;animation:sgGlowS 1.1s ease-in-out infinite}
 .sg-body{border:1px solid var(--line);border-top:0;border-radius:0 0 14px 14px;background:var(--panel);padding:14px}
@@ -16257,7 +16298,8 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .sgc-tag{font-size:12px;font-weight:800;padding:3px 9px;border-radius:8px;color:#fff;background:var(--sgb)}.s .sgc-tag{background:var(--sgs)}
 .sgc-new{margin-left:auto;font-size:11px;font-weight:900;letter-spacing:1.4px;padding:3px 9px;border-radius:999px;color:#451a03;background:var(--sga);animation:sgBlink .8s steps(2,start) infinite}
 .sgc-meta{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0 10px;font-size:12px;color:var(--mute)}
-.sgc-meta span{padding:2px 8px;border-radius:999px;background:var(--flat)}.sgc-meta .up{color:var(--buy)}.sgc-meta .dn{color:var(--sell)}
+.sgc-meta span{padding:2px 8px;border-radius:999px;background:var(--flat)}.sgc-meta .sig{background:rgba(250,204,21,.22);color:#a16207;font-weight:700}:root[data-theme=dark] .sgc-meta .sig{color:#facc15}@media(prefers-color-scheme:dark){:root:not([data-theme=light]) .sgc-meta .sig{color:#facc15}}
+.sgc-meta .up{color:var(--buy)}.sgc-meta .dn{color:var(--sell)}
 .sgc-lad{display:grid;grid-template-columns:repeat(12,1fr);gap:6px}
 .sgc-lad div{grid-column:span 3;text-align:center;padding:6px 2px;border-radius:9px;background:var(--flat);font-size:12px;color:var(--mute)}.sgc-lad b{display:block;font-size:14px;color:var(--ink)}
 .sgc-lad .e{grid-column:span 4}.sgc-lad .sl{background:rgba(244,63,94,.13)}.sgc-lad .sl b{color:var(--sell)}.sgc-lad .tp b{color:var(--buy)}.sgc-lad .now{outline:2px solid rgba(99,102,241,.45)}
@@ -16280,7 +16322,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 </style>
 <div class="sg-hero"><h2>Live Signals <span class="sg-live" id="sgLive"><i></i><span id="sgLiveT">LIVE</span></span></h2>
 <div class="sub">Ready-made manual trades for Swing and Trade Desk. A trade appears when it qualifies and flashes until you open it. Place the order yourself from the Trade Desk or in your broker app.</div>
-<div class="sg-tools"><span class="sg-pill" id="sgPillS">Stock options <b id="sgNS">0</b></span><span class="sg-pill" id="sgPillF">Futures <b id="sgNF">0</b></span><span class="sg-pill" id="sgPillN">NIFTY <b id="sgNN">0</b></span>
+<div class="sg-tools" role="tablist" aria-label="Signal groups"><button class="sg-pill sg-tab" id="sgPillS" data-sgtab="stock" type="button" role="tab">📈 Stock Options <b id="sgNS">0</b></button><button class="sg-pill sg-tab" id="sgPillF" data-sgtab="future" type="button" role="tab">🧭 Futures <b id="sgNF">0</b></button><button class="sg-pill sg-tab" id="sgPillN" data-sgtab="nifty" type="button" role="tab">🎯 NIFTY <b id="sgNN">0</b></button><button class="sg-pill sg-tab" id="sgPillW" data-sgtab="swing" type="button" role="tab">🗓️ Swing Daily <b id="sgNW">0</b></button>
 <button class="sg-pill" id="sgSnd" type="button">🔕 Sound off</button><span class="sub" id="sgUpd" style="margin:0"></span></div></div>
 <div class="note" id="sgErr" hidden style="margin:0 0 12px"></div>
 <div id="sgBody"></div>
@@ -17067,17 +17109,18 @@ document.getElementById("view-flow").onclick=e=>{if(e.target.id==="flClear"){flS
 
 let sgTimer=0,sgData=null,sgSeen=null,sgAck=new Set();try{sgAck=new Set(JSON.parse(localStorage.getItem("sgAck")||"[]"))}catch(e){}
 const sgN=v=>v==null||v===""?"–":Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
-const SGCAT={stock:{t:"Stock Options",i:"📈"},future:{t:"Futures",i:"🧭"},nifty:{t:"NIFTY",i:"🎯"}};
+const SGCAT={stock:{t:"Stock Options",i:"📈"},future:{t:"Futures",i:"🧭"},nifty:{t:"NIFTY",i:"🎯"},swing:{t:"Swing Daily",i:"🗓️"}},SGC=["stock","future","nifty","swing"];let sgTab="stock";try{const v=localStorage.getItem("sgTab");if(SGC.includes(v))sgTab=v}catch(e){}
 function sgDelta(r){const d=r.delta;if(!d||d.score==null)return d&&d.text?`<div class="sgc-dl">Delta: ${esc(d.text)}</div>`:"";const p=Math.max(0,Math.min(100,(d.score+100)/2)),need=r.side==="BUY"?d.need:-d.need,np=(need+100)/2;
  return `<div class="sgc-dl">Delta <b style="color:var(--ink)">${d.score>0?"+":""}${d.score}</b> · needs ${r.side==="BUY"?"+":"−"}${d.need} ${d.ok?"✅":"⏳"}<div class="sgc-bar"><u style="left:${np}%"></u><i style="left:calc(${p}% - 2px)"></i></div></div>`}
 function sgOpt(r){const o=r.option||{};
+ if(r.cat==="swing")return `<div class="sgc-opt"><b>${r.side==="BUY"?"Buy "+esc(r.symbol)+" (swing)":"Sell "+esc(r.symbol)+" futures (swing short)"}</b><small>Daily signal from ${esc(r.time)} · stop-loss at ${sgN(r.sl)}${(r.option||{}).lot?" · lot "+r.option.lot:""}</small></div>`;
  if(r.cat==="future")return `<div class="sgc-opt"><b>${r.side==="BUY"?"Buy":"Sell"} ${esc(r.symbol)} futures</b><small>${o.size?esc(o.size)+" · ":""}stop-loss at ${sgN(r.sl)}</small></div>`;
  if(!o.strike)return `<div class="sgc-opt"><b>Buy at-the-money ${esc(r.right)}</b><small>Option prices are not available right now</small></div>`;
  return `<div class="sgc-opt"><b>Buy ${esc(r.symbol)} ${sgN(o.strike)} ${esc(r.right)}</b> · ${esc(o.expiry)}${o.lot?" · lot "+o.lot:""}${o.ltp!=null?`<small>about ₹${sgN(o.ltp)} · stop ≈ ₹${sgN(o.p_sl)} · T1 ≈ ₹${sgN(o.p_t1)} · T2 ≈ ₹${sgN(o.p_t2)}</small>`:""}</div>`}
 function sgCard(r){const buy=r.side==="BUY",nw=r.new&&!sgAck.has(r.id),dim=r.group==="wait",mv=r.chg;
  const lad=[["Entry",r.entry,"e"],["Now",r.px,"now e"],["Stop",r.sl,"sl e"]].concat((r.t||[]).map((v,i)=>["T"+(i+1),v,"tp"]));
- return `<div class="sgc ${buy?"b":"s"}${nw?" new":""}${dim?" dim":""}" data-sgid="${esc(r.id)}"><div class="sgc-h"><span class="sgc-sym">${esc(r.symbol)}</span><span class="sgc-tag">${esc(r.cat==="future"?(buy?"LONG":"SHORT"):r.right)} · ${buy?"BUY":"SELL"}</span>${nw?'<span class="sgc-new">NEW</span>':""}</div>
- <div class="sgc-meta"><span>${esc(r.time||"")} · ${esc(r.tf||"")}</span>${mv!=null?`<span class="${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv}% today</span>`:""}${r.sector?`<span>${esc(r.sector)}</span>`:""}${r.grade?`<span>Grade ${esc(r.grade)}</span>`:""}${r.kind?`<span>${esc(r.kind)}</span>`:""}</div>
+ return `<div class="sgc ${buy?"b":"s"}${nw?" new":""}${dim?" dim":""}" data-sgid="${esc(r.id)}"><div class="sgc-h"><span class="sgc-sym">${esc(r.symbol)}</span><span class="sgc-tag">${esc(r.right)} · ${buy?"BUY":"SELL"}</span>${nw?'<span class="sgc-new">NEW</span>':""}</div>
+ <div class="sgc-meta"><span class="sig">${r.cat==="future"?"":"Signal "}${esc(r.time||"")} · ${esc(r.tf||"")}</span>${mv!=null?`<span class="${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv}% today</span>`:""}${r.sector?`<span>${esc(r.sector)}</span>`:""}${r.grade?`<span>Grade ${esc(r.grade)}</span>`:""}${r.kind?`<span>${esc(r.kind)}</span>`:""}</div>
  <div class="sgc-ch" data-k="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">Loading chart…</div></div>
  <div class="sgc-lad">${lad.map(x=>`<div class="${x[2]}">${x[0]}<b>${sgN(x[1])}</b></div>`).join("")}</div>${sgOpt(r)}${sgDelta(r)}${r.reason&&dim?`<div class="sgc-why">${esc(r.reason)}</div>`:""}<button class="sgc-btn" type="button" data-sgch="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}">Open full chart</button></div>`}
 function sgSection(cat,rows,rule){const live=rows.filter(r=>r.group==="live"),wait=rows.filter(r=>r.group==="wait"),done=rows.filter(r=>r.group==="done"),hot=live.some(r=>r.new&&!sgAck.has(r.id));
@@ -17087,12 +17130,18 @@ function sgSection(cat,rows,rule){const live=rows.filter(r=>r.group==="live"),wa
  ${done.length?`<div class="sg-done"><div class="sg-sub">Earlier today · ${done.length}</div><div class="wrap"><table><thead><tr><th>Time</th><th>Symbol</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>What happened</th><th></th></tr></thead><tbody>${done.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(r.reason||"")}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}">Chart</button></td></tr>`).join("")}</tbody></table></div></div>`:""}</div></div>`}
 
 const sgCh={},sgRows={};
-function sgSvg(cs,r){const W=330,H=150,PR=50,PL=4,PT=8,PB=8,n=r.cat==="future"&&r.tf==="1d"?40:48,c=cs.slice(-n);if(c.length<5)return "";
+function sgSigAt(c,r){if(r.cat==="future")return -1;if(r.tf==="1d")return c.findIndex(x=>x.time===r.sdate);if(!/^\d\d:\d\d$/.test(r.time||"")||!c.length)return -1;
+ const hm=x=>{const d=new Date(x.time*1000);return String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0")},ld=new Date(c[c.length-1].time*1000).getUTCDate();
+ for(let i=c.length-1;i>=0;i--){if(new Date(c[i].time*1000).getUTCDate()===ld&&hm(c[i])===r.time)return i}return -1}
+function sgSvg(cs,r){const W=330,H=150,PR=50,PL=4,PT=8,PB=8,n=r.tf==="1d"?40:48,sf=sgSigAt(cs,r),st0=Math.max(0,Math.min(cs.length-n,sf>=0?sf-6:cs.length-n)),c=cs.slice(st0,st0+Math.max(n,sf>=0?Math.min(110,cs.length-st0):n));if(c.length<5)return "";
  const lv=[[r.entry,"Entry","#94a3b8"],[r.sl,"SL","#f43f5e"],[(r.t||[])[0],"T1","#10b981"],[(r.t||[])[1],"T2","#10b981"]].filter(x=>x[0]!=null);
  let lo=Math.min(...c.map(x=>x.low),r.sl),hi=Math.max(...c.map(x=>x.high),(r.t||[])[0]||0,r.sl);if(!(hi>lo))return "";const pad=(hi-lo)*.06;lo-=pad;hi+=pad;
  const X=i=>PL+(i+.5)*((W-PL-PR)/c.length),Y=v=>PT+(hi-v)*((H-PT-PB)/(hi-lo)),bw=Math.max(2,(W-PL-PR)/c.length*.62);
- let g=lv.map(x=>`<line x1="${PL}" x2="${W-PR}" y1="${Y(x[0])}" y2="${Y(x[0])}" stroke="${x[2]}" stroke-width="1" stroke-dasharray="4 3" opacity=".9"/><text x="${W-PR+3}" y="${Y(x[0])+3}" font-size="9" fill="${x[2]}">${x[1]} ${sgN(x[0])}</text>`).join("");
+ const si=sf>=0?sf-st0:-1;
+ let g=si>=0?`<rect x="${X(si)-bw*1.3}" y="${PT}" width="${bw*2.6}" height="${H-PT-PB}" fill="#facc15" opacity=".2" rx="2"/>`:"";
+ g+=lv.map(x=>`<line x1="${PL}" x2="${W-PR}" y1="${Y(x[0])}" y2="${Y(x[0])}" stroke="${x[2]}" stroke-width="1" stroke-dasharray="4 3" opacity=".9"/><text x="${W-PR+3}" y="${Y(x[0])+3}" font-size="9" fill="${x[2]}">${x[1]} ${sgN(x[0])}</text>`).join("");
  g+=c.map((x,i)=>{const up=x.close>=x.open,col=up?"var(--buy)":"var(--sell)",yo=Y(x.open),yc=Y(x.close);return `<line x1="${X(i)}" x2="${X(i)}" y1="${Y(x.high)}" y2="${Y(x.low)}" stroke="${col}" stroke-width="1"/><rect x="${X(i)-bw/2}" y="${Math.min(yo,yc)}" width="${bw}" height="${Math.max(1.5,Math.abs(yo-yc))}" fill="${col}"/>`}).join("");
+ if(si>=0){const k=c[si],up=r.side==="BUY",ay=up?Y(k.low)+4:Y(k.high)-4,d=up?1:-1;g+=`<rect x="${X(si)-bw/2-1.5}" y="${Math.min(Y(k.open),Y(k.close))-1.5}" width="${bw+3}" height="${Math.max(1.5,Math.abs(Y(k.open)-Y(k.close)))+3}" fill="none" stroke="#facc15" stroke-width="1.6" rx="1"/><path d="M${X(si)} ${ay} l${-5} ${d*9} h10 z" fill="#facc15"/><text x="${Math.min(X(si)+7,W-PR-30)}" y="${ay+d*9}" font-size="9" font-weight="800" fill="#facc15">Signal</text>`}
  const last=c[c.length-1].close;g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(last)}" y2="${Y(last)}" stroke="#6366f1" stroke-width="1" opacity=".8"/><text x="${W-PR+3}" y="${Y(last)+3}" font-size="9" fill="#818cf8" font-weight="700">${sgN(last)}</text>`;
  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(r.symbol)} chart with entry, stop and targets">${g}</svg>`}
 function sgFillCharts(){document.querySelectorAll("#sgBody .sgc-ch").forEach(el=>{const k=el.dataset.k,r=sgRows[el.dataset.cid];if(!r)return;const parts=k.split("|"),h=sgCh[k];
@@ -17102,14 +17151,14 @@ function sgFillCharts(){document.querySelectorAll("#sgBody .sgc-ch").forEach(el=
   if(h&&h.p)return h.p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c)});
   const p=api("/api/chart?symbol="+encodeURIComponent(parts[0])+"&tf="+parts[1]).then(x=>x.json()).then(d=>{sgCh[k]={t:Date.now(),c:d.candles||[]};}).catch(()=>{sgCh[k]={t:Date.now()-50000,c:null}});
   sgCh[k]={...(h||{}),p};p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c);else el.innerHTML=`<div class="ld">Chart not available</div>`})})}
-function sgPaint(d){sgData=d;["stock","future","nifty"].forEach(c=>(d[c]||[]).forEach(r=>{sgRows[r.id]=r}));const cats=["stock","future","nifty"],ids={stock:"S",future:"F",nifty:"N"};
- cats.forEach(c=>{const n=(d[c]||[]).filter(r=>r.group==="live").length,hot=(d[c]||[]).some(r=>r.group==="live"&&r.new&&!sgAck.has(r.id));$("sgN"+ids[c]).textContent=n;$("sgPill"+ids[c]).classList.toggle("hot",hot)});
+function sgPaint(d){sgData=d;SGC.forEach(c=>(d[c]||[]).forEach(r=>{sgRows[r.id]=r}));const cats=SGC,ids={stock:"S",future:"F",nifty:"N",swing:"W"};
+ cats.forEach(c=>{const n=(d[c]||[]).filter(r=>r.group==="live").length,hot=(d[c]||[]).some(r=>r.group==="live"&&r.new&&!sgAck.has(r.id));$("sgN"+ids[c]).textContent=n;$("sgPill"+ids[c]).classList.toggle("hot",hot);$("sgPill"+ids[c]).setAttribute("aria-selected",String(c===sgTab))});
  $("sgLive").classList.toggle("off",!d.market);$("sgLiveT").textContent=d.market?"LIVE":"MARKET CLOSED";$("sgUpd").textContent=d.updated?"Updated "+d.updated:"";
  const er=$("sgErr");er.hidden=!d.error;if(d.error)er.textContent="Some signals could not be refreshed ("+d.error+"). The last good list is shown.";
  const keep=[...document.querySelectorAll("#sgBody details[open]")].length;
- $("sgBody").innerHTML=cats.map(c=>sgSection(c,d[c]||[],(d.rules||{})[c])).join("");sgNav(d);sgFillCharts()}
-function sgNav(d){const b=$("navSig");if(!b)return;const n=["stock","future","nifty"].reduce((a,c)=>a+(d[c]||[]).filter(r=>r.group==="live"&&r.new&&!sgAck.has(r.id)).length,0);b.textContent=n?`Signals · ${n} new`:"Signals";b.classList.toggle("sgnavhot",n>0)}
-function sgAlert(d){const all=["stock","future","nifty"].flatMap(c=>(d[c]||[]).filter(r=>r.group==="live"));const ids=new Set(all.map(r=>r.id));
+ $("sgBody").innerHTML=sgSection(sgTab,d[sgTab]||[],(d.rules||{})[sgTab]);sgNav(d);sgFillCharts()}
+function sgNav(d){const b=$("navSig");if(!b)return;const n=SGC.reduce((a,c)=>a+(d[c]||[]).filter(r=>r.group==="live"&&r.new&&!sgAck.has(r.id)).length,0);b.textContent=n?`Signals · ${n} new`:"Signals";b.classList.toggle("sgnavhot",n>0)}
+function sgAlert(d){const all=SGC.flatMap(c=>(d[c]||[]).filter(r=>r.group==="live"));const ids=new Set(all.map(r=>r.id));
  if(sgSeen){const add=all.filter(r=>r.new&&!sgSeen.has(r.id)&&!sgAck.has(r.id));
   if(add.length){const t=$("toast");t.innerHTML=`${add.length} new trade${add.length>1?"s":""}<small>${add.slice(0,5).map(r=>esc(r.symbol)+" "+esc(r.right)).join(", ")}${add.length>5?" …":""}</small>`;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),9000);
    if(document.hidden){document.title=`● ${add.length} new trade${add.length>1?"s":""} · SignalDesk`}if(typeof sndOn!=="undefined"&&sndOn)beep()}}
@@ -17118,7 +17167,7 @@ async function sgLoad(now){clearTimeout(sgTimer);if(!me||!(me.user.role==="admin
  try{const r=await api("/api/signaltab");const d=await r.json();if(r.ok&&!d.error){sgAlert(d);if(mode==="signals")sgPaint(d);else sgNav(d)}else if(mode==="signals"){$("sgBody").innerHTML=`<div class="sg-empty">${esc(d.error||"Could not load signals.")}</div>`}}catch(e){}
  sgTimer=setTimeout(()=>sgLoad(),mode==="signals"?10000:30000)}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&/new trade/.test(document.title))document.title="SignalDesk"});
-document.getElementById("view-signals").onclick=e=>{const ob=e.target.closest("[data-sgch]");if(ob){const p=ob.dataset.sgch.split("|");openChart(p[0],p[1]);return}const c=e.target.closest("[data-sgid]");if(c){sgAck.add(c.dataset.sgid);try{localStorage.setItem("sgAck",JSON.stringify([...sgAck].slice(-400)))}catch(x){}c.classList.remove("new");const n=c.querySelector(".sgc-new");if(n)n.remove();if(sgData)sgNav(sgData)}
+document.getElementById("view-signals").onclick=e=>{const tb=e.target.closest("[data-sgtab]");if(tb){sgTab=tb.dataset.sgtab;try{localStorage.setItem("sgTab",sgTab)}catch(x){}if(sgData)sgPaint(sgData);return}const ob=e.target.closest("[data-sgch]");if(ob){const p=ob.dataset.sgch.split("|");openChart(p[0],p[1]);return}const c=e.target.closest("[data-sgid]");if(c){sgAck.add(c.dataset.sgid);try{localStorage.setItem("sgAck",JSON.stringify([...sgAck].slice(-400)))}catch(x){}c.classList.remove("new");const n=c.querySelector(".sgc-new");if(n)n.remove();if(sgData)sgNav(sgData)}
  if(e.target.closest("#sgSnd")){sndOn=!sndOn;try{localStorage.setItem("snd",sndOn?"1":"0")}catch(x){}sgSndPaint();if(sndOn)beep()}};
 function sgSndPaint(){const b=$("sgSnd");if(b)b.textContent=sndOn?"🔔 Sound on":"🔕 Sound off"}
 
