@@ -539,3 +539,18 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-08f: the signal is highlighted in yellow
 - On every Signals chart the candle where the signal fired gets a yellow band, a yellow outline, an arrow and a "Signal" label. The chart window moves back to include it, even when the signal is hours old. The card also shows a yellow "Signal 10:05 · 5m" chip.
 - The candle is found by the signal time (daily signals by their date). Futures cards show only the chip, as their signal is daily while the chart is 15 minute.
+
+## Build 2026-12-08g: Swing Daily uses the same delta as the SWING list
+- Swing Daily now reads today's delta score, the number in the SWING list's Delta column, not the delta of the day the signal fired. A buy needs +20 or more and a sell -20 or less (SG_SWING_DELTA), for signals from the last 4 daily candles (SG_SWING_BARS).
+- Signals that do not reach the line yet are no longer hidden: they are listed under "Waiting for delta" as compact rows with their current delta, and they move up to Live cards when it reaches the line. Signals that already hit T1 or the stop go to "Earlier today".
+- Note: the SWING list tints a row at +15 or more (-15 for sells). Swing Daily uses 20 as asked, so a stock at +16 shows there but waits here.
+
+## Build 2026-12-08h: Swing Daily includes the cash stocks
+- Swing Daily was only reading the F&O stocks. It now also reads the cash stocks (the ones tagged Cash in the SWING list), using the same daily signals and the same delta score. Cash cards carry a "Cash" chip. They have no futures or options: a buy is a plain buy, and a sell is for stocks you already hold.
+- Stock Options and Futures stay F&O only, as those stocks have no options or futures.
+
+## Build 2026-12-08i — Potential Swing Daily signals before the close
+- Swing Daily now also shows **Potential today** cards from 2:00 pm until 3:30 pm (change with `SG_POT_FROM`, default `14:00`), so an order can be placed on the signal day.
+- A potential is a daily signal that would form if today's candle closed at the current price. It must pass the same delta rule as Swing Daily (today's delta +20 or more for buy, −20 or less for sell).
+- Cards carry a blue POTENTIAL badge and flash/sound/nav-badge like live ones. Check again close to 3:15 pm: if the price moves away, the card drops to "Earlier today".
+- Covers F&O stocks (today's open/high/low come from the live feed). Cash-only stocks are not included. The daily history is read once a day from 1:00 pm.
