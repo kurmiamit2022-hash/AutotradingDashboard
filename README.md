@@ -590,3 +590,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-08r — Trade Desk opens the signal's script
 - Fix: the Trade Desk list filters (search text, sector, "With a signal", watchlist) could hide the script from a Signals link, so it fell back to NIFTY. A requested script now clears those filters and is selected. The same applies to the Scanner links.
+
+## Build 2026-12-08s — Visual polish
+- A shared polish layer across the whole app (no behaviour change): softer cards with hairline edges and depth, a boxed header toolbar, a sticky frosted-glass tab bar, zebra rows with an accent bar on hover, rounded inputs with a focus glow, thin scrollbars, a fade-in on every tab, smoother buttons, better small-screen spacing, print-friendly output. Reduced-motion is respected. Dark and light themes both covered.

@@ -2431,7 +2431,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-08r"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-08s"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -16192,6 +16192,64 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 .fl-note{margin-top:16px;font-size:11px;color:#6f84a9;line-height:1.5}
 .fl-empty{padding:30px;text-align:center;color:#8fa3c7}
 @media(prefers-reduced-motion:reduce){.fl *,.fl{animation:none!important;transition:none!important}}
+
+/* ── polish layer: depth, rhythm, motion. Colours and layout stay as they are. ── */
+:root{--r:16px;--ring:0 0 0 3px rgba(79,157,255,.28);--hair:rgba(148,163,184,.16)}
+:root[data-theme=light]{--hair:rgba(15,23,42,.08)}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+body{font-feature-settings:"tnum" 1,"cv11" 1;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;letter-spacing:.005em}
+main{padding-top:22px}
+::selection{background:rgba(79,157,255,.35)}
+*{scrollbar-width:thin;scrollbar-color:rgba(148,163,184,.35) transparent}
+::-webkit-scrollbar{width:9px;height:9px}::-webkit-scrollbar-thumb{background:rgba(148,163,184,.3);border-radius:9px}::-webkit-scrollbar-thumb:hover{background:rgba(148,163,184,.5)}
+/* header toolbar */
+header{padding:14px 16px;border-radius:var(--r);background:linear-gradient(180deg,rgba(255,255,255,.04),transparent),var(--panel);box-shadow:var(--shadow),inset 0 0 0 1px var(--hair);align-items:center}
+header .ctl{gap:8px}
+header .sub{margin-top:4px}
+#bid,.build,[id*=build]{opacity:.55;font-size:11px}
+/* sticky glass navigation */
+.mode{position:sticky;top:8px;z-index:30;backdrop-filter:blur(14px) saturate(1.4);-webkit-backdrop-filter:blur(14px) saturate(1.4);background:color-mix(in srgb,var(--panel) 82%,transparent);box-shadow:var(--shadow),inset 0 0 0 1px var(--hair)}
+.mode button{transition:background .15s,color .15s,transform .12s}.mode button:active{transform:scale(.97)}
+.mode button[aria-pressed=true]{box-shadow:0 4px 14px rgba(79,157,255,.35)}
+/* cards, panels and tables */
+.wrap,.card,.hkpi div,.osig,.orows,.stat,.idx div,.sectors button,.tally{border-radius:var(--r)!important;box-shadow:var(--shadow),inset 0 0 0 1px var(--hair)}
+.card,.stat,.osig{transition:transform .16s,box-shadow .16s}.card:hover,.stat:hover{transform:translateY(-2px)}
+.wrap table{border-collapse:separate;border-spacing:0}
+thead th{position:sticky;top:0;z-index:1;backdrop-filter:blur(6px)}
+tbody tr:nth-child(even) td{background:rgba(148,163,184,.045)}
+tbody tr:hover td{background:rgba(79,157,255,.10)!important}
+tbody tr td:first-child{box-shadow:inset 3px 0 0 transparent;transition:box-shadow .15s}tbody tr:hover td:first-child{box-shadow:inset 3px 0 0 var(--acc)}
+td,th{padding:11px 13px}
+/* controls */
+input,select,textarea{transition:border-color .15s,box-shadow .15s}
+input:not([type=checkbox]):not([type=radio]),select,textarea{border-radius:10px}
+input:focus,select:focus,textarea:focus{outline:0;border-color:var(--acc)!important;box-shadow:var(--ring)}
+:focus-visible{outline:2px solid var(--acc);outline-offset:2px;border-radius:8px}
+button{transition:background .15s,color .15s,border-color .15s,transform .12s,box-shadow .15s}
+.btn:active:not(:disabled),.mini:active{transform:scale(.97)}
+.seg{padding:3px;gap:2px}.seg button{border-radius:9px}
+.seg button:not([aria-pressed=true]):hover{background:var(--flat);color:var(--ink)}
+.pill{letter-spacing:.03em}
+.chk{cursor:pointer}
+/* banners, toast, notes */
+.banner{border-radius:12px;padding:10px 14px;box-shadow:inset 0 0 0 1px var(--hair)}
+#toast{border-radius:14px;box-shadow:0 14px 40px rgba(0,0,0,.45);backdrop-filter:blur(10px)}
+.note{line-height:1.55}
+.empty{border:1px dashed var(--hair);border-radius:var(--r);background:rgba(148,163,184,.04)}
+/* views fade in */
+section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
+@keyframes viewIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+@media(prefers-reduced-motion:reduce){section[id^=view-]:not([hidden]){animation:none}*{scroll-behavior:auto!important}}
+/* small screens */
+@media(max-width:700px){
+ main{padding:14px 12px 48px}h1{font-size:24px}
+ header{padding:12px}.mode{top:4px;border-radius:12px}
+ .mode button{padding:8px 12px;font-size:14px}
+ .tally b{font-size:20px}.tally button{padding:10px}
+ td,th{padding:9px 10px}
+ .sectors{grid-template-columns:repeat(2,1fr)}
+}
+@media print{.mode,header .ctl,#toast{display:none!important}body{background:#fff}}
 </style></head><body><main>
 <header>
  <div><h1>SignalDesk</h1><div class="sub" id="meta">Loading first scan…</div></div>
