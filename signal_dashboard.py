@@ -12,7 +12,7 @@ Optional env vars:  INTERVAL=5m|15m|1d  REFRESH_SECONDS=300  PORT=8000  HOST=0.0
                      DATA_BROKER=dhan (one source: Dhan live stream + Dhan history)  CANDLE_SOURCE=dhan|yahoo  YAHOO_FALLBACK=0|1  LIVE_RESYNC_SECONDS=1800
   DATABASE_URL=<postgres address, keeps users across redeploys; also set SECRETS_KEY>
   DB_PATH=dashboard.db  ORDER_LOG=orders_log.jsonl  SECRETS_KEY=<Fernet key>  COOKIE_SECURE=1 (when served over https)
-  DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN (first token), DHAN_PIN, DHAN_TOTP_SECRET (optional: with DHAN_AUTO_RENEW=1 the server signs in by itself every day at DHAN_REFRESH_AT=06:00 IST; off by default)
+  DHAN_CLIENT_ID, DHAN_ACCESS_TOKEN (first token), DHAN_PIN, DHAN_TOTP_SECRET (optional: with both set, or with the Dhan PIN and TOTP secret saved by an admin under Account, the server signs in by itself every day at DHAN_REFRESH_AT=06:00 IST; set DHAN_AUTO_RENEW=0 to turn it off)
   LIVE_TRADING=1 (switch live trading on for the server; an admin must still enable it for each person)
   MAX_ORDER_VALUE, MAX_QTY, MAX_ORDERS_PER_DAY, MAX_FUT_LOTS, MAX_FUT_VALUE, ALLOW_OPTION_SELLING  (default limits per person)
 Optional file:      symbols.txt  (one NSE symbol per line, e.g. RELIANCE) overrides the default stock list.
@@ -387,6 +387,7 @@ def eval_signals(symbol, df, interval, idxs, buy, c, hi, lo, atr, ls, ss):
 
 DAILY_PREV = {}   # symbol -> yesterday's daily close, kept when the weekly candles are built
 INTRA_CHG = {}   # symbol -> today's change from the latest 5 or 15 minute candles, used for the daily view when Dhan's daily history has no candle for today
+SPARK = {}   # (symbol, timeframe) -> the last closes, for the short charts in lists
 INTERNAL = {}   # (symbol, timeframe) -> values the options autopilot needs; never sent to the browser
 
 
@@ -542,6 +543,8 @@ def _analyse(symbol, df, interval):
 
     hist = eval_signals(symbol, df, interval, sig_idx, buy, c, hi, lo, atr, ls, ss)
 
+    if not getattr(POT_MODE, "on", False):
+        SPARK[(symbol, interval)] = [round(float(v), 2) for v in c[-36:]]
     INTERNAL[(symbol, interval)] = {"ema": float(ema[-1]), "atr": float(atr[-1]) if len(atr) and atr[-1] == atr[-1] else None}
     base = {"symbol": symbol, "hist": hist, "type": "index" if symbol in INDEX_YF else "stock", "close": round(float(c[-1]), 2), "signal": "–", "entry": None, "sl": None,
             "sector": sector_of(symbol), "chg": None if chg is None else round(float(chg), 2),
@@ -1143,15 +1146,38 @@ def _dhan_reason(res, status):
 # Without them it can still extend the token it has (Dhan's renew call) as long as that token has not yet expired.
 DHAN_AUTH_URL = os.getenv("DHAN_AUTH_URL", "https://auth.dhan.co/app/generateAccessToken")
 DHAN_REFRESH_AT = os.getenv("DHAN_REFRESH_AT", "06:00")           # IST, the daily sign-in time
-DHAN_AUTO_RENEW = os.getenv("DHAN_AUTO_RENEW", "0") == "1"   # off unless DHAN_AUTO_RENEW=1
+DHAN_AUTO_RENEW = os.getenv("DHAN_AUTO_RENEW", "").strip() != "0"   # on unless DHAN_AUTO_RENEW=0
 DHAN_RENEW_EVERY_H = float(os.getenv("DHAN_RENEW_EVERY_H", "12") or 12)   # renew-only mode: extend the token this often
 TOKEN = {"lock": threading.Lock(), "expiry": 0.0, "issued": 0.0, "generated": 0.0, "try": 0.0, "ok": 0.0, "error": None, "how": None,
          "alerted": 0.0, "loaded": False}
 _TOKEN_SEED = hashlib.sha256(os.getenv("DHAN_ACCESS_TOKEN", "").encode()).hexdigest()[:16]   # the token that was pasted into the settings
 
 
+_FEED_LOGIN = {"t": 0.0, "v": ("", "")}
+
+
+def feed_login():
+    """(PIN, TOTP secret) for the feed's daily sign-in: the environment first, else what an admin saved for Dhan under Account."""
+    pin, sec = os.getenv("DHAN_PIN", "").strip(), os.getenv("DHAN_TOTP_SECRET", "").strip()
+    if pin and sec:
+        return pin, sec
+    if time.time() - _FEED_LOGIN["t"] > 60:
+        _FEED_LOGIN["t"] = time.time()
+        v = ("", "")
+        try:
+            for r in q("SELECT c.blob FROM creds c JOIN users u ON u.id=c.user_id WHERE c.broker='dhan' AND u.role='admin' ORDER BY c.user_id"):
+                c = json.loads(fernet().decrypt(r["blob"].encode()))
+                if c.get("pin") and c.get("totp_secret"):
+                    v = (str(c["pin"]).strip(), str(c["totp_secret"]).strip())
+                    break
+        except Exception:
+            pass
+        _FEED_LOGIN["v"] = v
+    return _FEED_LOGIN["v"]
+
+
 def _token_auto():
-    return bool(os.getenv("DHAN_PIN", "").strip() and os.getenv("DHAN_TOTP_SECRET", "").strip())
+    return all(feed_login())
 
 
 def totp_code(secret, at=None, step=30, digits=6):
@@ -1290,7 +1316,7 @@ def dhan_token_refresh(why="", force=False):
         errs = []
         for how in order:
             try:
-                tok, exp = dhan_generate(c) if how == "generate" else dhan_renew_call(c)
+                tok, exp = dhan_generate(c, *feed_login()) if how == "generate" else dhan_renew_call(c)
             except Exception as e:
                 errs.append(f"{'sign-in' if how == 'generate' else 'renew'}: {_scrub(e)}")
                 continue
@@ -2431,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-08s"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-08u"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10614,6 +10640,14 @@ def api_chart(symbol: str, tf: str = DEFAULT_INTERVAL, at: int = 0, inst: str = 
     return JSONResponse(dict(d, delta_why=delta_why(symbol, tf)))
 
 
+@app.get("/api/spark")
+def api_spark(tf: str = "15m"):
+    """The last closes of every scanned symbol on one timeframe, for the short charts in the lists."""
+    if tf not in INTERVALS:
+        tf = "15m"
+    return {"tf": tf, "s": {k[0]: v for k, v in list(SPARK.items()) if k[1] == tf}}
+
+
 OPT_HIST = {}   # (symbol, expiry, strike, right, minutes, days) -> (time, candles): option price history kept for a short while
 
 
@@ -16196,7 +16230,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 /* ── polish layer: depth, rhythm, motion. Colours and layout stay as they are. ── */
 :root{--r:16px;--ring:0 0 0 3px rgba(79,157,255,.28);--hair:rgba(148,163,184,.16)}
 :root[data-theme=light]{--hair:rgba(15,23,42,.08)}
-html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}
+html{scroll-behavior:smooth;-webkit-text-size-adjust:100%}.spk{display:inline-block;vertical-align:middle;margin:0 0 2px 8px;opacity:.95}.sectors button .sn b{font-size:12px;margin-left:4px}.sectors button .sn,.sectors button .ss{color:var(--ink)}.sectors button .ss{opacity:.8}.sectors button .sn b.up{color:#6bffd0}.sectors button .sn b.dn{color:#ff9db6}:root[data-theme=light] .sectors button .sn b.up{color:#047857}:root[data-theme=light] .sectors button .sn b.dn{color:#be123c}
 body{font-feature-settings:"tnum" 1,"cv11" 1;-webkit-font-smoothing:antialiased;text-rendering:optimizeLegibility;letter-spacing:.005em}
 main{padding-top:22px}
 ::selection{background:rgba(79,157,255,.35)}
@@ -16816,7 +16850,8 @@ function render(){
  const avg=a=>{const v=a.filter(r=>r.chg!=null).map(r=>r.chg);return v.length?v.reduce((x,y)=>x+y,0)/v.length:null};
  const pc=n=>n==null?"–":(n>0?"+":"")+n.toFixed(2)+"%";
  const tile=(key,name,a)=>{const m=avg(a),up=a.filter(r=>r.chg>0).length,dn=a.filter(r=>r.chg<0).length,b=a.filter(r=>r.signal==="BUY").length,se=a.filter(r=>r.signal==="SELL").length;
-  return `<button data-sec="${esc(key)}" aria-pressed="${sector===key}"><span class="sn" title="${esc(name)}">${esc(name)}${secDir[name]?` <i class="dir ${secDir[name].direction}" title="Sector direction: ${secDir[name].direction}, ${secDir[name].above_pct}% of stocks above their trend line">${secDir[name].direction==="Up"?"▲":secDir[name].direction==="Down"?"▼":"◆"}</i>`:""}</span><span class="ss">${a.length} stocks</span>${b||se?`<span class="ss">${b} buy, ${se} sell</span>`:""}</button>`};
+  const kk=m==null?0:Math.min(1,Math.abs(m)/2),gc=m==null?"":m>=0?"glowb":"glows",fill=m==null?"":`background:linear-gradient(150deg,rgba(var(--${gc}),${(.38+.42*kk).toFixed(2)}),rgba(var(--${gc}),${(.16+.24*kk).toFixed(2)})),var(--panel) !important;box-shadow:inset 0 0 0 1px rgba(var(--${gc}),${(.35+.4*kk).toFixed(2)}) !important`;
+  return `<button data-sec="${esc(key)}" aria-pressed="${sector===key}"${fill?` style="${fill}"`:""}><span class="sn" title="${esc(name)}">${esc(name)}${m==null?"":` <b class="${m>=0?"up":"dn"}">${pc(m)}</b>`}${secDir[name]?` <i class="dir ${secDir[name].direction}" title="Sector direction: ${secDir[name].direction}, ${secDir[name].above_pct}% of stocks above their trend line">${secDir[name].direction==="Up"?"▲":secDir[name].direction==="Down"?"▼":"◆"}</i>`:""}</span><span class="ss">${a.length} stocks</span>${b||se?`<span class="ss">${b} buy, ${se} sell</span>`:""}</button>`};
  const order=Object.keys(grp).sort((a,b)=>a==="Others"?1:b==="Others"?-1:a.localeCompare(b));
  const sc=document.getElementById("sectors");
  sc.innerHTML=order.map(k=>tile(k,k,grp[k])).join("");
@@ -17287,6 +17322,20 @@ function sgCard(r){const buy=r.side==="BUY",nw=r.new&&!sgAck.has(r.id),dim=r.gro
  <div class="sgc-meta"><span class="sig">${r.cat==="future"?"":"Signal "}${esc(r.time||"")} · ${esc(r.tf||"")}</span>${mv!=null?`<span class="${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv}% today</span>`:""}${r.sector?`<span>${esc(r.sector)}</span>`:""}${r.cash?`<span>Cash</span>`:""}${r.grade?`<span>Grade ${esc(r.grade)}</span>`:""}${r.kind?`<span>${esc(r.kind)}</span>`:""}</div>
  <div class="sgc-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">Loading chart…</div></div>
  <div class="sgc-lad">${lad.map(x=>`<div class="${x[2]}">${x[0]}<b>${sgN(x[1])}</b></div>`).join("")}</div>${sgOpt(r)}${sgDelta(r)}${r.reason&&dim?`<div class="sgc-why">${esc(r.reason)}</div>`:""}${pot?`<div class="sgc-pnote">Forms only if today closes near this price. Check again near 3:15 pm.</div>`:""}<button class="sgc-btn" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Open full chart</button> <button class="sgc-btn sgc-desk" type="button" data-sgdesk="${esc(r.id)}">Open in Trade Desk ↗</button></div>`}
+
+/* short charts beside symbols in lists */
+let spkMap={},spkTf="",spkT=0,spkBusy=false;
+function spkSvg(v){if(!v||v.length<3)return "";const w=64,h=22,lo=Math.min(...v),hi=Math.max(...v),r=hi-lo||1,up=v[v.length-1]>=v[0],c=up?"var(--buy)":"var(--sell)",
+ pts=v.map((x,i)=>[(i/(v.length-1))*w,2+(1-(x-lo)/r)*(h-4)]),ln=pts.map(p=>p[0].toFixed(1)+","+p[1].toFixed(1)).join(" ");
+ return `<svg class="spk" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><polygon points="0,${h} ${ln} ${w},${h}" fill="${c}" opacity=".16"/><polyline points="${ln}" fill="none" stroke="${c}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${pts[pts.length-1][0].toFixed(1)}" cy="${pts[pts.length-1][1].toFixed(1)}" r="2" fill="${c}"/></svg>`}
+function spkDecorate(){if(!Object.keys(spkMap).length)return;
+ document.querySelectorAll("main section[id^=view-]:not([hidden]):not(#view-autopilot):not(#view-signals) :is(td>b,.nt,.fl-mvr>span>b,.fl-card b.sy)").forEach(el=>{
+  if(el.closest(".botbox,#view-autopilot"))return;const sym=el.textContent.trim();if(!spkMap[sym])return;
+  const nx=el.nextElementSibling;if(nx&&nx.classList.contains("spk"))return;if(el.parentElement.querySelector(":scope>.spk"))return;
+  el.insertAdjacentHTML("afterend",spkSvg(spkMap[sym]))})}
+async function spkLoad(){if(spkBusy||document.hidden)return;const t=(typeof tf!=="undefined"&&tf)||"15m";if(t===spkTf&&Date.now()-spkT<60000)return;spkBusy=true;
+ try{const r=await api("/api/spark?tf="+encodeURIComponent(t));const d=await r.json();if(r.ok&&d.s){spkMap=d.s;spkTf=t;spkT=Date.now();document.querySelectorAll(".spk").forEach(x=>x.remove());spkDecorate()}}catch(e){}spkBusy=false}
+{let h=null;const go=()=>{clearTimeout(h);h=setTimeout(()=>{spkDecorate();spkLoad()},220)};try{new MutationObserver(go).observe(document.querySelector("main")||document.body,{childList:true,subtree:true})}catch(e){}setInterval(spkLoad,30000);setTimeout(spkLoad,1500)}
 let sgSide="BUY";try{const v=localStorage.getItem("sgSide");if(v==="BUY"||v==="SELL")sgSide=v}catch(e){}
 function sgRowsT(title,list,why,tag){return `<div class="sg-done"><div class="sg-sub" style="margin-top:12px">${title} · ${list.length}</div><div class="wrap"><table><thead><tr><th>${tag}</th><th>Symbol</th><th>Chart</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>${why}</th><th></th></tr></thead><tbody>${list.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b>${r.cash?" <small>Cash</small>":""}</td><td class="chc"><div class="sgc-ch sgr-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">…</div></div></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(/no longer meets|moved away/.test(r.reason||"")?"Closed earlier today":(r.reason||""))}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Chart</button> <button class="sgc-btn sgc-desk" style="margin:0" type="button" data-sgdesk="${esc(r.id)}">Trade Desk ↗</button></td></tr>`).join("")}</tbody></table></div></div>`}
 function sgSection(cat,all,rule){let rows=all,side="";
@@ -17298,6 +17347,8 @@ function sgSection(cat,all,rule){let rows=all,side="";
  ${done.length?sgRowsT("Earlier today",done,"What happened","Time"):""}</div></div>`}
 
 const sgCh={},sgRows={};
+function sgChartList(){const rows=(sgData&&sgData[sgTab]||[]).filter(r=>sgTab!=="swing"||r.side===sgSide),o={potential:0,live:1,wait:2,done:3};
+ return [...new Set(rows.slice().sort((a,b)=>(o[a.group]??9)-(o[b.group]??9)).map(r=>r.symbol))]}
 function sgDesk(r){if(!r)return;const buy=r.side==="BUY",right=["CE","PE"].includes(r.right)?r.right:((r.option&&r.option.right)||(buy?"CE":"PE"));
  cw.sym=r.symbol;cw.exp="";cw.strike=null;
  if(r.cat==="future"){cw.inst="fut";cw.tf="15m"}
@@ -17308,7 +17359,8 @@ function sgDesk(r){if(!r)return;const buy=r.side==="BUY",right=["CE","PE"].inclu
 function sgSigAt(c,r){if(r.tf==="1d")return c.findIndex(x=>x.time===r.sdate);if(!/^\d\d:\d\d$/.test(r.time||"")||!c.length)return -1;
  const hm=x=>{const d=new Date(x.time*1000);return String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0")},ld=new Date(c[c.length-1].time*1000).getUTCDate();
  for(let i=c.length-1;i>=0;i--){if(new Date(c[i].time*1000).getUTCDate()===ld&&hm(c[i])===r.time)return i}return -1}
-function sgSvg(cs,r,mk){const W=330,H=122,PR=50,PL=4,PT=r.side==="SELL"?34:8,PB=r.side==="BUY"?34:8,n=r.tf==="1d"?40:48,mi=(mk&&mk.length)?(()=>{const t=mk[mk.length-1].time;for(let i=cs.length-1;i>=0;i--)if(cs[i].time<=t)return i;return -1})():-1,s0=sgSigAt(cs,r),sf=s0>=0?s0:mi,st0=Math.max(0,Math.min(cs.length-n,sf>=0?sf-6:cs.length-n)),c=cs.slice(st0,st0+Math.max(n,sf>=0?Math.min(110,cs.length-st0):n));if(c.length<5)return "";
+function sgSvg(cs,r,mk){if(r.group==="potential"&&cs.length&&r.tf==="1d"&&cs[cs.length-1].time!==r.sdate){const l=cs[cs.length-1],px=+r.px||l.close;cs=cs.concat([{time:r.sdate,open:l.close,high:Math.max(l.close,px),low:Math.min(l.close,px),close:px}])}
+ const W=330,H=122,PR=50,PL=4,PT=r.side==="SELL"?44:8,PB=r.side==="BUY"?44:8,n=r.tf==="1d"?40:48,mi=(mk&&mk.length)?(()=>{const t=mk[mk.length-1].time;for(let i=cs.length-1;i>=0;i--)if(cs[i].time<=t)return i;return -1})():-1,s0=sgSigAt(cs,r),sf=s0>=0?s0:mi>=0?mi:(r.ago!=null&&r.ago>=0&&r.ago<cs.length?cs.length-1-r.ago:-1),st0=Math.max(0,Math.min(cs.length-n,sf>=0?sf-6:cs.length-n)),c=cs.slice(st0,st0+Math.max(n,sf>=0?Math.min(110,cs.length-st0):n));if(c.length<5)return "";
  const lv=[[r.entry,"Entry","#94a3b8"],[r.sl,"SL","#f43f5e"],[(r.t||[])[0],"T1","#10b981"],[(r.t||[])[1],"T2","#10b981"]].filter(x=>x[0]!=null);
  let lo=Math.min(...c.map(x=>x.low),r.sl),hi=Math.max(...c.map(x=>x.high),(r.t||[])[0]||0,r.sl);if(!(hi>lo))return "";const pad=(hi-lo)*.06;lo-=pad;hi+=pad;
  const X=i=>PL+(i+.5)*((W-PL-PR)/c.length),Y=v=>PT+(hi-v)*((H-PT-PB)/(hi-lo)),bw=Math.max(2,(W-PL-PR)/c.length*.62);
@@ -17316,7 +17368,7 @@ function sgSvg(cs,r,mk){const W=330,H=122,PR=50,PL=4,PT=r.side==="SELL"?34:8,PB=
  let g=si>=0?`<rect x="${X(si)-bw*1.3}" y="${PT}" width="${bw*2.6}" height="${H-PT-PB}" fill="#facc15" opacity=".2" rx="2"/>`:"";
  g+=lv.map(x=>`<line x1="${PL}" x2="${W-PR}" y1="${Y(x[0])}" y2="${Y(x[0])}" stroke="${x[2]}" stroke-width="1" stroke-dasharray="4 3" opacity=".9"/><text x="${W-PR+3}" y="${Y(x[0])+3}" font-size="9" fill="${x[2]}">${x[1]} ${sgN(x[0])}</text>`).join("");
  g+=c.map((x,i)=>{const up=x.close>=x.open,col=up?"var(--buy)":"var(--sell)",yo=Y(x.open),yc=Y(x.close);return `<line x1="${X(i)}" x2="${X(i)}" y1="${Y(x.high)}" y2="${Y(x.low)}" stroke="${col}" stroke-width="1"/><rect x="${X(i)-bw/2}" y="${Math.min(yo,yc)}" width="${bw}" height="${Math.max(1.5,Math.abs(yo-yc))}" fill="${col}"/>`}).join("");
- if(si>=0){const k=c[si],up=r.side==="BUY",x=X(si),col=up?"#0a7d5a":"#c0392b",ay=up?Y(k.low)+3:Y(k.high)-3,d=up?1:-1;g+=`<rect x="${x-bw/2-1.5}" y="${Math.min(Y(k.open),Y(k.close))-1.5}" width="${bw+3}" height="${Math.max(1.5,Math.abs(Y(k.open)-Y(k.close)))+3}" fill="none" stroke="#facc15" stroke-width="1.6" rx="1"/><path d="M${x} ${ay} l-10 ${d*13} h6 v${d*10} h8 v${-d*10} h6 z" fill="${col}" stroke="#fff" stroke-width="1"/><text x="${Math.max(16,Math.min(x,W-PR-16))}" y="${ay+d*(up?36:33)}" text-anchor="middle" font-size="12" font-weight="900" fill="${col}" stroke="var(--panel)" stroke-width="3" paint-order="stroke">${up?"BUY":"SELL"}</text>`}
+ if(si>=0){const k=c[si],up=r.side==="BUY",x=X(si),col=up?"#0a7d5a":"#c0392b",ay=up?Y(k.low)+3:Y(k.high)-3,d=up?1:-1;g+=`<rect x="${x-bw/2-1.5}" y="${Math.min(Y(k.open),Y(k.close))-1.5}" width="${bw+3}" height="${Math.max(1.5,Math.abs(Y(k.open)-Y(k.close)))+3}" fill="none" stroke="#facc15" stroke-width="1.6" rx="1"/><path d="M${x} ${ay} l-13 ${d*17} h8 v${d*13} h10 v${-d*13} h8 z" fill="${col}" stroke="#fff" stroke-width="1"/><text x="${Math.max(16,Math.min(x,W-PR-16))}" y="${ay+d*(up?44:40)}" text-anchor="middle" font-size="13" font-weight="900" fill="${col}" stroke="var(--panel)" stroke-width="3" paint-order="stroke">${up?"BUY":"SELL"}</text>`}
  const last=c[c.length-1].close;g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(last)}" y2="${Y(last)}" stroke="#6366f1" stroke-width="1" opacity=".8"/><text x="${W-PR+3}" y="${Y(last)+3}" font-size="9" fill="#818cf8" font-weight="700">${sgN(last)}</text>`;
  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(r.symbol)} chart with entry, stop and targets">${g}</svg>`}
 function sgFillCharts(){document.querySelectorAll("#sgBody .sgc-ch").forEach(el=>{const k=el.dataset.k,r=sgRows[el.dataset.cid];if(!r)return;const parts=k.split("|"),h=sgCh[k];
@@ -17342,7 +17394,7 @@ async function sgLoad(now){clearTimeout(sgTimer);if(!me||!(me.user.role==="admin
  try{const r=await api("/api/signaltab");const d=await r.json();if(r.ok&&!d.error){sgAlert(d);if(mode==="signals")sgPaint(d);else sgNav(d)}else if(mode==="signals"){$("sgBody").innerHTML=`<div class="sg-empty">${esc(d.error||"Could not load signals.")}</div>`}}catch(e){}
  sgTimer=setTimeout(()=>sgLoad(),mode==="signals"?10000:30000)}
 document.addEventListener("visibilitychange",()=>{if(!document.hidden&&/new trade/.test(document.title))document.title="SignalDesk"});
-document.getElementById("view-signals").onclick=e=>{const tb=e.target.closest("[data-sgtab]");if(tb){sgTab=tb.dataset.sgtab;try{localStorage.setItem("sgTab",sgTab)}catch(x){}if(sgData)sgPaint(sgData);return}const dk=e.target.closest("[data-sgdesk]");if(dk){sgDesk(sgRows[dk.dataset.sgdesk]);return}const sb=e.target.closest("[data-sgside]");if(sb){sgSide=sb.dataset.sgside;try{localStorage.setItem("sgSide",sgSide)}catch(x){}if(sgData)sgPaint(sgData);return}const ob=e.target.closest("[data-sgch]");if(ob){const p=ob.dataset.sgch.split("|");openChart(p[0],p[1]);return}const c=e.target.closest("[data-sgid]");if(c){sgAck.add(c.dataset.sgid);try{localStorage.setItem("sgAck",JSON.stringify([...sgAck].slice(-400)))}catch(x){}c.classList.remove("new");const n=c.querySelector(".sgc-new");if(n)n.remove();if(sgData)sgNav(sgData)}
+document.getElementById("view-signals").onclick=e=>{const tb=e.target.closest("[data-sgtab]");if(tb){sgTab=tb.dataset.sgtab;try{localStorage.setItem("sgTab",sgTab)}catch(x){}if(sgData)sgPaint(sgData);return}const dk=e.target.closest("[data-sgdesk]");if(dk){sgDesk(sgRows[dk.dataset.sgdesk]);return}const sb=e.target.closest("[data-sgside]");if(sb){sgSide=sb.dataset.sgside;try{localStorage.setItem("sgSide",sgSide)}catch(x){}if(sgData)sgPaint(sgData);return}const ob=e.target.closest("[data-sgch]");if(ob){const p=ob.dataset.sgch.split("|");chForce=sgChartList();openChart(p[0],p[1]);return}const c=e.target.closest("[data-sgid]");if(c){sgAck.add(c.dataset.sgid);try{localStorage.setItem("sgAck",JSON.stringify([...sgAck].slice(-400)))}catch(x){}c.classList.remove("new");const n=c.querySelector(".sgc-new");if(n)n.remove();if(sgData)sgNav(sgData)}
  if(e.target.closest("#sgSnd")){sndOn=!sndOn;try{localStorage.setItem("snd",sndOn?"1":"0")}catch(x){}sgSndPaint();if(sndOn)beep()}};
 function sgSndPaint(){const b=$("sgSnd");if(b)b.textContent=sndOn?"🔔 Sound on":"🔕 Sound off"}
 
@@ -17933,7 +17985,8 @@ function loadLW(){if(window.LightweightCharts)return Promise.resolve();
  return lwPromise||(lwPromise=new Promise((ok,no)=>{const s=document.createElement("script");s.src="/lw.js";s.onload=ok;s.onerror=()=>{lwPromise=null;no()};document.head.appendChild(s)}))}
 function paintSecDir(){document.querySelectorAll("#sectors button[data-sec]").forEach(b=>{const d=secDir[b.dataset.sec],sn=b.querySelector(".sn");if(!d||!sn||sn.querySelector(".dir"))return;const i=document.createElement("i");i.className="dir "+d.direction;i.textContent=d.direction==="Up"?"▲":d.direction==="Down"?"▼":"◆";i.title="Sector direction: "+d.direction+", "+d.above_pct+"% of stocks above their trend line";sn.append(" ",i)})}
 let chSec=false;
-function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
+let chForce=null;
+function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(chForce&&chForce.includes(sym))?chForce.slice():(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chForce=null;chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
  if(!$("chartDlg").open)$("chartDlg").showModal();chPaintNav();drawChart()}
 function chTradeBar(d){if(d.commodity){const last=d.candles[d.candles.length-1].close,sy=d.symbol;$("chTrade").innerHTML='<button class="b" data-ct2="BUY">Buy futures</button><button class="s" data-ct2="SELL">Sell futures</button><span class="sub">Opens the order ticket to review. Nothing is sent yet.</span>';
   $("chTrade").onclick=e=>{const b=e.target.closest("button[data-ct2]");if(b)openTicket({kind:"future",com:true,symbol:sy,label:sy+" MCX futures, nearest month",side:b.dataset.ct2,price:last,tf:chTf})};return}

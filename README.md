@@ -593,3 +593,12 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-08s — Visual polish
 - A shared polish layer across the whole app (no behaviour change): softer cards with hairline edges and depth, a boxed header toolbar, a sticky frosted-glass tab bar, zebra rows with an accent bar on hover, rounded inputs with a focus glow, thin scrollbars, a fade-in on every tab, smoother buttons, better small-screen spacing, print-friendly output. Reduced-motion is respected. Dark and light themes both covered.
+
+## Build 2026-12-08t — Sector fills, short charts, bigger signal arrows
+- SWING sector tiles are filled green or red by the sector's average move (stronger fill for bigger moves) and show the % move.
+- Short charts (last ~36 candles of the page's timeframe) now sit beside symbols in the lists across the app: SWING, Trade Desk list, Scanner, Levels, Money Flow. Not on the Autopilot tab. They come from the scans already running (new `/api/spark`), so there is no extra data load.
+- Signals mini charts: the BUY (green up) / SELL (red down) arrow is larger. If the exact signal candle cannot be found it is placed by the signal's age, and a potential daily signal shows today's still-forming candle with its arrow.
+
+## Build 2026-12-08u — Chart up/down through the signals, Dhan feed token renewal
+- Open full chart from Signals now has the ↑ ↓ buttons (and arrow keys) to step through the signals of the tab you are on (for Swing Daily, the Buy or Sell list you are looking at).
+- The data feed's Dhan token renews by itself by default (DHAN_AUTO_RENEW is on unless set to 0). For the daily sign-in it uses DHAN_PIN and DHAN_TOTP_SECRET from Render, or, when those are not set, the Dhan PIN and TOTP secret an admin saved under Account. Without either, it can only extend a token that is still valid, so once a token has expired it needs a new one pasted or the PIN and TOTP saved.
