@@ -575,3 +575,15 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-08n — Futures on the 15 minute chart
 - The Futures tab now works from 15 minute signals only (as the futures autopilot does), with the day-move band and the 15 minute delta rule. Ones that miss the move or delta wait in the rows. The daily and 5 minute futures lists from build 08m are removed.
+
+## Build 2026-12-08o — Futures tab shows only fully qualified trades
+- Futures lists a stock only when every futures-autopilot condition is met: fresh 15 minute signal from today, day's move 1.5%–3% the right way, 15 minute delta, price still between stop and T1, entry time 9:30–15:00, no indices. Nothing waits in rows here any more.
+- A trade that was listed and then stops qualifying moves to Earlier today.
+
+## Build 2026-12-08p — What each plan opens
+- Swing members get every tab except Autopilot and Commodity: Swing (stocks, futures), Trade Desk, Scanner, Levels, Flow and Signals.
+- Autopilot adds the Autopilot tab and Commodity adds the Commodity tab. Members with either (or both) still keep everything Swing gives, including Signals.
+- Autopilot-only or Commodity-only accounts (no Swing) open just that tab, as before. Trial accounts see all tabs.
+
+## Build 2026-12-08q — Open in Trade Desk
+- Every Signals card has an "Open in Trade Desk ↗" button and every row a "Trade Desk ↗" button. It opens that script in Trade Desk: Option view (CE/PE as the signal) for Stock Options and NIFTY, Futures view for Futures and Swing Daily (Stock view for cash-only stocks), on the same timeframe as the signal (Swing Daily opens on 15 min).
