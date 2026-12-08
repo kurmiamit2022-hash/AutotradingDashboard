@@ -587,3 +587,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-08q — Open in Trade Desk
 - Every Signals card has an "Open in Trade Desk ↗" button and every row a "Trade Desk ↗" button. It opens that script in Trade Desk: Option view (CE/PE as the signal) for Stock Options and NIFTY, Futures view for Futures and Swing Daily (Stock view for cash-only stocks), on the same timeframe as the signal (Swing Daily opens on 15 min).
+
+## Build 2026-12-08r — Trade Desk opens the signal's script
+- Fix: the Trade Desk list filters (search text, sector, "With a signal", watchlist) could hide the script from a Signals link, so it fell back to NIFTY. A requested script now clears those filters and is selected. The same applies to the Scanner links.

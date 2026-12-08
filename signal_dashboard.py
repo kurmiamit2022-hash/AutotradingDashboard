@@ -2431,7 +2431,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-08q"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-08r"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -16864,7 +16864,8 @@ function cwShow(){cwDirs();if(!cw.ready){cw.ready=true;
   $("cwStrike").onchange=()=>{cw.strike=+$("cwStrike").value;cwLoad()};
   document.addEventListener("keydown",cwKey)}
  if(!data){$("cwMsg").textContent="Loading symbols…";setTimeout(()=>{if(mode==="charts")cwShow()},1200);return}
- cwBuild();if(!cw.sym||!cw.view.includes(cw.sym))cw.sym=cw.view.includes("NIFTY")?"NIFTY":cw.view[0];cwPaintCtl();cwMark();cwLoad()}
+ cwBuild();if(cw.sym&&!cw.view.includes(cw.sym)&&cwRows().some(r=>r.symbol===cw.sym)){$("cwQ").value="";$("cwShow").value="all";$("cwSec").value="ALL";cwBuild()}   // a filter (search, sector, signals only) must not hide the script that was asked for
+ if(!cw.sym||!cw.view.includes(cw.sym))cw.sym=cw.view.includes("NIFTY")?"NIFTY":cw.view[0];cwPaintCtl();cwMark();cwLoad()}
 function cwPaintCtl(){$("cwInst").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.i===cw.inst));
  $("cwTf").innerHTML=["5m","15m","1d"].map(x=>`<button data-t="${x}" aria-pressed="${x===cw.tf}">${tfName[x]||x}</button>`).join("");
  $("cwOpt").hidden=cw.inst!=="opt";{const idx=["NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50","SENSEX","BANKEX"].includes(cw.sym),no=idx&&cw.inst!=="opt",w=cw.inst==="opt"?(cw.side==="CE"?"Call":"Put"):cw.inst==="fut"?"futures":"shares";
