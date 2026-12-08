@@ -554,3 +554,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - A potential is a daily signal that would form if today's candle closed at the current price. It must pass the same delta rule as Swing Daily (today's delta +20 or more for buy, −20 or less for sell).
 - Cards carry a blue POTENTIAL badge and flash/sound/nav-badge like live ones. Check again close to 3:15 pm: if the price moves away, the card drops to "Earlier today".
 - Covers F&O stocks (today's open/high/low come from the live feed). Cash-only stocks are not included. The daily history is read once a day from 1:00 pm.
+
+## Build 2026-12-08j — Signals tab layout
+- Swing Daily has separate **Buy** and **Sell** tabs (with counts); your choice is remembered.
+- Cards are smaller (smaller chart, entry/now/stop/T1/T2 only) and only live and potential trades are cards. Everything waiting (for delta or confirmation) and the earlier-today list are compact rows with a Chart button, in every Signals tab.
+- Mini charts now mark the signal candle with a BUY (green, up) or SELL (red, down) arrow, as on the other charts.
+
+## Build 2026-12-08k — Charts in rows
+- Waiting and Earlier-today rows now carry a short chart (signal candle with BUY/SELL arrow, entry, stop and targets) and the table is wider.
