@@ -509,3 +509,25 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Works for the admin and every user. Leave both boxes empty to keep pasting the token yourself. Saving again with them empty keeps the saved values; Remove clears everything.
 - If a renewal fails you get one alert a day (secrets are stripped from the message) and the next try is 20 minutes later.
 - If a person saves both Angel One and Dhan, the order ticket shows a broker drop-down; the default is BROKER_PREF if set, otherwise Angel One. Autopilot uses the default broker.
+
+## Build 2026-12-08a: early movers, entry as before
+- Early movers enter at the live price again, with no chart signal needed.
+- The stop and targets are the ones on the stock's 5-minute chart signal when a signal in the same direction still fits the price (stop on the right side, price before T1). Otherwise they come from the stock's usual candle range (AUTO_MOM_ATR, default 1.5, kept between 1 and 3), with targets at 1 to 4 times that distance.
+- The "No trade" note no longer lists "no open signal" for early movers. A stock is skipped only if it has neither a usable chart stop nor a candle range yet.
+
+## Build 2026-12-08b: early movers, nothing checked on the chart
+- Before an early-mover entry nothing on the chart is checked: no signal needed, no distance-from-entry test, no grade test. The entry is the live price when the sector and stock moves qualify.
+- Only the stop and targets come from the chart, using the stock's 5-minute chart signal in the same direction. If there is none, or its stop would sit on the wrong side of the price or its targets behind it, the stock's usual candle range sets them (a 0.6% stop if even that is missing). Nothing is skipped for lack of a chart.
+
+## Build 2026-12-08c: Signals tab
+- New Signals tab for people on Swing and Trade Desk who do not have the Autopilot (the admin sees it too; accounts on the free trial have every view, so they do not get it). Three separate sections, each with a LIVE count:
+  - Stock options: 5 minute signals on stocks up or down more than 1.5% and less than 3.5% today (SG_MOVE_MIN, SG_MOVE_MAX), CE on a buy and PE on a sell, with the at-the-money strike, expiry, estimated price, stop and T1/T2 for the option.
+  - Futures: the same signals the swing futures autopilot lists for manual trading, with its move band.
+  - NIFTY: the same setups the NIFTY autopilot lists.
+- Delta rule: stock options need the 5 minute delta score to agree with the trade (DELTA_NEED_OPT, default 15) and futures the 15 minute score (DELTA_NEED_FUT, default 10). A signal that does not pass yet sits under "Waiting for confirmation" and moves up to Live when delta agrees. NIFTY has no delta rule, as on the autopilot.
+- A trade that becomes live is flagged NEW for 10 minutes (SG_NEW_SECS): the card glows and blinks, the tab shows "Signals · n new" and a toast appears, with an optional sound. Opening (clicking) a card stops its flashing. Signals already there when the server starts are not flagged.
+- Stock signals stay live for 2 five-minute candles (SG_FRESH_BARS); older, finished or past-T1 signals go under "Earlier today". No new option entries after OPTBOT_LAST_ENTRY (14:30) and no futures entries after 15:00.
+
+## Build 2026-12-08d: charts and the day's trades on the Signals tab
+- Every live and waiting card has a small chart of the stock (last 48 five-minute candles, or 40 daily candles for the futures) with lines for entry, stop, T1 and T2, and an "Open full chart" button. Candles come from the normal chart service and are reused for a minute.
+- Older trades sit below the live cards as a table for the rest of the day: time, symbol, trade, entry, stop, T1, move, what happened (stop hit, reached T1, older signal, past T1, or no longer meets the rules), and a Chart button. A trade that disappears from the feed stays on the list. The list is saved in the database, so a restart keeps it, and it starts empty each morning.

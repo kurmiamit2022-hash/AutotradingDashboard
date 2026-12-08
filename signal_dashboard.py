@@ -2428,7 +2428,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-07m"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-08d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4035,6 +4035,7 @@ def start_engine():
     engine_start("quote_loop", quote_loop)
     engine_start("pf_loop", pf_loop)
     engine_start("user_token_loop", user_token_loop)
+    engine_start("signals_loop", sg_loop)
     if DATA_BROKER in ("angel", "dhan"):
         FEED["source"] = DATA_BROKER
         engine_start("feed_loop", feed_loop)
@@ -4353,7 +4354,7 @@ def mom_hot(avg, nside):
 def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
     """Before AUTO_MOM_END, by the NIFTY trend. NIFTY down: a PE on stocks in the AUTO_MOM_TOP worst sectors and a CE on stocks in the AUTO_MOM_COUNTER best sector.
     NIFTY up: a CE on stocks in the AUTO_MOM_TOP best sectors and a PE on stocks in the AUTO_MOM_COUNTER worst sector. The stock itself must have moved more than
-    AUTO_MOM_PCT percent the same way as its sector. The trades that go with NIFTY come first. The stock must also have an open signal on its 5 minute chart in the same direction, and the stop and targets are the chart's."""
+    AUTO_MOM_PCT percent the same way as its sector. The trades that go with NIFTY come first. The entry is the live price. The stop and targets are the ones on the stock's 5 minute chart signal when one in the same direction still fits the price, otherwise they come from the stock's usual candle range."""
     out = []
     if kind != "scanner" or not rows or not mom_window_open():
         return out
@@ -4391,29 +4392,24 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
         aligned = nside == side   # goes the same way as NIFTY
         why = f"{sec} is one of the top {hot[sec]} sectors ({avg[sec]:+.2f}%) and the stock moved {m:+.2f}%"
         px = float(r.get("ltp") or r["close"])
-        # the stop and targets are the ones the chart shows for this stock's latest signal, in the same direction (nothing is traded without one)
-        if r.get("side") != side or (r.get("signal") or "–") == "–" or r.get("sl_hit") or not r.get("entry") or not r.get("sl") or not all(r.get(f"tp{i}") for i in range(1, 5)):
-            no(f"{sym} early mover", f"skipped: no open {side} signal on its 5 minute chart, so there is no chart stop to use")
-            continue
-        if r.get("hits"):
-            no(f"{sym} early mover", "skipped: its chart signal has already reached a target")
-            continue
-        risk = abs(float(r["entry"]) - float(r["sl"]))
-        moved = (px - float(r["entry"])) * sg
-        if not risk or moved >= risk or moved <= -0.8 * risk:
-            no(f"{sym} early mover", "skipped: the price is already a full stop-distance past the signal's entry, or next to its stop")
-            continue
-        lv = {"sl": round(float(r["sl"]), 2), **{f"tp{i}": round(float(r[f"tp{i}"]), 2) for i in range(1, 5)}}
+        # entry: the live price, as always. Stop and targets: the ones the chart shows for this stock's latest signal in the same direction while they still fit the price;
+        # otherwise the stock's usual candle range sets them
+        lv, src = None, "range"
+        if r.get("side") == side and (r.get("signal") or "–") != "–" and not r.get("sl_hit") and r.get("sl") and all(r.get(f"tp{i}") for i in range(1, 5)):
+            sl_c, t1_c = float(r["sl"]), float(r["tp1"])
+            if sl_c < px < t1_c if side == "BUY" else t1_c < px < sl_c:   # only so the levels are usable: a stop on the wrong side of the price or targets behind it cannot be placed
+                lv, src = {"sl": round(sl_c, 2), **{f"tp{i}": round(float(r[f"tp{i}"]), 2) for i in range(1, 5)}}, "chart"
+        if lv is None:
+            at = (INTERNAL.get((sym, "5m")) or {}).get("atr")
+            risk = max(MIN_RISK_ATR * at, min(AUTO_MOM_ATR * at, MAX_RISK_ATR * at)) if at else px * 0.006
+            lv = {"sl": round(px - sg * risk, 2), **{f"tp{i}": round(px + sg * risk * R_MULTIPLES[i - 1], 2) for i in range(1, 5)}}
         g = None
         try:
             if cctx:
                 g = (conf_row({**r, "side": side, "entry": px, "sl": lv["sl"], "close": px, "bars_ago": None, "signal_time": None}, "5m", cctx) or {}).get("g")
         except Exception:
             g = None
-        passed = None if grade_ok(cfg, g) else f"grade {g or 'none'} is below your minimum ({cfg.get('min_grade')})"
-        if passed and not day:
-            no(f"{sym} early mover", f"skipped: {passed}")
-            continue
+        passed = None   # nothing on the chart is checked before an early-mover entry
         skey = f"mom {today} {side}"
         key = (u["id"], kind, sym, "mom", today, side)
         with ORDER_LOCK:
@@ -4426,7 +4422,7 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
                     "taken": bool(done), "time": ist_now().strftime("%H:%M"), "status": "taken" if done else "passed" if passed else "open", "reason": passed,
                     "chg": round(m, 2), "sector": sec,
                     "mom": (1 if aligned else 0, abs(m)),
-                    "note": f"early mover: {why}, so a {'CE' if side == 'BUY' else 'PE'}; {ntxt}, {'with' if aligned else 'against'} this trade; stop and targets as on the chart"})
+                    "note": f"early mover: {why}, so a {'CE' if side == 'BUY' else 'PE'}; {ntxt}, {'with' if aligned else 'against'} this trade; stop and targets " + ("as on the chart" if src == "chart" else "from the stock's usual candle range, as it has no usable chart signal")})
     if against and not day:
         no("early movers", f"{against} stock{'s' if against != 1 else ''} in the top sectors moved against their sector and {'were' if against != 1 else 'was'} skipped")
     return out
@@ -11553,7 +11549,10 @@ def plan_set(uid, mods):
 def plan_views(mods):
     """Every screen a set of modules opens, for the page."""
     have = set(mods) | (set(PLAN_FREE_WITH_SWING) if "swing" in mods else set())
-    return sorted(v for v, m in PLAN_VIEWS.items() if m in have)
+    views = [v for v, m in PLAN_VIEWS.items() if m in have]
+    if "swing" in mods and "autopilot" not in mods:
+        views.append("signals")   # manual signals for people who trade by hand
+    return sorted(views)
 
 
 def plan_lines(mods):
@@ -13697,6 +13696,204 @@ def manual_signals(u, kind, old=False):
     out = sorted(show, key=lambda r: (0 if r.get("pos") else 1 + MANUAL_ORDER.get(r["status"], 9), -r["ts"]))   # trades that are still open come first
     MANUAL_SIG[k] = (time.time(), out)
     return out
+
+
+# ── Signals tab: one shared feed of manual trades for people on Swing and Trade Desk who do not have the Autopilot.
+#    Three groups: stock options (5 minute signals on stocks that moved SG_MOVE_MIN to SG_MOVE_MAX percent either way), futures, and NIFTY. Stock options and futures must also pass the delta rule. ──
+SG_MOVE_MIN = float(os.getenv("SG_MOVE_MIN", "1.5"))
+SG_MOVE_MAX = float(os.getenv("SG_MOVE_MAX", "3.5"))
+SG_NEW_SECS = int(os.getenv("SG_NEW_SECS", "600"))        # a trade is flagged NEW for this long after it first shows up
+SG_FRESH_BARS = int(os.getenv("SG_FRESH_BARS", "2"))      # a stock signal is live while it is at most this many 5 minute candles old
+SG_USER = {"id": 0, "role": "user", "caps": {"max_qty": 10 ** 9, "max_order_value": 10 ** 12}}   # the feed belongs to nobody: it is the same for everyone
+SG = {"t": 0.0, "data": None, "boot": time.time(), "seen": {}, "day": "", "err": None}
+SG_OPT = {}   # symbol -> (time, chain) so the option prices are not asked for again and again
+
+
+def sg_option(sym, side, px, lv):
+    """The at-the-money option for a trade, with its price and the option-price levels worked out from the stock's stop and targets. {} when there is no chain."""
+    right = "CE" if side == "BUY" else "PE"
+    hit = SG_OPT.get(sym)
+    if hit and time.time() - hit[0] < 90:
+        ch = hit[1]
+    else:
+        try:
+            ch = build_chain(sym, None)
+        except Exception:
+            ch = None
+        SG_OPT[sym] = (time.time(), ch)
+    rows = (ch or {}).get("rows") or []
+    if not rows or not ch.get("expiry"):
+        return {"right": right}
+    row = min(rows, key=lambda r: abs(r["strike"] - px))
+    leg = row.get(right.lower()) or {}
+    p0 = leg.get("ltp")
+    out = {"right": right, "strike": row["strike"], "expiry": ch["expiry"], "lot": bt_lot_for(sym)}
+    if p0:
+        d = est_delta(px, row["strike"], right, ch["expiry"], leg.get("iv"))
+        p0 = float(p0)
+        out.update(ltp=round(p0, 2), p_sl=round(max(p0 - d * abs(px - lv["sl"]), p0 * (1 - OPTBOT_MAX_LOSS_PCT / 100)), 2),
+                   p_t1=round(p0 + d * abs(lv["tp1"] - px), 2), p_t2=round(p0 + d * abs(lv["tp2"] - px), 2))
+    return out
+
+
+def sg_delta(sym, side, tf, need):
+    ok, text = delta_gate({}, sym, side, tf, need)
+    x = delta_latest(sym, tf)
+    return {"ok": bool(ok), "score": round(float(x[1]), 0) if x else None, "need": need, "text": (text or "").split(": ", 1)[-1]}
+
+
+def sg_stock_options(today, now_hm):
+    """5 minute signals on stocks that moved SG_MOVE_MIN to SG_MOVE_MAX percent the way of the signal (up for a CE, down for a PE)."""
+    out = []
+    rows = auto_rows("scanner", "5m") or []
+    for r in rows:
+        sym, side, sig = r["symbol"], r.get("side"), r.get("signal") or "–"
+        if sig == "–" or side not in ("BUY", "SELL") or not r.get("entry") or not r.get("sl") or r.get("signal_date") != today or r.get("bars_ago") is None:
+            continue
+        mv = r.get("ltp_chg", r.get("chg"))
+        if mv is None or not (SG_MOVE_MIN < mv < SG_MOVE_MAX if side == "BUY" else -SG_MOVE_MAX < mv < -SG_MOVE_MIN):
+            continue
+        px = float(r.get("ltp") or r["close"])
+        lv = {k: r.get(k) for k in ("sl", "tp1", "tp2", "tp3", "tp4")}
+        if not all(lv.values()):
+            continue
+        why, grp = None, "live"
+        if r.get("sl_hit"):
+            why, grp = "stop was hit", "done"
+        elif r.get("hits"):
+            why, grp = f"already reached T{r['hits']}", "done"
+        elif (side == "BUY" and not (lv["sl"] < px < lv["tp1"])) or (side == "SELL" and not (lv["tp1"] < px < lv["sl"])):
+            why, grp = "price is past T1 or the stop", "done"
+        elif r["bars_ago"] > SG_FRESH_BARS:
+            why, grp = "older signal", "done"
+        elif now_hm >= OPTBOT_LAST_ENTRY.strftime("%H:%M"):
+            why, grp = f"no new option entries after {OPTBOT_LAST_ENTRY.strftime('%H:%M')}", "done"
+        dl = sg_delta(sym, side, "5m", DELTA_NEED_OPT)
+        if grp == "live" and not dl["ok"]:
+            grp, why = "wait", "waiting for delta: " + dl["text"]
+        opt = sg_option(sym, side, px, lv) if grp in ("live", "wait") else {"right": "CE" if side == "BUY" else "PE"}
+        cf = r.get("conf") or {}
+        out.append({"cat": "stock", "id": f"stock|{today}|{sym}|{r.get('signal_time')}|{side}", "symbol": sym, "side": side, "right": opt["right"], "time": r.get("signal_time") or "", "ago": r["bars_ago"],
+                    "entry": r["entry"], "px": round(px, 2), "sl": lv["sl"], "t": [lv["tp1"], lv["tp2"], lv["tp3"], lv["tp4"]], "chg": round(float(mv), 2), "sector": r.get("sector") or sector_of(sym),
+                    "grade": cf.get("g"), "delta": dl, "option": opt, "group": grp, "reason": why, "tf": "5m"})
+    return out
+
+
+def sg_futures(today, now_hm):
+    """The swing futures autopilot's manual list: signals with the move band and the 15 minute delta rule."""
+    out = []
+    cfg = dict(FUT_DEFAULTS, kind="swing")
+    for f in fut_signals(SG_USER, cfg):
+        sym, side = f["symbol"], f["side"]
+        px = float(f["price"])
+        lv = {"sl": f["sl"], "tp1": f["t"][0]}
+        grp, why = "live", None
+        if f.get("status") != "Open":
+            grp, why = "done", f.get("status")
+        elif (side == "BUY" and not (lv["sl"] < px < lv["tp1"])) or (side == "SELL" and not (lv["tp1"] < px < lv["sl"])):
+            grp, why = "done", "price is past T1 or the stop"
+        elif not f.get("fresh"):
+            grp, why = "done", "older signal"
+        elif now_hm >= FUT_LAST_ENTRY.strftime("%H:%M"):
+            grp, why = "done", f"no new entries after {FUT_LAST_ENTRY.strftime('%H:%M')}"
+        dl = sg_delta(sym, side, "15m", DELTA_NEED_FUT)
+        if grp == "live" and not dl["ok"]:
+            grp, why = "wait", "waiting for delta: " + dl["text"]
+        out.append({"cat": "future", "id": f"future|{f['date']}|{sym}|{f['time']}|{side}", "symbol": sym, "side": side, "right": "LONG" if side == "BUY" else "SHORT", "time": f["time"], "ago": f["ago"],
+                    "entry": f["entry"], "px": f["price"], "sl": f["sl"], "t": f["t"], "chg": f.get("chg"), "sector": f["sector"], "grade": None, "delta": dl, "option": {"lot": bt_lot_for(sym), "size": f.get("size")},
+                    "group": grp, "reason": why, "tf": f["tf"], "sdate": f["date"]})
+    return out
+
+
+def sg_nifty(today, now_hm):
+    out = []
+    for m in manual_signals(SG_USER, "nifty"):
+        side, px = m["side"], float(m.get("px") or 0)
+        if not m.get("sl") or not m.get("t1"):
+            continue
+        grp = "live" if m["status"] in ("open", "taken") else "done"
+        why = None if grp == "live" else (m.get("reason") or "no longer meets the rules")
+        if grp == "live" and now_hm >= OPTBOT_LAST_ENTRY.strftime("%H:%M"):
+            grp, why = "done", f"no new option entries after {OPTBOT_LAST_ENTRY.strftime('%H:%M')}"
+        lv = {"sl": m["sl"], "tp1": m["t1"], "tp2": m["t2"]}
+        opt = sg_option(m["symbol"], side, px, lv) if grp == "live" and px and m.get("t2") else {"right": m.get("right") or ("CE" if side == "BUY" else "PE")}
+        out.append({"cat": "nifty", "id": f"nifty|{today}|{m['symbol']}|{m.get('time')}|{side}|{m.get('type')}", "symbol": m["symbol"], "side": side, "right": opt["right"], "time": m.get("time") or "", "ago": None,
+                    "entry": px, "px": px, "sl": m["sl"], "t": [m["t1"], m.get("t2"), m.get("t3"), m.get("t4")], "chg": m.get("chg"), "sector": None, "grade": m.get("grade"), "delta": None,
+                    "option": opt, "group": grp, "reason": why, "tf": m.get("tf") or "5m", "note": m.get("note") or "", "kind": m.get("type")})
+    return out
+
+
+def sg_build():
+    now = time.time()
+    n = ist_now()
+    today, hm = n.strftime("%Y-%m-%d"), n.strftime("%H:%M")
+    if SG["day"] != today:
+        SG["day"], SG["seen"], SG["saved"] = today, {}, {}
+        try:
+            SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items()}   # the day's trades survive a restart
+        except Exception:
+            SG["keep"] = {}
+    parts, errs = {}, []
+    for name, fn in (("stock", sg_stock_options), ("future", sg_futures), ("nifty", sg_nifty)):
+        try:
+            parts[name] = fn(today, hm)
+        except Exception as e:
+            parts[name] = (SG["data"] or {}).get(name, [])
+            errs.append(f"{name}: {type(e).__name__}")
+            print("signals", name, e, flush=True)
+    boot = now - SG["boot"] < 90   # what was already there when the server started is not new
+    keep = SG.setdefault("keep", {})
+    for name, rows in parts.items():
+        have = {r["id"] for r in rows}
+        for r in rows:   # remember it, so it stays on the list for the rest of the day
+            if SG.setdefault("saved", {}).get(r["id"]) != r["group"] and r["group"] in ("live", "wait", "done"):
+                keep[r["id"]] = {k: v for k, v in r.items() if k not in ("new", "first_seen")}
+                SG["saved"][r["id"]] = r["group"]
+                manual_save(0, "sg", today, r["id"], keep[r["id"]])
+        for id_, prev in list(keep.items()):
+            if prev.get("cat") == name and id_ not in have:
+                gone = dict(prev, group="done", reason=prev.get("reason") if prev.get("group") == "done" else "no longer meets the rules")
+                rows.append(gone)
+                if SG["saved"].get(id_) != "done":
+                    keep[id_] = {k: v for k, v in gone.items() if k not in ("new", "first_seen")}
+                    SG["saved"][id_] = "done"
+                    manual_save(0, "sg", today, id_, keep[id_])
+    for rows in parts.values():
+        for r in rows:
+            first = SG["seen"].setdefault(r["id"], now - 3600 if boot else now)
+            r["first_seen"] = int(first)
+            r["new"] = r["group"] == "live" and now - first < SG_NEW_SECS
+        order = {"live": 0, "wait": 1, "done": 2}
+        rows.sort(key=lambda r: (order[r["group"]], -r["first_seen"]))
+        done = sorted([r for r in rows if r["group"] == "done"], key=lambda r: r.get("time") or "", reverse=True)[:80]   # newest first
+        rows[:] = [r for r in rows if r["group"] != "done"] + done
+    SG.update(t=now, data=parts, err=", ".join(errs) or None)
+    return parts
+
+
+def sg_loop():
+    while True:
+        try:
+            sg_build()
+        except Exception as e:
+            print("signals loop:", e, flush=True)
+        time.sleep(15 if market_open_now() else 120)
+
+
+@app.get("/api/signaltab")
+def api_signaltab(request: Request):
+    u = request.state.user
+    if u["role"] != "admin" and "signals" not in plan_views(plan_modules(u)):
+        return JSONResponse({"error": "The Signals tab is for Swing and Trade Desk plans without the Autopilot."}, status_code=403)
+    if time.time() - SG["t"] > 45:   # the loop is not running yet (or stalled): work it out now
+        try:
+            sg_build()
+        except Exception as e:
+            print("signals:", e, flush=True)
+    d = SG["data"] or {"stock": [], "future": [], "nifty": []}
+    return {"now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "error": SG["err"],
+            "rules": {"stock": f"5 minute signals on stocks up or down {SG_MOVE_MIN:g}% to {SG_MOVE_MAX:g}% today, with the delta rule", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups"},
+            "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
 
 
 @app.get("/api/futbot")
@@ -15861,7 +16058,7 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
 <div class="banner paper" id="banner"></div>
 <div class="banner live" id="dpBanner" hidden>You are signed in with the default admin password. Change it under Account now. Anyone who knows it can sign in as admin.</div>
 <div class="note" id="killBar" hidden style="margin:0 0 10px;border-color:var(--sell);color:var(--sell)"></div>
-<nav class="mode" id="mode" aria-label="View"><button data-m="flow">Money Flow</button><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
+<nav class="mode" id="mode" aria-label="View"><button data-m="flow">Money Flow</button><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="signals" id="navSig">Signals</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button></nav>
 <section id="view-stocks">
 <div class="idx" id="idxTiles"></div>
 <div class="sechead"><b>Sectors</b><span class="sub" id="secnote"></span></div>
@@ -16027,6 +16224,67 @@ tr.flash td:first-child{box-shadow:inset 6px 0 0 var(--hot)}
    <div><div class="fl-ch r">&#9660; Money flowing out</div><div class="fl-grid" id="flOut"></div></div></div>
   <div class="fl-h">In the news</div><div class="fl-news" id="flNews"></div>
   <div class="fl-note">Flow is worked out on this site from price moves, buying and selling volume, signals on the 5 and 15 minute charts and traded value. It is not exchange-reported institutional data. Tap a card to open its chart.</div></div>
+</section>
+<section id="view-signals" hidden>
+<style>
+#navSig.sgnavhot{animation:sgGlowS 1.1s ease-in-out infinite;border-color:#f59e0b}
+#view-signals{--sgb:#10b981;--sgs:#f43f5e;--sga:#f59e0b}
+.sg-hero{position:relative;overflow:hidden;border-radius:16px;padding:18px 20px;margin:0 0 16px;color:#eaf2ff;background:linear-gradient(120deg,#0f172a 0%,#1e1b4b 55%,#134e4a 100%);box-shadow:0 8px 28px rgba(15,23,42,.35)}
+.sg-hero:before{content:"";position:absolute;inset:-40% -10% auto auto;width:340px;height:340px;background:radial-gradient(circle,rgba(99,102,241,.45),transparent 65%);pointer-events:none}
+.sg-hero h2{margin:0;font-size:22px;letter-spacing:.2px;display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.sg-live{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;letter-spacing:1.5px;padding:3px 9px;border-radius:999px;background:rgba(16,185,129,.18);color:#6ee7b7;border:1px solid rgba(16,185,129,.5)}
+.sg-live i{width:8px;height:8px;border-radius:50%;background:#34d399;animation:sgPulse 1.4s ease-out infinite}
+.sg-live.off{background:rgba(148,163,184,.15);color:#cbd5e1;border-color:rgba(148,163,184,.4)}.sg-live.off i{background:#94a3b8;animation:none}
+.sg-hero .sub{color:#b6c3dd;margin-top:4px;font-size:13px}
+.sg-tools{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center}
+.sg-pill{display:inline-flex;align-items:center;gap:7px;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.09);border:1px solid rgba(255,255,255,.16);color:#eaf2ff;font-size:13px;cursor:pointer}
+.sg-pill b{font-size:15px}.sg-pill.hot{background:rgba(245,158,11,.22);border-color:rgba(245,158,11,.8);animation:sgGlowS 1.1s ease-in-out infinite}
+.sg-sec{margin:0 0 22px}.sg-sech{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 16px;border-radius:14px 14px 0 0;color:#fff}
+.sg-sech.stock{background:linear-gradient(90deg,#0f766e,#14b8a6)}.sg-sech.future{background:linear-gradient(90deg,#4338ca,#7c3aed)}.sg-sech.nifty{background:linear-gradient(90deg,#b45309,#f59e0b)}
+.sg-sech h3{margin:0;font-size:17px}.sg-sech .ru{font-size:12px;opacity:.9;flex:1 1 240px}
+.sg-cnt{font-weight:800;font-size:13px;padding:3px 11px;border-radius:999px;background:rgba(255,255,255,.22)}.sg-cnt.hot{background:#fff;color:#b45309;animation:sgGlowS 1.1s ease-in-out infinite}
+.sg-body{border:1px solid var(--line);border-top:0;border-radius:0 0 14px 14px;background:var(--panel);padding:14px}
+.sg-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:14px}
+.sg-sub{font-size:12px;font-weight:700;letter-spacing:.8px;text-transform:uppercase;color:var(--mute);margin:14px 0 8px}.sg-sub:first-child{margin-top:0}
+.sgc{position:relative;border-radius:14px;border:1px solid var(--line);background:var(--panel);padding:14px 14px 12px;overflow:hidden;cursor:pointer;transition:transform .15s}
+.sgc:hover{transform:translateY(-2px)}
+.sgc:before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--sgb)}.sgc.s:before{background:var(--sgs)}
+.sgc.b{background:linear-gradient(135deg,rgba(16,185,129,.09),transparent 55%),var(--panel)}.sgc.s{background:linear-gradient(135deg,rgba(244,63,94,.09),transparent 55%),var(--panel)}
+.sgc.new{border-color:var(--sga);animation:sgGlow 1.1s ease-in-out infinite}
+.sgc.dim{opacity:.72}.sgc.dim:before{background:var(--mute)}
+.sgc-h{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.sgc-sym{font-size:20px;font-weight:800;letter-spacing:.3px}
+.sgc-tag{font-size:12px;font-weight:800;padding:3px 9px;border-radius:8px;color:#fff;background:var(--sgb)}.s .sgc-tag{background:var(--sgs)}
+.sgc-new{margin-left:auto;font-size:11px;font-weight:900;letter-spacing:1.4px;padding:3px 9px;border-radius:999px;color:#451a03;background:var(--sga);animation:sgBlink .8s steps(2,start) infinite}
+.sgc-meta{display:flex;flex-wrap:wrap;gap:6px;margin:7px 0 10px;font-size:12px;color:var(--mute)}
+.sgc-meta span{padding:2px 8px;border-radius:999px;background:var(--flat)}.sgc-meta .up{color:var(--buy)}.sgc-meta .dn{color:var(--sell)}
+.sgc-lad{display:grid;grid-template-columns:repeat(12,1fr);gap:6px}
+.sgc-lad div{grid-column:span 3;text-align:center;padding:6px 2px;border-radius:9px;background:var(--flat);font-size:12px;color:var(--mute)}.sgc-lad b{display:block;font-size:14px;color:var(--ink)}
+.sgc-lad .e{grid-column:span 4}.sgc-lad .sl{background:rgba(244,63,94,.13)}.sgc-lad .sl b{color:var(--sell)}.sgc-lad .tp b{color:var(--buy)}.sgc-lad .now{outline:2px solid rgba(99,102,241,.45)}
+.sgc-opt{margin-top:10px;padding:8px 10px;border-radius:10px;border:1px dashed var(--line);font-size:13px}.sgc-opt b{font-size:14px}.sgc-opt small{display:block;color:var(--mute);margin-top:2px}
+.sgc-dl{margin-top:10px;font-size:12px;color:var(--mute)}
+.sgc-bar{position:relative;height:8px;border-radius:5px;background:linear-gradient(90deg,rgba(244,63,94,.35),var(--flat) 50%,rgba(16,185,129,.35));margin:5px 0 3px}
+.sgc-bar i{position:absolute;top:-3px;width:5px;height:14px;border-radius:3px;background:var(--ink)}.sgc-bar u{position:absolute;top:-2px;width:2px;height:12px;background:var(--sga)}
+.sgc-why{margin-top:8px;font-size:12px;color:var(--sga);font-weight:600}
+.sg-empty{padding:18px;text-align:center;color:var(--mute);border:1px dashed var(--line);border-radius:12px;font-size:14px}
+.sgc-ch{margin-top:10px;border-radius:10px;background:var(--flat);min-height:150px;position:relative;overflow:hidden}.sgc-ch svg{display:block;width:100%;height:auto}.sgc-ch .ld{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--mute)}
+.sgc-btn{margin-top:8px;font:inherit;font-size:12px;font-weight:700;padding:5px 11px;border-radius:999px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}.sgc-btn:hover{border-color:var(--sga)}
+.sg-done{margin-top:16px}.sg-done .sg-sub{margin-top:0}.sg-done .wrap{overflow-x:auto}
+.sg-done table{width:100%;border-collapse:collapse;font-size:13px}.sg-done th{font-size:11px;letter-spacing:.6px;text-transform:uppercase;color:var(--mute);text-align:left;padding:6px 8px;border-bottom:1px solid var(--line)}
+.sg-done td{padding:7px 8px;border-top:1px solid var(--line);text-align:left;white-space:nowrap}.sg-done tr:hover td{background:var(--flat)}
+.sg-done .tg{font-size:11px;font-weight:800;padding:2px 8px;border-radius:7px;color:#fff;background:var(--sgb)}.sg-done .tg.s{background:var(--sgs)}.sg-done .rs{white-space:normal;color:var(--mute)}
+@keyframes sgGlow{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,0)}50%{box-shadow:0 0 26px 5px rgba(245,158,11,.7)}}
+@keyframes sgGlowS{0%,100%{box-shadow:0 0 0 0 rgba(245,158,11,0)}50%{box-shadow:0 0 16px 3px rgba(245,158,11,.75)}}
+@keyframes sgBlink{50%{opacity:.35}}@keyframes sgPulse{0%{box-shadow:0 0 0 0 rgba(52,211,153,.7)}100%{box-shadow:0 0 0 9px rgba(52,211,153,0)}}
+@media(prefers-reduced-motion:reduce){.sgc.new,.sgc-new,.sg-pill.hot,.sg-cnt.hot{animation-duration:3s}}
+</style>
+<div class="sg-hero"><h2>Live Signals <span class="sg-live" id="sgLive"><i></i><span id="sgLiveT">LIVE</span></span></h2>
+<div class="sub">Ready-made manual trades for Swing and Trade Desk. A trade appears when it qualifies and flashes until you open it. Place the order yourself from the Trade Desk or in your broker app.</div>
+<div class="sg-tools"><span class="sg-pill" id="sgPillS">Stock options <b id="sgNS">0</b></span><span class="sg-pill" id="sgPillF">Futures <b id="sgNF">0</b></span><span class="sg-pill" id="sgPillN">NIFTY <b id="sgNN">0</b></span>
+<button class="sg-pill" id="sgSnd" type="button">🔕 Sound off</button><span class="sub" id="sgUpd" style="margin:0"></span></div></div>
+<div class="note" id="sgErr" hidden style="margin:0 0 12px"></div>
+<div id="sgBody"></div>
+<div class="sub" style="margin:6px 0 24px">These are signals, not advice. Check the price and your own risk before you trade. Option prices are estimates from the stock's move.</div>
 </section>
 <section id="view-levels" hidden>
 <div class="note" id="lvNote" style="margin:0 0 10px">Stocks at a turning point: near a 52 week high or low, through last month's high or low, or a recent signal with one of those levels behind it.</div>
@@ -16711,7 +16969,7 @@ setInterval(cwLiveTick,3000);
 setInterval(()=>{if(mode==="charts"&&cw.ready&&!document.hidden&&cw.sym&&cwOpenNow())cwLoad(true)},cw_REFRESH_MS);
 function cwClear(){cwS=null;{const e=$("cwStat");if(e)e.innerHTML=""}cw.pl=[];cw.plKey="";if(cw.obj){cw.obj.remove();cw.obj=null}if(cw.obj2){cw.obj2.remove();cw.obj2=null}$("cwBaseW").hidden=true;document.querySelector(".cwm").classList.remove("cwopt")}
 // ── plans and billing ──
-const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",flow:"levels",commodities:"commodities",autopilot:"autopilot"};
+const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",flow:"levels",commodities:"commodities",autopilot:"autopilot",signals:"signals"};
 function planGate(m){if(!me||me.user.role==="admin"||!PLAN_MAP[m])return m;const v=me.user.views||[];if(v.includes(PLAN_MAP[m]))return m;return ["stocks","charts","commodities","autopilot","levels"].find(x=>v.includes(x))||"billing"}
 function planNav(){if(!me)return;const adm=me.user.role==="admin",v=me.user.views||[];document.querySelectorAll("#mode button").forEach(b=>{const k=PLAN_MAP[b.dataset.m];if(k&&!adm)b.hidden=!v.includes(k)});if(mode&&planGate(mode)!==mode)setMode(mode)}
 const rs=v=>v==null?"–":"₹"+Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
@@ -16806,11 +17064,69 @@ async function flNewsLoad(force){if(!force&&Date.now()-flNewsAt<60000&&flNewsSec
 async function flowLoad(){clearTimeout(flowTimer);flNewsLoad();try{flPaint(await (await api("/api/flow"+(flSector?"?sector="+encodeURIComponent(flSector):""))).json())}catch(e){}
  if(mode==="flow")flowTimer=setTimeout(flowLoad,15000)}
 document.getElementById("view-flow").onclick=e=>{if(e.target.id==="flClear"){flSector="";flowLoad();return}const t=e.target.closest("[data-fsec]");if(t){flSector=flSector===t.dataset.fsec?"":t.dataset.fsec;flowLoad();return}const c=e.target.closest("[data-fs]");if(c)openChart(c.dataset.fs,"15m")};
+
+let sgTimer=0,sgData=null,sgSeen=null,sgAck=new Set();try{sgAck=new Set(JSON.parse(localStorage.getItem("sgAck")||"[]"))}catch(e){}
+const sgN=v=>v==null||v===""?"–":Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
+const SGCAT={stock:{t:"Stock Options",i:"📈"},future:{t:"Futures",i:"🧭"},nifty:{t:"NIFTY",i:"🎯"}};
+function sgDelta(r){const d=r.delta;if(!d||d.score==null)return d&&d.text?`<div class="sgc-dl">Delta: ${esc(d.text)}</div>`:"";const p=Math.max(0,Math.min(100,(d.score+100)/2)),need=r.side==="BUY"?d.need:-d.need,np=(need+100)/2;
+ return `<div class="sgc-dl">Delta <b style="color:var(--ink)">${d.score>0?"+":""}${d.score}</b> · needs ${r.side==="BUY"?"+":"−"}${d.need} ${d.ok?"✅":"⏳"}<div class="sgc-bar"><u style="left:${np}%"></u><i style="left:calc(${p}% - 2px)"></i></div></div>`}
+function sgOpt(r){const o=r.option||{};
+ if(r.cat==="future")return `<div class="sgc-opt"><b>${r.side==="BUY"?"Buy":"Sell"} ${esc(r.symbol)} futures</b><small>${o.size?esc(o.size)+" · ":""}stop-loss at ${sgN(r.sl)}</small></div>`;
+ if(!o.strike)return `<div class="sgc-opt"><b>Buy at-the-money ${esc(r.right)}</b><small>Option prices are not available right now</small></div>`;
+ return `<div class="sgc-opt"><b>Buy ${esc(r.symbol)} ${sgN(o.strike)} ${esc(r.right)}</b> · ${esc(o.expiry)}${o.lot?" · lot "+o.lot:""}${o.ltp!=null?`<small>about ₹${sgN(o.ltp)} · stop ≈ ₹${sgN(o.p_sl)} · T1 ≈ ₹${sgN(o.p_t1)} · T2 ≈ ₹${sgN(o.p_t2)}</small>`:""}</div>`}
+function sgCard(r){const buy=r.side==="BUY",nw=r.new&&!sgAck.has(r.id),dim=r.group==="wait",mv=r.chg;
+ const lad=[["Entry",r.entry,"e"],["Now",r.px,"now e"],["Stop",r.sl,"sl e"]].concat((r.t||[]).map((v,i)=>["T"+(i+1),v,"tp"]));
+ return `<div class="sgc ${buy?"b":"s"}${nw?" new":""}${dim?" dim":""}" data-sgid="${esc(r.id)}"><div class="sgc-h"><span class="sgc-sym">${esc(r.symbol)}</span><span class="sgc-tag">${esc(r.cat==="future"?(buy?"LONG":"SHORT"):r.right)} · ${buy?"BUY":"SELL"}</span>${nw?'<span class="sgc-new">NEW</span>':""}</div>
+ <div class="sgc-meta"><span>${esc(r.time||"")} · ${esc(r.tf||"")}</span>${mv!=null?`<span class="${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv}% today</span>`:""}${r.sector?`<span>${esc(r.sector)}</span>`:""}${r.grade?`<span>Grade ${esc(r.grade)}</span>`:""}${r.kind?`<span>${esc(r.kind)}</span>`:""}</div>
+ <div class="sgc-ch" data-k="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">Loading chart…</div></div>
+ <div class="sgc-lad">${lad.map(x=>`<div class="${x[2]}">${x[0]}<b>${sgN(x[1])}</b></div>`).join("")}</div>${sgOpt(r)}${sgDelta(r)}${r.reason&&dim?`<div class="sgc-why">${esc(r.reason)}</div>`:""}<button class="sgc-btn" type="button" data-sgch="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}">Open full chart</button></div>`}
+function sgSection(cat,rows,rule){const live=rows.filter(r=>r.group==="live"),wait=rows.filter(r=>r.group==="wait"),done=rows.filter(r=>r.group==="done"),hot=live.some(r=>r.new&&!sgAck.has(r.id));
+ return `<div class="sg-sec"><div class="sg-sech ${cat}"><span style="font-size:22px">${SGCAT[cat].i}</span><h3>${SGCAT[cat].t}</h3><span class="ru">${esc(rule||"")}</span><span class="sg-cnt${hot?" hot":""}">${live.length} live</span></div><div class="sg-body">
+ <div class="sg-sub">Live now</div>${live.length?`<div class="sg-grid">${live.map(sgCard).join("")}</div>`:`<div class="sg-empty">No live trades right now. New ones show up here the moment they qualify.</div>`}
+ ${wait.length?`<div class="sg-sub">Waiting for confirmation</div><div class="sg-grid">${wait.map(sgCard).join("")}</div>`:""}
+ ${done.length?`<div class="sg-done"><div class="sg-sub">Earlier today · ${done.length}</div><div class="wrap"><table><thead><tr><th>Time</th><th>Symbol</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>What happened</th><th></th></tr></thead><tbody>${done.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(r.reason||"")}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc(r.cat==="future"?"15m":(r.tf||"5m"))}">Chart</button></td></tr>`).join("")}</tbody></table></div></div>`:""}</div></div>`}
+
+const sgCh={},sgRows={};
+function sgSvg(cs,r){const W=330,H=150,PR=50,PL=4,PT=8,PB=8,n=r.cat==="future"&&r.tf==="1d"?40:48,c=cs.slice(-n);if(c.length<5)return "";
+ const lv=[[r.entry,"Entry","#94a3b8"],[r.sl,"SL","#f43f5e"],[(r.t||[])[0],"T1","#10b981"],[(r.t||[])[1],"T2","#10b981"]].filter(x=>x[0]!=null);
+ let lo=Math.min(...c.map(x=>x.low),r.sl),hi=Math.max(...c.map(x=>x.high),(r.t||[])[0]||0,r.sl);if(!(hi>lo))return "";const pad=(hi-lo)*.06;lo-=pad;hi+=pad;
+ const X=i=>PL+(i+.5)*((W-PL-PR)/c.length),Y=v=>PT+(hi-v)*((H-PT-PB)/(hi-lo)),bw=Math.max(2,(W-PL-PR)/c.length*.62);
+ let g=lv.map(x=>`<line x1="${PL}" x2="${W-PR}" y1="${Y(x[0])}" y2="${Y(x[0])}" stroke="${x[2]}" stroke-width="1" stroke-dasharray="4 3" opacity=".9"/><text x="${W-PR+3}" y="${Y(x[0])+3}" font-size="9" fill="${x[2]}">${x[1]} ${sgN(x[0])}</text>`).join("");
+ g+=c.map((x,i)=>{const up=x.close>=x.open,col=up?"var(--buy)":"var(--sell)",yo=Y(x.open),yc=Y(x.close);return `<line x1="${X(i)}" x2="${X(i)}" y1="${Y(x.high)}" y2="${Y(x.low)}" stroke="${col}" stroke-width="1"/><rect x="${X(i)-bw/2}" y="${Math.min(yo,yc)}" width="${bw}" height="${Math.max(1.5,Math.abs(yo-yc))}" fill="${col}"/>`}).join("");
+ const last=c[c.length-1].close;g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(last)}" y2="${Y(last)}" stroke="#6366f1" stroke-width="1" opacity=".8"/><text x="${W-PR+3}" y="${Y(last)+3}" font-size="9" fill="#818cf8" font-weight="700">${sgN(last)}</text>`;
+ return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(r.symbol)} chart with entry, stop and targets">${g}</svg>`}
+function sgFillCharts(){document.querySelectorAll("#sgBody .sgc-ch").forEach(el=>{const k=el.dataset.k,r=sgRows[el.dataset.cid];if(!r)return;const parts=k.split("|"),h=sgCh[k];
+  const draw=cs=>{const v=sgSvg(cs,r);el.innerHTML=v||`<div class="ld">No chart data</div>`};
+  if(h&&h.c&&Date.now()-h.t<60000){draw(h.c);return}
+  if(h&&h.c)draw(h.c);
+  if(h&&h.p)return h.p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c)});
+  const p=api("/api/chart?symbol="+encodeURIComponent(parts[0])+"&tf="+parts[1]).then(x=>x.json()).then(d=>{sgCh[k]={t:Date.now(),c:d.candles||[]};}).catch(()=>{sgCh[k]={t:Date.now()-50000,c:null}});
+  sgCh[k]={...(h||{}),p};p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c);else el.innerHTML=`<div class="ld">Chart not available</div>`})})}
+function sgPaint(d){sgData=d;["stock","future","nifty"].forEach(c=>(d[c]||[]).forEach(r=>{sgRows[r.id]=r}));const cats=["stock","future","nifty"],ids={stock:"S",future:"F",nifty:"N"};
+ cats.forEach(c=>{const n=(d[c]||[]).filter(r=>r.group==="live").length,hot=(d[c]||[]).some(r=>r.group==="live"&&r.new&&!sgAck.has(r.id));$("sgN"+ids[c]).textContent=n;$("sgPill"+ids[c]).classList.toggle("hot",hot)});
+ $("sgLive").classList.toggle("off",!d.market);$("sgLiveT").textContent=d.market?"LIVE":"MARKET CLOSED";$("sgUpd").textContent=d.updated?"Updated "+d.updated:"";
+ const er=$("sgErr");er.hidden=!d.error;if(d.error)er.textContent="Some signals could not be refreshed ("+d.error+"). The last good list is shown.";
+ const keep=[...document.querySelectorAll("#sgBody details[open]")].length;
+ $("sgBody").innerHTML=cats.map(c=>sgSection(c,d[c]||[],(d.rules||{})[c])).join("");sgNav(d);sgFillCharts()}
+function sgNav(d){const b=$("navSig");if(!b)return;const n=["stock","future","nifty"].reduce((a,c)=>a+(d[c]||[]).filter(r=>r.group==="live"&&r.new&&!sgAck.has(r.id)).length,0);b.textContent=n?`Signals · ${n} new`:"Signals";b.classList.toggle("sgnavhot",n>0)}
+function sgAlert(d){const all=["stock","future","nifty"].flatMap(c=>(d[c]||[]).filter(r=>r.group==="live"));const ids=new Set(all.map(r=>r.id));
+ if(sgSeen){const add=all.filter(r=>r.new&&!sgSeen.has(r.id)&&!sgAck.has(r.id));
+  if(add.length){const t=$("toast");t.innerHTML=`${add.length} new trade${add.length>1?"s":""}<small>${add.slice(0,5).map(r=>esc(r.symbol)+" "+esc(r.right)).join(", ")}${add.length>5?" …":""}</small>`;t.classList.add("show");clearTimeout(t._h);t._h=setTimeout(()=>t.classList.remove("show"),9000);
+   if(document.hidden){document.title=`● ${add.length} new trade${add.length>1?"s":""} · SignalDesk`}if(typeof sndOn!=="undefined"&&sndOn)beep()}}
+ sgSeen=ids}
+async function sgLoad(now){clearTimeout(sgTimer);if(!me||!(me.user.role==="admin"||(me.user.views||[]).includes("signals")))return;
+ try{const r=await api("/api/signaltab");const d=await r.json();if(r.ok&&!d.error){sgAlert(d);if(mode==="signals")sgPaint(d);else sgNav(d)}else if(mode==="signals"){$("sgBody").innerHTML=`<div class="sg-empty">${esc(d.error||"Could not load signals.")}</div>`}}catch(e){}
+ sgTimer=setTimeout(()=>sgLoad(),mode==="signals"?10000:30000)}
+document.addEventListener("visibilitychange",()=>{if(!document.hidden&&/new trade/.test(document.title))document.title="SignalDesk"});
+document.getElementById("view-signals").onclick=e=>{const ob=e.target.closest("[data-sgch]");if(ob){const p=ob.dataset.sgch.split("|");openChart(p[0],p[1]);return}const c=e.target.closest("[data-sgid]");if(c){sgAck.add(c.dataset.sgid);try{localStorage.setItem("sgAck",JSON.stringify([...sgAck].slice(-400)))}catch(x){}c.classList.remove("new");const n=c.querySelector(".sgc-new");if(n)n.remove();if(sgData)sgNav(sgData)}
+ if(e.target.closest("#sgSnd")){sndOn=!sndOn;try{localStorage.setItem("snd",sndOn?"1":"0")}catch(x){}sgSndPaint();if(sndOn)beep()}};
+function sgSndPaint(){const b=$("sgSnd");if(b)b.textContent=sndOn?"🔔 Sound on":"🔕 Sound off"}
+
 const PERF=["journal","history","backtest"];let perfLast="journal";
 function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m==="btst"){m="levels";lvTab="bs"}if(m==="index"||m==="options"||m==="scanner")m="charts";if(m==="futures")m="stocks";if(m==="admin"&&!(me&&me.user.role==="admin"))m="stocks";m=planGate(m);mode=m;try{localStorage.setItem("mode",m)}catch(e){}
  ensureTf();
- const vm={stocks:"stocks",futures:"stocks",charts:"charts",commodities:"commodities",autopilot:"autopilot",levels:"levels",flow:"flow",billing:(me&&me.user.role==="admin"?"abilling":"billing"),journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
- ["stocks","charts","commodities","autopilot","levels","flow","billing","abilling","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
+ const vm={stocks:"stocks",futures:"stocks",charts:"charts",signals:"signals",commodities:"commodities",autopilot:"autopilot",levels:"levels",flow:"flow",billing:(me&&me.user.role==="admin"?"abilling":"billing"),journal:"journal",history:"history",backtest:"backtest",orders:"orders",account:"account",admin:"admin"};
+ ["stocks","charts","signals","commodities","autopilot","levels","flow","billing","abilling","journal","history","backtest","orders","account","admin"].forEach(x=>document.getElementById("view-"+x).hidden=x!==vm[m]);
  if(m!=="levels")clearTimeout(btstTimer);
  if(m==="levels")lvLoad();else clearTimeout(lvTimer);
  if(m==="flow")flowLoad();else clearTimeout(flowTimer);
@@ -16818,6 +17134,7 @@ function setMode(m){if(m==="perf")m=perfLast;if(PERF.includes(m))perfLast=m;if(m
  if(m==="billing")billLoad();
  if(m==="admin")akLoad();
  if(m==="charts")cwShow();
+ if(m==="signals"){sgSndPaint();sgLoad(true)}
  if(m==="commodities"){cmPaint();cmLoad()}else clearTimeout(cmTimer);
  document.querySelectorAll("#mode button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.m===(PERF.includes(m)?"perf":m)));
  $("perfBar").hidden=!PERF.includes(m);document.querySelectorAll("#perfBar [data-pf]").forEach(b=>b.classList.toggle("go",b.dataset.pf===m));
@@ -17705,7 +18022,7 @@ setInterval(()=>{if(mode==="orders")loadOrders()},8000);
 loadTrading();
 // ── Account and admin ──
 const send=async(m,u,b)=>(await api(u,{method:m,headers:{"Content-Type":"application/json"},body:b===undefined?undefined:JSON.stringify(b)})).json();
-async function loadMe(){const d=await (await api("/api/me")).json();me=d;csrf=d.csrf;planNav();
+async function loadMe(){const d=await (await api("/api/me")).json();me=d;csrf=d.csrf;planNav();if(!sgTimer&&(d.user.role==="admin"||(d.user.views||[]).includes("signals")))sgLoad();
  $("dpBanner").hidden=!d.default_password;$("who").textContent=d.user.username+(d.user.role==="admin"?" (admin)":"")+(d.build?" · build "+d.build:"");$("navAdmin").hidden=d.user.role!=="admin";$("tkCopyL").hidden=d.user.role!=="admin";$("copyCard").hidden=d.user.role==="admin";renderAccount(d);if(d.user.role!=="admin")copyLoad()}
 const cpTxt=d=>d.mode==="off"?"You are not copying.":d.mode==="paper"?"Copying in Paper: simulated trades only.":(d.standing?"Copying live every day until you switch it off. Real orders are placed in your account without asking again.":d.armed?"Copying live today.":"Live copying is not armed today: enter your PIN and press Save.");
 async function copyLoad(){try{const d=await (await api("/api/copy")).json();if(d.error)return;if(document.activeElement!==$("cpScale")){$("cpMode").value=d.mode;$("cpScale").value=d.scale}
