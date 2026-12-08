@@ -562,3 +562,16 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-08k — Charts in rows
 - Waiting and Earlier-today rows now carry a short chart (signal candle with BUY/SELL arrow, entry, stop and targets) and the table is wider.
+
+## Build 2026-12-08l — Earlier today list
+- A row that was only "waiting" (for delta or confirmation) and then drops off is removed quietly. It no longer lands in Earlier today, which is now only for trades that were live or potential.
+- Reason text for a live trade that drops off now reads "the price or delta moved away after it appeared".
+
+## Build 2026-12-08m — Futures tab, wording, arrows
+- Futures tab now lists both the daily (swing) futures signals and the 5 minute (intraday) futures signals. A signal whose day move is outside 1.5%–3%, or whose delta is below the need, waits in the rows with the reason, instead of being hidden.
+- Futures charts follow the signal's own timeframe (daily or 5 minute) and mark the signal candle.
+- Wording is positive: "Closed earlier today" / "did not hold to the close" replace the old "no longer meets the rules".
+- BUY / SELL arrows on the mini charts are larger, with room reserved for them.
+
+## Build 2026-12-08n — Futures on the 15 minute chart
+- The Futures tab now works from 15 minute signals only (as the futures autopilot does), with the day-move band and the 15 minute delta rule. Ones that miss the move or delta wait in the rows. The daily and 5 minute futures lists from build 08m are removed.
