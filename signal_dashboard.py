@@ -2457,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -4251,8 +4251,11 @@ def bot_place(u, o, entry_rec=None, exit_px=None):
     """Send one order (paper or live) and record it. Returns (record, error). Never retried."""
     live = o["mode"] == "live"
     if not live:
+        fill = (exit_px or o.get("ref") or (entry_rec or {}).get("avg_price")) if entry_rec is not None else o.get("ref")
+        if not fill or fill <= 0:
+            return None, "no last price for this symbol right now, so the paper order was not recorded"
         rec = new_record(o, paper_id(), "complete", is_exit=entry_rec is not None)
-        rec["avg_price"] = exit_px if entry_rec is not None else o["ref"]
+        rec["avg_price"] = fill
         if entry_rec is not None:
             rec["bot_exit"] = True
         return rec, None
@@ -5273,7 +5276,7 @@ def bot_exit(u, pos, reason):
         notify_user(u["id"], f"AUTOPILOT EXIT FAILED: {pos['label']}", f"{err}\nYour option position may still be open or may already be sold. Check your broker app now.")
         bot_log(u["id"], f"Exit of {pos['label']} failed: {err}", bot=bot_kind(pos.get("bot_strategy")))
         return
-    pos.update(bot_state="closed", bot_exit_px=ltp, bot_reason=reason)
+    pos.update(bot_state="closed", bot_exit_px=ltp, bot_reason=reason, bot_exit_under=pos.get("bot_last_under"), bot_exit_stop=pos.get("bot_last_stop"))
     append_log(pos)
     pnl = bot_pnl(pos)
     bot_log(u["id"], f"Sold {pos['label']} at about {limit:.2f} ({reason})" + (f", profit/loss {pnl:+.0f}." if pnl is not None else "."), bot=bot_kind(pos.get("bot_strategy")))
@@ -5297,6 +5300,7 @@ def bot_manage(u, pos):
         lv = list(pos.get("bot_tps") or []) or [pos[k] for k in ("bot_t1", "bot_t2", "bot_t3", "bot_t4") if pos.get(k)]
         step = pos.get("bot_step", 1 if pos.get("bot_t1_done") else 0)
         stop = pos.get("bot_stop") or pos["bot_sl"]
+        pos["bot_last_under"], pos["bot_last_stop"] = px, stop   # kept for the stop-loss check
         if (up and px <= stop) or (not up and px >= stop):
             return bot_exit(u, pos, "stock hit the signal stop-loss" if step == 0 else f"price came back to the stop after T{step}")
         if kind == "nifty" and pos.get("bot_pv") and step == 0:
@@ -11468,14 +11472,22 @@ def portfolio_data(u, mode=None):
                 held[o["label"]] = held.get(o["label"], 0) + (o["qty"] if o["side"] == "BUY" else -o["qty"])
         oprices, oerrs = paper_prices_cached(u, [o for o in recs if o["kind"] == "option" and held.get(o["label"])])
         errors.extend(oerrs)
+        nopx = set()
         for o in recs:
             g = groups.setdefault(o["label"], {"o": o, "bq": 0, "bv": 0.0, "sq": 0, "sv": 0.0})
             px = o.get("avg_price") or o["price"] or o.get("ref") or 0
+            if px <= 0:
+                nopx.add(o["label"])
+                continue
             if o["side"] == "BUY":
                 g["bq"] += o["qty"]; g["bv"] += o["qty"] * px
             else:
                 g["sq"] += o["qty"]; g["sv"] += o["qty"] * px
+        if nopx:
+            errors.append(f"{len(nopx)} paper position{'s' if len(nopx) != 1 else ''} had an order with no recorded price (" + ", ".join(sorted(nopx)[:3]) + (" …" if len(nopx) > 3 else "") + "). They are left out of the profit and loss.")
         for label, g in groups.items():
+            if label in nopx:
+                continue
             o = g["o"]
             matched = min(g["bq"], g["sq"])
             ba = g["bv"] / g["bq"] if g["bq"] else 0
@@ -12885,6 +12897,120 @@ def api_journal_delete(request: Request, jid: str):
         return {"error": "Only trades you added by hand can be deleted. The rest come from your orders."}
     x("DELETE FROM journal WHERE id=? AND user_id=?", (jid, u["id"]))
     return {"ok": True}
+
+
+
+# ── Stop-loss check: every closed autopilot trade against the stop it was given ──
+def audit_records(days=5, uid=None):
+    """The latest record of each autopilot order from the last few days (today from memory, earlier days from the order log)."""
+    today = ist_now().strftime("%Y-%m-%d")
+    since = (ist_now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    latest = {}
+    try:
+        lines = [r["rec"] for r in q("SELECT rec FROM order_log WHERE day>=? AND day<=? ORDER BY n", (since, today))] if USE_PG else (open(ORDER_LOG) if os.path.exists(ORDER_LOG) else [])
+        for ln in lines:
+            try:
+                o = json.loads(ln)
+            except ValueError:
+                continue
+            if (o.get("bot") or o.get("fbot") or o.get("cbot")) and not o.get("is_exit") and since <= (o.get("date") or "") <= today and (uid is None or o.get("user") == uid):
+                latest[o["id"]] = o
+    except Exception as e:
+        print("audit read:", e, flush=True)
+    with ORDER_LOCK:
+        for o in ORDERS:
+            if (o.get("bot") or o.get("fbot") or o.get("cbot")) and not o.get("is_exit") and (uid is None or o.get("user") == uid) and (o.get("date") or "") >= since:
+                latest[o["id"]] = dict(o)
+    return sorted(latest.values(), key=lambda o: (o.get("date") or "", o.get("time") or ""), reverse=True)
+
+
+def audit_trade(o):
+    """One closed trade: the stop it had, where it left, and anything that does not match. Returns a row, or None while the trade is still open."""
+    flags = []
+    if o.get("fbot"):
+        kind = "Futures " + (o.get("fbot_kind") or "swing")
+        closed = o.get("fbot_state") == "closed"
+        entry, exit_, stop, reason = o.get("avg_price"), o.get("fbot_exit_px"), o.get("sl"), o.get("fbot_reason")
+        up = o.get("side") == "BUY"
+        under_exit = exit_
+    elif o.get("cbot"):
+        kind = "Commodity"
+        closed = o.get("cbot_state") == "closed"
+        entry, exit_, stop, reason = o.get("avg_price"), o.get("cbot_exit_px"), o.get("sl"), o.get("cbot_reason")
+        up = o.get("side") == "BUY"
+        under_exit = exit_
+    else:
+        kind = {"nifty": "Nifty", "sensex": "Sensex"}.get(bot_kind(o.get("bot_strategy")), "Stock options")
+        closed = o.get("bot_state") in ("closed",)
+        entry, exit_, reason = o.get("bot_entry_under"), o.get("bot_exit_under"), o.get("bot_reason")
+        stop = o.get("bot_exit_stop") or o.get("bot_sl")
+        up = o.get("bot_dir") == "BUY"
+        under_exit = exit_
+    if not closed:
+        return None
+    note = ""
+    d = 1 if up else -1
+    risk = abs(entry - stop) if entry and stop else None
+    if not stop:
+        flags.append("no stop was recorded")
+    elif entry and ((up and stop >= entry and not (o.get("bot_t1_done") or o.get("trail_level"))) or ((not up) and stop <= entry and not (o.get("bot_t1_done") or o.get("trail_level")))):
+        flags.append("the stop is on the wrong side of the entry")
+    if risk and entry and risk / entry > 0.06:
+        flags.append(f"the stop is {risk / entry * 100:.1f}% away, very wide")
+    rs = (reason or "").lower()
+    stop_exit = "stop" in rs and "safety" not in rs
+    if o.get("bot") and not o.get("fbot") and not o.get("cbot"):
+        init = o.get("bot_sl")
+        r0 = abs(entry - init) if entry and init else None
+        if "carried over" in rs:
+            flags.append("never confirmed closed: the server restarted or the broker closed it")
+        if under_exit is None:
+            note = "older trade: the price at exit was not kept"
+        elif stop and r0:
+            over = (stop - under_exit) * d * -1   # positive: price was still on the right side of the stop when it sold
+            beyond = -over
+            if stop_exit and over > 0.1 * r0:
+                flags.append(f"sold on the stop, but the price was still {over / r0 * 100:.0f}% of the stop distance short of it")
+            if stop_exit and beyond > 0.5 * r0:
+                flags.append(f"sold {beyond / r0 * 100:.0f}% of the stop distance beyond the stop")
+            if not stop_exit and beyond > 0.1 * r0 and "end of day" not in rs:
+                flags.append(f"the price was already {beyond / r0 * 100:.0f}% of the stop distance past the stop when it sold ({reason})")
+        pnl = None
+        if o.get("avg_price") and o.get("bot_exit_px"):
+            pnl = (o["bot_exit_px"] / o["avg_price"] - 1) * 100
+        if o.get("bot_p_sl") and o.get("bot_exit_px") and o["bot_exit_px"] < o["bot_p_sl"] * 0.9:
+            flags.append("the option sold well below its safety stop")
+        result = None if pnl is None else f"{pnl:+.1f}% on the option"
+    else:
+        result = None
+        if entry and exit_:
+            move = (exit_ - entry) * d
+            result = f"{move:+.2f} per unit"
+            if risk:
+                r_mult = move / risk
+                result += f" ({r_mult:+.1f}R)"
+                if r_mult < -1.25:
+                    flags.append(f"the loss was {abs(r_mult):.1f}x the planned stop distance")
+                if stop_exit and r_mult > 0.3 and not o.get("trail_level"):
+                    flags.append("left on the stop although it was in profit and no trail step was recorded")
+        else:
+            flags.append("no exit price was recorded")
+    return {"date": o.get("date"), "time": o.get("time"), "user": o.get("user"), "kind": kind, "label": o.get("label"), "mode": o.get("mode"), "side": "BUY" if up else "SELL",
+            "entry": entry, "stop": stop, "exit": exit_, "reason": reason, "result": result, "flags": flags, "note": note}
+
+
+@app.get("/api/slaudit")
+def api_slaudit(request: Request, days: int = 5, all: int = 0, csv: int = 0):
+    u = request.state.user
+    admin = u.get("role") == "admin"
+    rows = [r for r in (audit_trade(o) for o in audit_records(max(1, min(days, 30)), None if (admin and all) else u["id"])) if r]
+    bad = [r for r in rows if r["flags"]]
+    if csv:
+        out = ["Date,Time,Kind,Instrument,Mode,Side,Entry,Stop,Exit,Reason,Result,Findings"]
+        for r in rows:
+            out.append(",".join('"' + str(v if v is not None else "").replace('"', "'") + '"' for v in (r["date"], r["time"], r["kind"], r["label"], r["mode"], r["side"], r["entry"], r["stop"], r["exit"], r["reason"], r["result"], "; ".join(r["flags"]) or r["note"])))
+        return Response("\n".join(out), media_type="text/csv", headers={"Content-Disposition": "attachment; filename=stop_loss_check.csv"})
+    return {"days": days, "closed": len(rows), "flagged": len(bad), "rows": rows[:400]}
 
 
 PAST_BOT = {}   # (user id, bot) -> (time, trades from earlier days). Read from the order log at most once a minute.
@@ -16678,6 +16804,10 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
   <div id="brokerCards"></div></div>
 </section>
 <section id="view-admin" hidden>
+ <div class="card"><h3>Stop-loss check</h3>
+  <div class="sub">Goes through every closed autopilot trade (options, Nifty, futures, commodity) and lists anything that does not match the stop it was given: no stop, wrong side, sold before or well past the stop, loss bigger than the planned distance.</div>
+  <div class="botrow"><select id="slDays"><option value="1">Today</option><option value="5" selected>Last 5 days</option><option value="15">Last 15 days</option></select><button class="btn" id="slRun">Check now</button><a class="btn" id="slCsv" href="#">Download all (CSV)</a></div>
+  <div class="sub" id="slSum"></div><div class="wrap"><table id="slTab"></table></div></div>
  <div class="card"><h3>Overview</h3><div class="osum" id="admOv" style="margin-bottom:0"></div></div>
  <div class="card"><h3>Stop all trading</h3>
   <div class="sub">Blocks new orders for every person for the rest of today and pauses every autopilot. Orders that close a position opened today still work. It ends by itself tomorrow.</div>
@@ -16849,8 +16979,8 @@ function render(){
  if(sector!=="ALL"&&!grp[sector])sector="ALL";
  const avg=a=>{const v=a.filter(r=>r.chg!=null).map(r=>r.chg);return v.length?v.reduce((x,y)=>x+y,0)/v.length:null};
  const pc=n=>n==null?"–":(n>0?"+":"")+n.toFixed(2)+"%";
- const tile=(key,name,a)=>{const m=avg(a),up=a.filter(r=>r.chg>0).length,dn=a.filter(r=>r.chg<0).length,b=a.filter(r=>r.signal==="BUY").length,se=a.filter(r=>r.signal==="SELL").length;
-  const kk=m==null?0:Math.min(1,Math.abs(m)/2),gc=m==null?"":m>=0?"glowb":"glows",fill=m==null?"":`background:linear-gradient(150deg,rgba(var(--${gc}),${(.38+.42*kk).toFixed(2)}),rgba(var(--${gc}),${(.16+.24*kk).toFixed(2)})),var(--panel) !important;box-shadow:inset 0 0 0 1px rgba(var(--${gc}),${(.35+.4*kk).toFixed(2)}) !important`;
+ const tile=(key,name,a)=>{let m=avg(a);if(m==null){const sc=a.map(r=>r.sector_chg).filter(v=>v!=null);if(sc.length)m=sc[0]}const up=a.filter(r=>r.chg>0).length,dn=a.filter(r=>r.chg<0).length,b=a.filter(r=>r.signal==="BUY").length,se=a.filter(r=>r.signal==="SELL").length;
+  const dirn=secDir[name]&&secDir[name].direction,tone=m!=null?(m>=0?1:-1):dirn==="Up"?1:dirn==="Down"?-1:(b-se>0?1:b-se<0?-1:0),kk=m==null?.35:Math.min(1,Math.abs(m)/2),gc=!tone?"":tone>0?"glowb":"glows",fill=!tone?"":`background:linear-gradient(150deg,rgba(var(--${gc}),${(.38+.42*kk).toFixed(2)}),rgba(var(--${gc}),${(.16+.24*kk).toFixed(2)})),var(--panel) !important;box-shadow:inset 0 0 0 1px rgba(var(--${gc}),${(.35+.4*kk).toFixed(2)}) !important`;
   return `<button data-sec="${esc(key)}" aria-pressed="${sector===key}"${fill?` style="${fill}"`:""}><span class="sn" title="${esc(name)}">${esc(name)}${m==null?"":` <b class="${m>=0?"up":"dn"}">${pc(m)}</b>`}${secDir[name]?` <i class="dir ${secDir[name].direction}" title="Sector direction: ${secDir[name].direction}, ${secDir[name].above_pct}% of stocks above their trend line">${secDir[name].direction==="Up"?"▲":secDir[name].direction==="Down"?"▼":"◆"}</i>`:""}</span><span class="ss">${a.length} stocks</span>${b||se?`<span class="ss">${b} buy, ${se} sell</span>`:""}</button>`};
  const order=Object.keys(grp).sort((a,b)=>a==="Others"?1:b==="Others"?-1:a.localeCompare(b));
  const sc=document.getElementById("sectors");
@@ -17336,6 +17466,10 @@ function spkDecorate(){if(!Object.keys(spkMap).length)return;
 async function spkLoad(){if(spkBusy||document.hidden)return;const t=(typeof tf!=="undefined"&&tf)||"15m";if(t===spkTf&&Date.now()-spkT<60000)return;spkBusy=true;
  try{const r=await api("/api/spark?tf="+encodeURIComponent(t));const d=await r.json();if(r.ok&&d.s){spkMap=d.s;spkTf=t;spkT=Date.now();spkDecorate()}}catch(e){}spkBusy=false}
 {let busy=false;const go=()=>{if(busy)return;busy=true;try{spkDecorate()}finally{busy=false}};try{new MutationObserver(go).observe(document.querySelector("main")||document.body,{childList:true,subtree:true})}catch(e){}setInterval(spkLoad,30000);setTimeout(spkLoad,1500)}
+async function slRun(){const d=+$("slDays").value,r=await api(`/api/slaudit?all=1&days=${d}`),j=await r.json();$("slCsv").href=`/api/slaudit?all=1&csv=1&days=${d}`;
+ $("slSum").textContent=`${j.closed} closed trades checked, ${j.flagged} with findings.`;
+ const bad=j.rows.filter(x=>x.flags.length);$("slTab").innerHTML=bad.length?`<thead><tr><th>Date</th><th>Kind</th><th>Instrument</th><th>Side</th><th>Entry</th><th>Stop</th><th>Exit</th><th>Result</th><th>Finding</th></tr></thead><tbody>${bad.map(x=>`<tr><td>${esc(x.date)} ${esc(x.time||"")}</td><td>${esc(x.kind)}</td><td>${esc(x.label||"")} <small>${esc(x.mode||"")}</small></td><td>${x.side}</td><td>${x.entry??"–"}</td><td>${x.stop??"–"}</td><td>${x.exit??"–"}</td><td>${esc(x.result||"")}</td><td style="white-space:normal;min-width:260px">${x.flags.map(esc).join("<br>")}</td></tr>`).join("")}</tbody>`:"<tbody><tr><td>Nothing to report: every closed trade left in line with its stop.</td></tr></tbody>"}
+document.addEventListener("click",e=>{if(e.target&&e.target.id==="slRun")slRun()});
 let sgSide="BUY";try{const v=localStorage.getItem("sgSide");if(v==="BUY"||v==="SELL")sgSide=v}catch(e){}
 function sgRowsT(title,list,why,tag){return `<div class="sg-done"><div class="sg-sub" style="margin-top:12px">${title} · ${list.length}</div><div class="wrap"><table><thead><tr><th>${tag}</th><th>Symbol</th><th>Chart</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>${why}</th><th></th></tr></thead><tbody>${list.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b>${r.cash?" <small>Cash</small>":""}</td><td class="chc"><div class="sgc-ch sgr-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">…</div></div></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(/no longer meets|moved away/.test(r.reason||"")?"Closed earlier today":(r.reason||""))}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Chart</button> <button class="sgc-btn sgc-desk" style="margin:0" type="button" data-sgdesk="${esc(r.id)}">Trade Desk ↗</button></td></tr>`).join("")}</tbody></table></div></div>`}
 function sgSection(cat,all,rule){let rows=all,side="";

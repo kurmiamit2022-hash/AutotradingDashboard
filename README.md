@@ -606,3 +606,11 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-09a — Live-market flicker
 - The short charts beside symbols were being added a moment after each live table redraw, so on every tick the sparklines vanished, the columns jumped sideways and they came back. They are now added in the same frame as the redraw, so nothing moves.
 - The new-trade pop-up now appears at the bottom of the screen instead of over the tab bar.
+
+## Build 2026-12-09b — Paper portfolio and sector colours
+- Paper portfolio: a paper trade with no recorded price was counted as a price of zero, so a futures round trip showed profit or loss of roughly quantity x price (lakhs). Paper autopilot orders are no longer recorded without a last price (the exit falls back to the entry price instead), and the Portfolio tab leaves any such existing order out of the profit and loss and says so.
+- SWING sector tiles are always coloured: by the day move, else the sector's own move, else its direction or buy/sell balance.
+
+## Build 2026-12-09c — Stop-loss check
+- New Admin card "Stop-loss check" (and `/api/slaudit`, CSV with `csv=1`): goes through every closed autopilot trade (stock options, Nifty, Sensex, futures, commodity) from the order log and lists anything that does not match the stop it was given: no stop, stop on the wrong side or very wide, sold before the stop was reached, sold well past it, a loss larger than the planned stop distance, an option sold well below its safety stop, an exit never confirmed.
+- From this build the options and Nifty autopilots also keep the underlying price and the stop in force at the moment they sell, so the check is exact for new trades. Older trades are checked on what was kept and say so.
