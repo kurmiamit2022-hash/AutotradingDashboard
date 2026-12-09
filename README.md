@@ -626,3 +626,9 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-09g — Probable swing status line
 - Signals, Swing: from 13:00 to 15:30 the tab shows a line with how the probable-signal check went: stocks checked, how many had live data, how many would form a signal today, how many of those were below the delta need, and how many are shown. It also says when the daily history is still loading or could not be read.
 - The daily history load is retried every two minutes (was ten) until it succeeds.
+
+## Build 2026-12-09h — Probable swing no longer waits on a second download
+- The probable swing check now reuses the daily candles the daily scan already holds, instead of downloading them again (that second download was the part that stayed on "still loading"). If the scan has not run yet it falls back to downloading, and a download that hangs for more than four minutes is dropped so the next try can start.
+
+## Build 2026-12-09i — Swing Daily lists only stocks that meet the delta
+- Signals, Swing Daily: a stock is listed only when its daily signal came in the last 5 daily candles (today included) and today's delta already meets the need (+20 for buys, -20 for sells). Stocks still short of the delta are no longer listed as waiting. Trades that were live and later stopped qualifying still move to Earlier today.

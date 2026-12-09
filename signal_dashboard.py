@@ -462,7 +462,12 @@ def levels_pack(df):
 POT_MODE = threading.local()   # on while the potential daily scan runs, so the candle still forming is kept
 
 
+DAILY_KEEP = {}   # symbol -> the daily candles the daily scan already downloaded, reused by the probable swing check
+
+
 def analyse(symbol, df, interval):
+    if interval == "1d" and df is not None and symbol in UNIVERSE:
+        DAILY_KEEP[symbol] = df
     row = _analyse(symbol, df, interval)
     if interval == "1d" and row is not None and symbol not in INDEX_YF:
         try:
@@ -2457,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09g"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09i"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13898,7 +13903,7 @@ SG_MOVE_MAX = float(os.getenv("SG_MOVE_MAX", "3.5"))
 SG_NEW_SECS = int(os.getenv("SG_NEW_SECS", "600"))        # a trade is flagged NEW for this long after it first shows up
 SG_FRESH_BARS = int(os.getenv("SG_FRESH_BARS", "2"))      # a stock signal is live while it is at most this many 5 minute candles old
 SG_SWING_DELTA = float(os.getenv("SG_SWING_DELTA", "20"))  # daily swing: the signal day's delta score must be this much in the trade's direction
-SG_SWING_BARS = int(os.getenv("SG_SWING_BARS", "4"))      # daily signals from the last this many daily candles (today included)
+SG_SWING_BARS = int(os.getenv("SG_SWING_BARS", "5"))      # daily signals from the last this many daily candles (today included)
 SG_USER = {"id": 0, "role": "user", "caps": {"max_qty": 10 ** 9, "max_order_value": 10 ** 12}}   # the feed belongs to nobody: it is the same for everyone
 SG = {"t": 0.0, "data": None, "boot": time.time(), "seen": {}, "day": "", "err": None}
 SG_OPT = {}   # symbol -> (time, chain) so the option prices are not asked for again and again
@@ -14026,7 +14031,7 @@ def sg_swing(today, now_hm):
             except Exception as e:
                 print("potential signals:", e, flush=True)
         pot = [dict(p) for p in SG_POT["rows"]]
-    return pot + [o for o in out if o["group"] != "wait"] + wait
+    return pot + [o for o in out if o["group"] != "wait"]   # stocks still short of the delta are not listed
 
 
 SG_POT_FROM = os.getenv("SG_POT_FROM", "14:00")   # potential daily signals are worked out from this time until the close
@@ -14039,8 +14044,12 @@ def sg_daily_load():
     if SG_DAILY["busy"]:
         return
     SG_DAILY["busy"] = True
+    SG_DAILY["t0"] = time.time()
     try:
         day = ist_now().strftime("%Y-%m-%d")
+        if len(DAILY_KEEP) >= 50:   # the daily scan already has them: no second download
+            SG_DAILY.update(day=day, df={k: v for k, v in DAILY_KEEP.items() if k not in INDEX_YF and k not in INDICES}, loaded=len(DAILY_KEEP))
+            return
         names = [n for n in UNIVERSE if n not in INDEX_YF and n not in INDICES]
         got = {}
         for i in range(0, len(names), 20):
@@ -14212,6 +14221,8 @@ def sg_loop():
     while True:
         try:
             n_ = ist_now()
+            if SG_DAILY["busy"] and time.time() - SG_DAILY.get("t0", time.time()) > 240:
+                SG_DAILY["busy"] = False   # a load that hangs is dropped, so the next try can start
             if n_.weekday() < 5 and SG_DAILY["day"] != n_.strftime("%Y-%m-%d") and dtime(13, 0) <= n_.time() < dtime(15, 30) and not SG_DAILY["busy"] and time.time() - SG_DAILY.get("tried", 0) > 120:
                 SG_DAILY["tried"] = time.time()   # one try every two minutes at most
                 threading.Thread(target=sg_daily_load, daemon=True).start()
