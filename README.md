@@ -644,3 +644,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09m — Signals, Stock options need the delta
 - Every stock option trade under Live now must also pass the delta rule (the same one the stock autopilot uses for its entries). A trade that was live and loses the delta moves to Earlier today.
+
+## Build 2026-12-09n — Signals mini charts mark the right candle
+- Each 5 and 15 minute row now carries the time of its entry candle, and the short chart marks that candle. Before, a row whose time did not match a candle was drawn on the last signal on the chart, which could be a different candle. If the time is not on the chart, no arrow is drawn instead of a wrong one.

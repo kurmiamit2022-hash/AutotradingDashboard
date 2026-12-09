@@ -39,7 +39,7 @@ import secrets
 import struct
 import threading
 import time
-from datetime import datetime, timedelta, time as dtime
+from datetime import datetime, timedelta, timezone, time as dtime
 
 import numpy as np
 import pandas as pd
@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09m"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09n"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -14211,6 +14211,11 @@ def sg_build():
             first = SG["seen"].setdefault(r["id"], now - 3600 if boot else now)
             r["first_seen"] = int(first)
             r["new"] = r["group"] in ("live", "potential") and now - first < SG_NEW_SECS
+            if r.get("tf") in ("5m", "15m") and re.fullmatch(r"\d\d:\d\d", r.get("time") or ""):   # the candle the trade starts on, on the chart's own time axis (IST written as UTC)
+                try:
+                    r["ts"] = int(datetime.strptime(f"{r.get('sdate') or r.get('date') or today} {r['time']}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp())
+                except ValueError:
+                    r.pop("ts", None)
         order = {"potential": 0, "live": 1, "wait": 2, "done": 3}
         rows.sort(key=lambda r: (order[r["group"]], -r["first_seen"]))
         done = sorted([r for r in rows if r["group"] == "done"], key=lambda r: r.get("time") or "", reverse=True)[:80]   # newest first
@@ -17542,11 +17547,13 @@ function sgDesk(r){if(!r)return;const buy=r.side==="BUY",right=["CE","PE"].inclu
  else{cw.inst="opt";cw.side=right;cw.tf=r.tf==="15m"?"15m":"5m"}
  cwSave();setMode("charts")}
 
-function sgSigAt(c,r){if(r.tf==="1d")return c.findIndex(x=>x.time===r.sdate);if(!/^\d\d:\d\d$/.test(r.time||"")||!c.length)return -1;
+function sgSigAt(c,r){if(r.tf==="1d")return c.findIndex(x=>x.time===r.sdate);if(!c.length)return -1;
+ if(r.ts){const st=r.tf==="15m"?900:300;for(let i=c.length-1;i>=0;i--){if(c[i].time<=r.ts)return r.ts-c[i].time<st?i:-1}return -1}
+ if(!/^\d\d:\d\d$/.test(r.time||""))return -1;
  const hm=x=>{const d=new Date(x.time*1000);return String(d.getUTCHours()).padStart(2,"0")+":"+String(d.getUTCMinutes()).padStart(2,"0")},ld=new Date(c[c.length-1].time*1000).getUTCDate();
  for(let i=c.length-1;i>=0;i--){if(new Date(c[i].time*1000).getUTCDate()===ld&&hm(c[i])===r.time)return i}return -1}
 function sgSvg(cs,r,mk){if(r.group==="potential"&&cs.length&&r.tf==="1d"&&cs[cs.length-1].time!==r.sdate){const l=cs[cs.length-1],px=+r.px||l.close;cs=cs.concat([{time:r.sdate,open:l.close,high:Math.max(l.close,px),low:Math.min(l.close,px),close:px}])}
- const W=330,H=122,PR=50,PL=4,PT=r.side==="SELL"?44:8,PB=r.side==="BUY"?44:8,n=r.tf==="1d"?40:48,mi=(mk&&mk.length)?(()=>{const t=mk[mk.length-1].time;for(let i=cs.length-1;i>=0;i--)if(cs[i].time<=t)return i;return -1})():-1,s0=sgSigAt(cs,r),sf=s0>=0?s0:mi>=0?mi:(r.ago!=null&&r.ago>=0&&r.ago<cs.length?cs.length-1-r.ago:-1),st0=Math.max(0,Math.min(cs.length-n,sf>=0?sf-6:cs.length-n)),c=cs.slice(st0,st0+Math.max(n,sf>=0?Math.min(110,cs.length-st0):n));if(c.length<5)return "";
+ const W=330,H=122,PR=50,PL=4,PT=r.side==="SELL"?44:8,PB=r.side==="BUY"?44:8,n=r.tf==="1d"?40:48,mi=(mk&&mk.length)?(()=>{const t=mk[mk.length-1].time;for(let i=cs.length-1;i>=0;i--)if(cs[i].time<=t)return i;return -1})():-1,s0=sgSigAt(cs,r),sf=s0>=0?s0:r.ts?-1:mi>=0?mi:(r.ago!=null&&r.ago>=0&&r.ago<cs.length?cs.length-1-r.ago:-1),st0=Math.max(0,Math.min(cs.length-n,sf>=0?sf-6:cs.length-n)),c=cs.slice(st0,st0+Math.max(n,sf>=0?Math.min(110,cs.length-st0):n));if(c.length<5)return "";
  const lv=[[r.entry,"Entry","#94a3b8"],[r.sl,"SL","#f43f5e"],[(r.t||[])[0],"T1","#10b981"],[(r.t||[])[1],"T2","#10b981"]].filter(x=>x[0]!=null);
  let lo=Math.min(...c.map(x=>x.low),r.sl),hi=Math.max(...c.map(x=>x.high),(r.t||[])[0]||0,r.sl);if(!(hi>lo))return "";const pad=(hi-lo)*.06;lo-=pad;hi+=pad;
  const X=i=>PL+(i+.5)*((W-PL-PR)/c.length),Y=v=>PT+(hi-v)*((H-PT-PB)/(hi-lo)),bw=Math.max(2,(W-PL-PR)/c.length*.62);
