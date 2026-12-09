@@ -647,3 +647,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09n — Signals mini charts mark the right candle
 - Each 5 and 15 minute row now carries the time of its entry candle, and the short chart marks that candle. Before, a row whose time did not match a candle was drawn on the last signal on the chart, which could be a different candle. If the time is not on the chart, no arrow is drawn instead of a wrong one.
+
+## Build 2026-12-09o — Swing sells only from F&O
+- Signals → Swing Daily: sell signals are listed only for stocks that have futures, since only futures can be shorted. Stocks outside F&O are listed for buying only. Sell rows for such stocks saved earlier in the day are dropped when the server starts.

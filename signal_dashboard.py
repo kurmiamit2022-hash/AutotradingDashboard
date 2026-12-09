@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09n"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09o"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13998,6 +13998,8 @@ def sg_swing(today, now_hm):
         sym, side, sig = r["symbol"], r.get("side"), r.get("signal") or "–"
         if sig == "–" or side not in ("BUY", "SELL") or not r.get("entry") or not r.get("sl") or r.get("bars_ago") is None or r["bars_ago"] > SG_SWING_BARS - 1 or not r.get("signal_date"):
             continue
+        if side == "SELL" and r.get("cash"):
+            continue   # only futures can be shorted: a stock outside F&O is listed for buying only
         day = r["signal_date"]
         x = scores.get(sym)
         if not x:
@@ -14173,7 +14175,7 @@ def sg_build():
     if SG["day"] != today:
         SG["day"], SG["seen"], SG["saved"] = today, {}, {}
         try:
-            SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items() if v.get("cat") != "stock" or v.get("v") == 2}   # the day's trades survive a restart (stock rows saved by an older build are dropped)
+            SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items() if (v.get("cat") != "stock" or v.get("v") == 2) and not (v.get("cat") == "swing" and v.get("cash") and v.get("side") == "SELL")}   # the day's trades survive a restart (stock rows saved by an older build are dropped)
         except Exception:
             SG["keep"] = {}
     parts, errs = {}, []
