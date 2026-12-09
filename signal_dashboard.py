@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09l"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09m"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13971,6 +13971,8 @@ def sg_stock_options(today, now_hm):
         else:
             grp, why = "done", r.get("reason") or "closed earlier today"
         dl = sg_delta(sym, side, "5m", DELTA_NEED_OPT)
+        if grp == "live" and not dl["ok"]:
+            continue   # a trade is listed only while the delta agrees; if it was listed before it moves to Earlier today
         opt = sg_option(sym, side, cur, lv) if grp == "live" else {"right": "CE" if side == "BUY" else "PE"}
         mv = r.get("chg")
         out.append({"cat": "stock", "id": f"stock|{today}|{sym}|{r.get('time')}|{side}", "symbol": sym, "side": side, "right": opt["right"], "time": r.get("time") or "", "ago": 0,

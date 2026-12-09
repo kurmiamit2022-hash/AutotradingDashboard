@@ -641,3 +641,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09l — Signals, Stock options start from the admin's list for the day
 - When the shared Signals feed has nothing yet for today, the Stock options tab starts from the stock trades already on the admin's autopilot manual list for the same day, so earlier trades show under Earlier today.
+
+## Build 2026-12-09m — Signals, Stock options need the delta
+- Every stock option trade under Live now must also pass the delta rule (the same one the stock autopilot uses for its entries). A trade that was live and loses the delta moves to Earlier today.
