@@ -635,3 +635,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09j — Signals, Stock options use the stock autopilot's manual trade list
 - Signals → Stock options now shows exactly the stock autopilot's list of trades for trading by hand (same entries, stops, targets, sector and NIFTY checks, delta and market checks). Trades that are open now are under Live now; ones that stopped qualifying or were passed move to Earlier today with the reason.
+
+## Build 2026-12-09k — Old stock rows cleared
+- Stock option rows saved earlier in the day by an older build are no longer brought back when the server starts, so only the autopilot-list trades show.

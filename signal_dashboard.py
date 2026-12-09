@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09j"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09k"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13968,7 +13968,7 @@ def sg_stock_options(today, now_hm):
         mv = r.get("chg")
         out.append({"cat": "stock", "id": f"stock|{today}|{sym}|{r.get('time')}|{side}", "symbol": sym, "side": side, "right": opt["right"], "time": r.get("time") or "", "ago": 0,
                     "entry": px, "px": round(cur, 2), "sl": lv["sl"], "t": [lv["tp1"], lv["tp2"], lv["tp3"], lv["tp4"]], "chg": None if mv is None else round(float(mv), 2),
-                    "sector": r.get("sector") or sector_of(sym), "grade": r.get("grade"), "delta": dl, "option": opt, "group": grp, "reason": why, "tf": "5m"})
+                    "sector": r.get("sector") or sector_of(sym), "grade": r.get("grade"), "delta": dl, "option": opt, "group": grp, "reason": why, "tf": "5m", "v": 2})
     return out
 
 
@@ -14164,7 +14164,7 @@ def sg_build():
     if SG["day"] != today:
         SG["day"], SG["seen"], SG["saved"] = today, {}, {}
         try:
-            SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items()}   # the day's trades survive a restart
+            SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items() if v.get("cat") != "stock" or v.get("v") == 2}   # the day's trades survive a restart (stock rows saved by an older build are dropped)
         except Exception:
             SG["keep"] = {}
     parts, errs = {}, []
