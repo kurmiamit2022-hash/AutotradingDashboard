@@ -650,3 +650,14 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09o — Swing sells only from F&O
 - Signals → Swing Daily: sell signals are listed only for stocks that have futures, since only futures can be shorted. Stocks outside F&O are listed for buying only. Sell rows for such stocks saved earlier in the day are dropped when the server starts.
+
+## Build 2026-12-09p — Sign-up details and an All orders tab
+- Sign-up now asks for first name, surname, email, mobile number (10 digit Indian number, one account per number), username, password and an optional Referral ID. The email is verified with a code when the mail server is set up; if it is not, the address is saved and shown as "not verified".
+- Admin → Users now shows each person's name, email (with a tick when verified), mobile number, the Referral ID they used (and who it belongs to) and the join date. The details are stored in the database and are removed when the user is deleted.
+- Everyone's orders today moved from the Admin tab to a new admin-only tab, All orders.
+- People who already have accounts have no profile details; the Admin list shows a dash for them.
+
+## Build 2026-12-09q — The email address is the sign-in name
+- Sign-up no longer asks for a username: the email address is the username. Sign-in accepts the email address (any capital letters) or, for older accounts, the old username. The recovery-key page does the same.
+- The default app name is now AITradeRadar (set APP_NAME on the server to change it).
+- Email verification sends a 6 digit code and is switched on by setting the mail server on Render: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and SMTP_FROM. Until SMTP_HOST is set, sign-up still works and the address is shown as not verified.
