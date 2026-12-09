@@ -1459,6 +1459,8 @@ def token_report():
 
 
 _HTHROT = {"lock": threading.Lock(), "last": 0.0}
+_OCTHROT = {"lock": threading.Lock(), "last": 0.0}
+_BG = threading.local()   # set while the short charts in a list are being loaded: they wait their turn like background work
 _PRIO_N = [0]   # charts being fetched right now: the background scan slows down while one is
 _PRIO = threading.local()   # set while a person is waiting on a chart: that request is not queued behind a background scan
 
@@ -1475,14 +1477,18 @@ def dhan_post(path, body):
 
 def _dhan_post_once(path, body):
     """One Dhan data request, spaced to stay under the 5 a second limit that all threads share."""
-    if getattr(_PRIO, "on", False):
-        time.sleep(0.2)   # a chart someone is waiting for goes straight out
-    else:
-        with _HTHROT["lock"]:
-            wait = (0.8 if _PRIO_N[0] > 0 else 0.25) - (time.time() - _HTHROT["last"])
+    if path.rstrip("/").endswith("optionchain"):   # Dhan allows an option chain about once every 3 seconds
+        with _OCTHROT["lock"]:
+            wait = 3.5 - (time.time() - _OCTHROT["last"])
             if wait > 0:
                 time.sleep(wait)
-            _HTHROT["last"] = time.time()
+            _OCTHROT["last"] = time.time()
+    with _HTHROT["lock"]:   # one spacing for every thread: a chart someone waits for takes the short gap, background work the long one
+        gap = 0.22 if getattr(_PRIO, "on", False) else (0.8 if _PRIO_N[0] > 0 else 0.25)
+        wait = gap - (time.time() - _HTHROT["last"])
+        if wait > 0:
+            time.sleep(wait)
+        _HTHROT["last"] = time.time()
     c = feed_account().c
     for attempt in range(4):
         r = requests.post(DHAN_BASE + path, json=body, timeout=20,
@@ -2462,7 +2468,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09q"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09s"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -9220,6 +9226,32 @@ def signup_create(request, name, pw_hash, referrer_id, email=None, prof=None, re
     return resp
 
 
+@app.get("/api/admin/mail")
+def api_admin_mail(request: Request):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    return {"on": EMAIL_ON, "host": bool(SMTP_HOST), "verify_flag": os.getenv("EMAIL_VERIFY", "1") == "1", "port": os.getenv("SMTP_PORT", "587"), "user": bool(os.getenv("SMTP_USER")),
+            "pass": bool(os.getenv("SMTP_PASS")), "from": bool(os.getenv("SMTP_FROM"))}
+
+
+@app.post("/api/admin/mail/test")
+def api_admin_mail_test(request: Request, payload: dict = Body(...)):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    to = str(payload.get("to", "")).strip()
+    if not email_norm(to):
+        return {"error": "Enter a valid email address to send the test to."}
+    if not SMTP_HOST:
+        return {"error": "SMTP_HOST is not set on the server, so no mail can be sent."}
+    try:
+        send_mail(to, f"{APP_NAME} test email", f"This is a test email from {APP_NAME}. If you can read it, sign-up codes will reach people.")
+    except Exception as e:
+        return {"error": _scrub(f"The mail server refused it: {type(e).__name__}: {str(e)[:160]}")}
+    return {"ok": True}
+
+
 @app.post("/api/signup")
 def api_signup(request: Request, payload: dict = Body(...)):
     if not ALLOW_SIGNUP:
@@ -10271,21 +10303,26 @@ FRAME_TTL = {"5m": 40, "15m": 60, "1d": 600, "1w": 900}
 def chart_frame(symbol, tf, fut):
     k = (symbol, tf, fut)
     hit = FRAME_CACHE.get(k)
-    if hit and time.time() - hit[0] < FRAME_TTL.get(tf, 60):
+    bg = getattr(_BG, "on", False)
+    if hit and time.time() - hit[0] < FRAME_TTL.get(tf, 60) * (4 if bg else 1):
         return hit[1].copy()
     t0 = time.time()
     if fut:
-        _PRIO.on = True; _PRIO_N[0] += 1
+        if not bg:   # a list's short charts wait their turn; a chart someone opened goes first
+            _PRIO.on = True; _PRIO_N[0] += 1
         try:
             df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
         finally:
-            _PRIO.on = False; _PRIO_N[0] -= 1
+            if not bg:
+                _PRIO.on = False; _PRIO_N[0] -= 1
     elif use_dhan():
-        _PRIO.on = True; _PRIO_N[0] += 1
+        if not bg:
+            _PRIO.on = True; _PRIO_N[0] += 1
         try:
             got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
         finally:
-            _PRIO.on = False; _PRIO_N[0] -= 1
+            if not bg:
+                _PRIO.on = False; _PRIO_N[0] -= 1
         df = got.get(symbol)
         if df is None and errs:
             raise DhanDataError(errs[0])
@@ -10674,7 +10711,7 @@ def api_ltp(symbol: str):
 
 
 @app.get("/api/chart")
-def api_chart(symbol: str, tf: str = DEFAULT_INTERVAL, at: int = 0, inst: str = "stock"):
+def api_chart(symbol: str, tf: str = DEFAULT_INTERVAL, at: int = 0, inst: str = "stock", bg: int = 0):
     symbol = symbol.upper().strip()
     if tf not in INTERVALS:
         tf = DEFAULT_INTERVAL
@@ -10683,14 +10720,17 @@ def api_chart(symbol: str, tf: str = DEFAULT_INTERVAL, at: int = 0, inst: str = 
     fut = inst == "fut" and symbol not in COMMODITIES
     key = (symbol, tf, at, fut)
     hit = CHART_CACHE.get(key)
-    if hit and time.time() - hit[0] < 30:
+    if hit and time.time() - hit[0] < (120 if bg else 30):
         return JSONResponse(dict(hit[1], delta_why=delta_why(symbol, tf)))
+    _BG.on = bool(bg)
     try:
         d = chart_data(symbol, tf, at, fut)
     except DhanDataError as e:
         return JSONResponse({"error": str(e)})
     except Exception as e:
         return JSONResponse({"error": f"Could not load candles ({type(e).__name__})."})
+    finally:
+        _BG.on = False
     if not d:
         return JSONResponse({"error": "Not enough candle data for this symbol and timeframe."})
     if len(CHART_CACHE) > 200:
@@ -15837,7 +15877,7 @@ AUTH_CSS = """
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif;padding:16px}
 form,.box{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px;width:min(380px,100%)}
 h1{margin:0 0 4px;font-size:24px}p{margin:0 0 16px;color:var(--mute);font-size:14px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.two label{min-width:0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.two label{min-width:0}.hint{margin:-4px 0 12px;font-size:12px}
 label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute);margin-bottom:12px}
 input{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
 button{width:100%;font:inherit;font-weight:500;background:var(--ink);color:var(--bg);border:0;border-radius:8px;padding:10px;cursor:pointer}
@@ -15939,7 +15979,7 @@ def auth_page(kind):
         if not ALLOW_SIGNUP:
             body = '<div class="box"><h1>Sign-up is closed</h1><p>Ask the admin to create an account for you.</p><a href="/login">Back to sign in</a></div>'
         else:
-            body = body.replace("<!--EMAIL-->", '<label id="otl" hidden>6 digit code from the email<input id="ot" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>' if EMAIL_ON else "")
+            body = body.replace("<!--EMAIL-->", '<p class="hint">After you press Create account we email you a 6 digit code. Enter it to finish.</p><label id="otl" hidden>6 digit code from the email<input id="ot" inputmode="numeric" autocomplete="one-time-code" maxlength="8"></label>' if EMAIL_ON else "")
             body = body.replace("<!--CODE-->", '<label>Invite code<input id="c" autocomplete="off" required></label>' if SIGNUP_CODE else "")
     if kind == "forgot":
         body = body.replace("<!--EMAILRESET-->", """<form id="fe" style="margin-top:14px"><h1 style="font-size:18px">Or reset by email</h1><p>We send a 6 digit code to the email you signed up with.</p>
@@ -15965,7 +16005,7 @@ PAGE = r"""<!doctype html>
 body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,sans-serif}
 form{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:26px;width:min(360px,92vw)}
 h1{margin:0 0 4px;font-size:24px}p{margin:0 0 16px;color:var(--mute);font-size:14px}
-.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.two label{min-width:0}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}.two label{min-width:0}.hint{margin:-4px 0 12px;font-size:12px}
 label{display:flex;flex-direction:column;gap:4px;font-size:13px;color:var(--mute);margin-bottom:12px}
 input{font:inherit;color:var(--ink);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
 button{width:100%;font:inherit;font-weight:500;background:var(--ink);color:var(--bg);border:0;border-radius:8px;padding:10px;cursor:pointer}
@@ -16925,6 +16965,10 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
   <div class="sub">Where candles and live prices come from. With Dhan, prices stream over Dhan's WebSocket and the candles come from Dhan's historical data, so there is a single source. Yahoo is slower and can lag, so it is only a fallback.</div>
   <div class="botrow"><button class="btn go" id="srcDhan">Use Dhan</button><button class="btn" id="srcYahoo">Use Yahoo</button></div>
   <div class="sub" id="srcNote"></div></div>
+ <div class="card"><h3>Email check at sign-up</h3>
+  <div class="sub" id="mailNote">Checking…</div>
+  <div class="botrow" style="gap:8px;align-items:center"><input id="mailTo" type="email" placeholder="Send a test email to" aria-label="Test email address" style="max-width:260px"><button class="btn go" id="mailGo">Send test email</button></div>
+  <div class="sub" id="mailMsg"></div></div>
  <div class="card"><h3>Order IP</h3>
   <div class="sub">Dhan accepts order calls only from the addresses saved in its Static IP Setting. With ORDER_PROXY (or QUOTAGUARDSTATIC_URL) set, orders go out through the proxy; everything else goes out directly.</div>
   <div class="botrow"><button class="btn go" id="oipGo">Check order IP</button></div>
@@ -17610,12 +17654,13 @@ function sgSvg(cs,r,mk){if(r.group==="potential"&&cs.length&&r.tf==="1d"&&cs[cs.
  if(si>=0){const k=c[si],up=r.side==="BUY",x=X(si),col=up?"#0a7d5a":"#c0392b",ay=up?Y(k.low)+3:Y(k.high)-3,d=up?1:-1;g+=`<rect x="${x-bw/2-1.5}" y="${Math.min(Y(k.open),Y(k.close))-1.5}" width="${bw+3}" height="${Math.max(1.5,Math.abs(Y(k.open)-Y(k.close)))+3}" fill="none" stroke="#facc15" stroke-width="1.6" rx="1"/><path d="M${x} ${ay} l-13 ${d*17} h8 v${d*13} h10 v${-d*13} h8 z" fill="${col}" stroke="#fff" stroke-width="1"/><text x="${Math.max(16,Math.min(x,W-PR-16))}" y="${ay+d*(up?44:40)}" text-anchor="middle" font-size="13" font-weight="900" fill="${col}" stroke="var(--panel)" stroke-width="3" paint-order="stroke">${up?"BUY":"SELL"}</text>`}
  const last=c[c.length-1].close;g+=`<line x1="${PL}" x2="${W-PR}" y1="${Y(last)}" y2="${Y(last)}" stroke="#6366f1" stroke-width="1" opacity=".8"/><text x="${W-PR+3}" y="${Y(last)+3}" font-size="9" fill="#818cf8" font-weight="700">${sgN(last)}</text>`;
  return `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(r.symbol)} chart with entry, stop and targets">${g}</svg>`}
+let sgBusy=0;const sgWait=[];function sgGate(f){return new Promise((ok,no)=>{const go=()=>{sgBusy++;Promise.resolve().then(f).then(ok,no).finally(()=>{sgBusy--;const n=sgWait.shift();if(n)n()})};sgBusy<3?go():sgWait.push(go)})}
 function sgFillCharts(){document.querySelectorAll("#sgBody .sgc-ch").forEach(el=>{const k=el.dataset.k,r=sgRows[el.dataset.cid];if(!r)return;const parts=k.split("|"),h=sgCh[k];
   const draw=cs=>{const v=sgSvg(cs,r,(sgCh[k]||{}).m);el.innerHTML=v||`<div class="ld">No chart data</div>`};
   if(h&&h.c&&Date.now()-h.t<60000){draw(h.c);return}
   if(h&&h.c)draw(h.c);
   if(h&&h.p)return h.p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c)});
-  const p=api("/api/chart?symbol="+encodeURIComponent(parts[0])+"&tf="+parts[1]).then(x=>x.json()).then(d=>{sgCh[k]={t:Date.now(),c:d.candles||[],m:d.markers||[]};}).catch(()=>{sgCh[k]={t:Date.now()-50000,c:null}});
+  const p=sgGate(()=>api("/api/chart?bg=1&symbol="+encodeURIComponent(parts[0])+"&tf="+parts[1])).then(x=>x.json()).then(d=>{sgCh[k]={t:Date.now(),c:d.candles||[],m:d.markers||[]};}).catch(()=>{sgCh[k]={t:Date.now()-50000,c:null}});
   sgCh[k]={...(h||{}),p};p.then(()=>{const x=sgCh[k];if(x&&x.c)draw(x.c);else el.innerHTML=`<div class="ld">Chart not available</div>`})})}
 function sgPaint(d){sgData=d;SGC.forEach(c=>(d[c]||[]).forEach(r=>{sgRows[r.id]=r}));const cats=SGC,ids={stock:"S",future:"F",nifty:"N",swing:"W"};
  cats.forEach(c=>{const L=r=>r.group==="live"||r.group==="potential",n=(d[c]||[]).filter(L).length,hot=(d[c]||[]).some(r=>L(r)&&r.new&&!sgAck.has(r.id));$("sgN"+ids[c]).textContent=n;$("sgPill"+ids[c]).classList.toggle("hot",hot);$("sgPill"+ids[c]).setAttribute("aria-selected",String(c===sgTab))});
@@ -18574,6 +18619,9 @@ async function loadOverview(){const d=await (await api("/api/admin/overview")).j
  const t=$("admOrd");if(!d.orders.length){t.innerHTML=`<tbody><tr><td class="empty" style="text-align:left">No orders have been placed today.</td></tr></tbody>`;return}
  t.innerHTML=`<thead><tr><th>Time</th><th>User</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>Broker</th></tr></thead><tbody>`+d.orders.map(o=>`<tr><td>${esc(o.time)}</td><td>${esc(o.username)}</td><td>${esc(o.label)}${o.is_exit?" (stop-loss)":""}</td><td>${esc(o.side)}</td><td>${o.qty}</td><td>${o.order_type==="LIMIT"?f2(o.price):o.avg_price?f2(o.avg_price):"Market"}</td><td>${esc(o.status)}</td><td>${esc(o.broker||"paper")}</td></tr>`).join("")+"</tbody>"}
 async function loadSession(){try{const d=await (await api("/api/admin/session")).json();if(d.error)return;$("ssNote").textContent=(d.override?`Special session open today ${d.override.start} to ${d.override.end}. `:"")+(d.env.length?`From settings: ${d.env.join(", ")}. `:"")+(d.open_now?"The market counts as open right now.":"The market counts as closed right now.")}catch(e){}}
+async function loadMail(){try{const d=await (await api("/api/admin/mail")).json();if(d.error){$("mailNote").textContent=d.error;return}
+ $("mailNote").innerHTML=d.on?`<b style="color:var(--buy)">On.</b> New people must enter a 6 digit code sent to their email before the account is made. Mail server port ${esc(d.port)}${d.user?"":", no SMTP_USER set"}${d.pass?"":", no SMTP_PASS set"}.`:`<b style="color:var(--sell)">Off.</b> ${!d.host?"SMTP_HOST is not set on the server, so sign-up cannot send a code. Add the SMTP settings in Render, save, and wait for the restart.":!d.verify_flag?"EMAIL_VERIFY is set to 0.":"Sign-up cannot send a code."} Until then, new addresses are saved as not verified.`}catch(e){}}
+document.addEventListener("click",async e=>{if(e.target&&e.target.id==="mailGo"){const b=e.target;b.disabled=true;$("mailMsg").textContent="Sending…";const d=await post("/api/admin/mail/test",{to:$("mailTo").value});$("mailMsg").textContent=d.error||"Sent. Check the inbox and the spam folder.";b.disabled=false}});
 async function loadSource(){try{const d=await (await api("/api/admin/source")).json();if(d.error){$("srcNote").textContent=d.error;return}
  const sm={connected:"connected",idle:"waiting for the market",closed:"reconnecting",error:"error",off:"off"};
  $("srcNote").innerHTML=`Now using <b>${d.source==="dhan"?"Dhan":"Yahoo"}</b>`+(d.dhan_available?(`. Live stream: ${sm[d.stream]||esc(d.stream)}`+(d.subscribed?`, ${d.subscribed} instruments`:"")+(d.age!=null&&d.healthy?`, last price ${d.age}s ago`:"")+(d.stream_error?`. <span style="color:var(--sell)">${esc(d.stream_error)}</span>`:"")+(d.hist_error?`. <span style="color:var(--sell)">Dhan history: ${esc(d.hist_error)}</span>`:"")+(d.clock?`. Candle clock: ${esc(d.clock)}`:"")+(d.fallback?". Yahoo fills any gap.":"")+tokTxt(d.token)):". Dhan is not set up on this server.")}catch(e){}}
@@ -18677,7 +18725,7 @@ async function memCheck(){const n=$("memNote");n.textContent="Checking…";try{c
  memPlot(d);n.innerHTML=`Memory <b>${d.rss} MB</b>`+(d.limit?` of ${d.limit} MB (<b>${d.pct}%</b>)`:" (the limit is not visible here)")+`, peak ${d.peak} MB. Threads ${d.threads}. Caches dropped ${d.purges} times`+(d.last_purge?` (last at ${d.last_purge})`:"")+`.<br>`+Object.entries(d.caches).map(([k,v])=>`${esc(k)} <b>${v}</b>`).join(" · ")}catch(e){n.textContent="Could not read it."}}
 async function srcSet(w){const d=await post("/api/admin/source",{source:w});if(d.error)$("srcNote").textContent=d.error;else loadSource()}
 async function ssSet(b){const d=await post("/api/admin/session",b);if(d.error)$("ssNote").textContent=d.error;else loadSession()}
-async function loadUsers(){admCopyLoad();loadSession();loadSource();loadOverview();const d=await (await api("/api/admin/users")).json();if(d.error){$("admNote").textContent=d.error;return}users=d.users;renderUsers()}
+async function loadUsers(){admCopyLoad();loadSession();loadSource();loadMail();loadOverview();const d=await (await api("/api/admin/users")).json();if(d.error){$("admNote").textContent=d.error;return}users=d.users;renderUsers()}
 function renderUsers(){const bn=(me&&me.broker_names)||{};
  $("usrTable").innerHTML=`<thead><tr><th>User</th><th>Name</th><th>Email</th><th>Mobile</th><th>Referral</th><th>Joined</th><th>Role</th><th>Active</th><th>Live trading</th><th>Brokers</th><th>Order PIN</th><th></th></tr></thead><tbody>`+users.map(u=>`<tr><td><b>${esc(u.username)}</b></td><td>${u.profile?esc(u.profile.name):'<span class="sub">–</span>'}</td><td>${u.email?esc(u.email)+(u.profile&&!u.profile.email_ok?' <span class="sub" title="No verification was possible">(not verified)</span>':' <span title="Verified">✓</span>'):'<span class="sub">–</span>'}</td><td>${u.profile&&u.profile.mobile?esc(u.profile.mobile):'<span class="sub">–</span>'}</td><td>${u.profile&&u.profile.ref_code?esc(u.profile.ref_code)+(u.profile.referrer?' <span class="sub">('+esc(u.profile.referrer)+')</span>':''):'<span class="sub">–</span>'}</td><td>${esc((u.created||"").slice(0,10))}</td><td>${u.role}</td><td><input type="checkbox" data-act="active" data-id="${u.id}" ${u.active?"checked":""} aria-label="Active"></td><td><input type="checkbox" data-act="live" data-id="${u.id}" ${u.live_allowed?"checked":""} aria-label="Live trading"></td><td>${u.brokers.map(b=>esc(bn[b]||b)).join(", ")||"–"}</td><td>${u.pin_set?"Set":"Not set"}</td><td><button class="mini" data-act="limits" data-id="${u.id}">Limits</button> <button class="mini" data-act="role" data-id="${u.id}">Make ${u.role==="admin"?"user":"admin"}</button> <button class="mini" data-act="reset" data-id="${u.id}">Reset password</button> <button class="mini" data-act="del" data-id="${u.id}">Delete</button></td></tr>`).join("")+"</tbody>"}
 $("usrTable").onchange=async e=>{const c=e.target.closest("input[data-act]");if(!c)return;

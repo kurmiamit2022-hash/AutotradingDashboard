@@ -661,3 +661,12 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Sign-up no longer asks for a username: the email address is the username. Sign-in accepts the email address (any capital letters) or, for older accounts, the old username. The recovery-key page does the same.
 - The default app name is now AITradeRadar (set APP_NAME on the server to change it).
 - Email verification sends a 6 digit code and is switched on by setting the mail server on Render: SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS and SMTP_FROM. Until SMTP_HOST is set, sign-up still works and the address is shown as not verified.
+
+## Build 2026-12-09r — Fewer Dhan rate-limit errors (DH-904)
+- Every thread now shares one spacing for Dhan data requests, including charts someone opens. Before, charts opened together each waited on their own and could go out in a burst.
+- Option chain requests are spaced about 3.5 seconds apart, as Dhan allows one about every 3 seconds.
+- The short charts in the Signals lists load three at a time as background work, are kept for longer, and no longer jump the queue ahead of the scan.
+
+## Build 2026-12-09s — Email check status and test email
+- Admin → Email check at sign-up: shows whether sending the 6 digit code is on, and if not, which setting is missing (SMTP_HOST or EMAIL_VERIFY). A "Send test email" button sends a message to an address you type and shows the mail server's error if it refuses.
+- The sign-up page, when the check is on, says that a 6 digit code will be emailed after Create account. The code box itself appears after that button is pressed.
