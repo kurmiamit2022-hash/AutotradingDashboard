@@ -602,3 +602,7 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-08u — Chart up/down through the signals, Dhan feed token renewal
 - Open full chart from Signals now has the ↑ ↓ buttons (and arrow keys) to step through the signals of the tab you are on (for Swing Daily, the Buy or Sell list you are looking at).
 - The data feed's Dhan token renews by itself by default (DHAN_AUTO_RENEW is on unless set to 0). For the daily sign-in it uses DHAN_PIN and DHAN_TOTP_SECRET from Render, or, when those are not set, the Dhan PIN and TOTP secret an admin saved under Account. Without either, it can only extend a token that is still valid, so once a token has expired it needs a new one pasted or the PIN and TOTP saved.
+
+## Build 2026-12-09a — Live-market flicker
+- The short charts beside symbols were being added a moment after each live table redraw, so on every tick the sparklines vanished, the columns jumped sideways and they came back. They are now added in the same frame as the redraw, so nothing moves.
+- The new-trade pop-up now appears at the bottom of the screen instead of over the tab bar.

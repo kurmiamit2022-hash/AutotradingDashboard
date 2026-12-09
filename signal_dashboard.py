@@ -2457,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-08u"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09a"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -16267,7 +16267,7 @@ button{transition:background .15s,color .15s,border-color .15s,transform .12s,bo
 .chk{cursor:pointer}
 /* banners, toast, notes */
 .banner{border-radius:12px;padding:10px 14px;box-shadow:inset 0 0 0 1px var(--hair)}
-#toast{border-radius:14px;box-shadow:0 14px 40px rgba(0,0,0,.45);backdrop-filter:blur(10px)}
+#toast{border-radius:14px;box-shadow:0 14px 40px rgba(0,0,0,.45);backdrop-filter:blur(10px);top:auto;bottom:18px;transform:translate(-50%,170%)}#toast.show{transform:translate(-50%,0)}
 .note{line-height:1.55}
 .empty{border:1px dashed var(--hair);border-radius:var(--r);background:rgba(148,163,184,.04)}
 /* views fade in */
@@ -17325,17 +17325,17 @@ function sgCard(r){const buy=r.side==="BUY",nw=r.new&&!sgAck.has(r.id),dim=r.gro
 
 /* short charts beside symbols in lists */
 let spkMap={},spkTf="",spkT=0,spkBusy=false;
-function spkSvg(v){if(!v||v.length<3)return "";const w=64,h=22,lo=Math.min(...v),hi=Math.max(...v),r=hi-lo||1,up=v[v.length-1]>=v[0],c=up?"var(--buy)":"var(--sell)",
+function spkSvg(v,sym){if(!v||v.length<3)return "";const w=64,h=22,lo=Math.min(...v),hi=Math.max(...v),r=hi-lo||1,up=v[v.length-1]>=v[0],c=up?"var(--buy)":"var(--sell)",
  pts=v.map((x,i)=>[(i/(v.length-1))*w,2+(1-(x-lo)/r)*(h-4)]),ln=pts.map(p=>p[0].toFixed(1)+","+p[1].toFixed(1)).join(" ");
- return `<svg class="spk" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><polygon points="0,${h} ${ln} ${w},${h}" fill="${c}" opacity=".16"/><polyline points="${ln}" fill="none" stroke="${c}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${pts[pts.length-1][0].toFixed(1)}" cy="${pts[pts.length-1][1].toFixed(1)}" r="2" fill="${c}"/></svg>`}
+ return `<svg class="spk" data-k="${spkTf+sym+spkT}" viewBox="0 0 ${w} ${h}" width="${w}" height="${h}" aria-hidden="true"><polygon points="0,${h} ${ln} ${w},${h}" fill="${c}" opacity=".16"/><polyline points="${ln}" fill="none" stroke="${c}" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round"/><circle cx="${pts[pts.length-1][0].toFixed(1)}" cy="${pts[pts.length-1][1].toFixed(1)}" r="2" fill="${c}"/></svg>`}
 function spkDecorate(){if(!Object.keys(spkMap).length)return;
  document.querySelectorAll("main section[id^=view-]:not([hidden]):not(#view-autopilot):not(#view-signals) :is(td>b,.nt,.fl-mvr>span>b,.fl-card b.sy)").forEach(el=>{
   if(el.closest(".botbox,#view-autopilot"))return;const sym=el.textContent.trim();if(!spkMap[sym])return;
-  const nx=el.nextElementSibling;if(nx&&nx.classList.contains("spk"))return;if(el.parentElement.querySelector(":scope>.spk"))return;
-  el.insertAdjacentHTML("afterend",spkSvg(spkMap[sym]))})}
+  const nx=el.nextElementSibling;if(nx&&nx.classList.contains("spk")){if(nx.dataset.k!==spkTf+sym+spkT){nx.outerHTML=spkSvg(spkMap[sym],sym)}return}if(el.parentElement.querySelector(":scope>.spk"))return;
+  el.insertAdjacentHTML("afterend",spkSvg(spkMap[sym],sym))})}
 async function spkLoad(){if(spkBusy||document.hidden)return;const t=(typeof tf!=="undefined"&&tf)||"15m";if(t===spkTf&&Date.now()-spkT<60000)return;spkBusy=true;
- try{const r=await api("/api/spark?tf="+encodeURIComponent(t));const d=await r.json();if(r.ok&&d.s){spkMap=d.s;spkTf=t;spkT=Date.now();document.querySelectorAll(".spk").forEach(x=>x.remove());spkDecorate()}}catch(e){}spkBusy=false}
-{let h=null;const go=()=>{clearTimeout(h);h=setTimeout(()=>{spkDecorate();spkLoad()},220)};try{new MutationObserver(go).observe(document.querySelector("main")||document.body,{childList:true,subtree:true})}catch(e){}setInterval(spkLoad,30000);setTimeout(spkLoad,1500)}
+ try{const r=await api("/api/spark?tf="+encodeURIComponent(t));const d=await r.json();if(r.ok&&d.s){spkMap=d.s;spkTf=t;spkT=Date.now();spkDecorate()}}catch(e){}spkBusy=false}
+{let busy=false;const go=()=>{if(busy)return;busy=true;try{spkDecorate()}finally{busy=false}};try{new MutationObserver(go).observe(document.querySelector("main")||document.body,{childList:true,subtree:true})}catch(e){}setInterval(spkLoad,30000);setTimeout(spkLoad,1500)}
 let sgSide="BUY";try{const v=localStorage.getItem("sgSide");if(v==="BUY"||v==="SELL")sgSide=v}catch(e){}
 function sgRowsT(title,list,why,tag){return `<div class="sg-done"><div class="sg-sub" style="margin-top:12px">${title} · ${list.length}</div><div class="wrap"><table><thead><tr><th>${tag}</th><th>Symbol</th><th>Chart</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>${why}</th><th></th></tr></thead><tbody>${list.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b>${r.cash?" <small>Cash</small>":""}</td><td class="chc"><div class="sgc-ch sgr-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">…</div></div></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(/no longer meets|moved away/.test(r.reason||"")?"Closed earlier today":(r.reason||""))}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Chart</button> <button class="sgc-btn sgc-desk" style="margin:0" type="button" data-sgdesk="${esc(r.id)}">Trade Desk ↗</button></td></tr>`).join("")}</tbody></table></div></div>`}
 function sgSection(cat,all,rule){let rows=all,side="";
