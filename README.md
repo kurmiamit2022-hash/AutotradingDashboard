@@ -614,3 +614,8 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-09c — Stop-loss check
 - New Admin card "Stop-loss check" (and `/api/slaudit`, CSV with `csv=1`): goes through every closed autopilot trade (stock options, Nifty, Sensex, futures, commodity) from the order log and lists anything that does not match the stop it was given: no stop, stop on the wrong side or very wide, sold before the stop was reached, sold well past it, a loss larger than the planned stop distance, an option sold well below its safety stop, an exit never confirmed.
 - From this build the options and Nifty autopilots also keep the underlying price and the stop in force at the moment they sell, so the check is exact for new trades. Older trades are checked on what was kept and say so.
+
+## Build 2026-12-09d — Paper order numbers and stop-loss check fixes
+- Paper order numbers are now never reused. They used to be counted from the orders held in memory, so after a restart the numbers could repeat and a stop-loss could pick up another order's price (futures exits at prices like 1.19).
+- A futures stop-loss exit more than 30% away from the entry is replaced by the stop level.
+- Stop-loss check: orders that were never filled are no longer listed; an exit price far from the entry is reported as a record error.

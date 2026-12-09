@@ -2457,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3573,9 +3573,18 @@ def new_record(o, oid, status, variety="NORMAL", is_exit=False, note=""):
     return rec
 
 
+_PAPER_SEQ = [0]
+
+
 def paper_id():
+    """A paper order number that is never used twice, also after a restart or when only part of the log is loaded."""
     with ORDER_LOCK:
-        return f"PAPER-{sum(1 for o in ORDERS if str(o['id']).startswith('PAPER-')) + 1:04d}"
+        have = {str(o["id"]) for o in ORDERS}
+        while True:
+            _PAPER_SEQ[0] += 1
+            nid = f"PAPER-{int(time.time() * 1000) % 10**9:09d}-{_PAPER_SEQ[0]:03d}"
+            if nid not in have:
+                return nid
 
 
 def public(o):
@@ -5932,7 +5941,11 @@ def fut_manage(u, pos, cfg):
                 rec["status"], rec["avg_price"] = "complete", rec["sl"]
                 append_log(rec)
         if rec["status"] == "complete":
-            return fut_done(u, pos, rec.get("avg_price") or rec["sl"], "stop-loss hit")
+            xp = rec.get("avg_price") or rec["sl"]
+            fl = pos.get("avg_price")
+            if fl and xp and abs(xp / fl - 1) > 0.3:   # not a price this contract traded at: fall back to the stop level
+                xp = rec.get("sl") if rec.get("sl") and abs(rec["sl"] / fl - 1) <= 0.3 else pos.get("sl")
+            return fut_done(u, pos, xp, "stop-loss hit")
     intra = (pos.get("fbot_kind") or "swing") == "intraday"
     if ist_now().time() >= OPTBOT_SQUAREOFF or pos.get("date") != ist_now().strftime("%Y-%m-%d"):
         return fut_exit(u, pos, "end of day")   # every autopilot position, swing futures included, is closed at the square-off time and never carried into the next day
@@ -12946,7 +12959,7 @@ def audit_trade(o):
         stop = o.get("bot_exit_stop") or o.get("bot_sl")
         up = o.get("bot_dir") == "BUY"
         under_exit = exit_
-    if not closed:
+    if not closed or "not filled" in (reason or "").lower() or not entry and (o.get("fbot") or o.get("cbot")) and not exit_:
         return None
     note = ""
     d = 1 if up else -1
@@ -12995,6 +13008,10 @@ def audit_trade(o):
                     flags.append("left on the stop although it was in profit and no trail step was recorded")
         else:
             flags.append("no exit price was recorded")
+        if entry and exit_ and abs(exit_ / entry - 1) > 0.3:
+            flags = [f for f in flags if "planned stop distance" not in f and "no trail step" not in f]
+            flags.insert(0, f"the exit price {exit_} is {abs(exit_ / entry - 1) * 100:.0f}% away from the entry, so it is not a real price for this contract (record error)")
+            result = None
     return {"date": o.get("date"), "time": o.get("time"), "user": o.get("user"), "kind": kind, "label": o.get("label"), "mode": o.get("mode"), "side": "BUY" if up else "SELL",
             "entry": entry, "stop": stop, "exit": exit_, "reason": reason, "result": result, "flags": flags, "note": note}
 
