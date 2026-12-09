@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09k"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09l"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13851,6 +13851,13 @@ def manual_signals(u, kind, old=False):
     store = MANUAL_DAY.get(dk)
     if not store or store["day"] != today:
         store = MANUAL_DAY[dk] = {"day": today, "rows": manual_load(u["id"], kind, today), "saved": {}}
+        if u["id"] == 0 and not store["rows"]:   # the shared Signals feed starts from what the admin's own list already holds for today
+            try:
+                adm = q("SELECT id FROM users WHERE role='admin' ORDER BY id LIMIT 1")
+                if adm:
+                    store["rows"] = {k_: dict(v_, taken=False, pos=False) for k_, v_ in manual_load(adm[0]["id"], kind, today).items() if v_.get("type") in ("momentum",) + MS_TYPES}
+            except Exception as e:
+                print("signals seed:", e, flush=True)
     rows, now = store["rows"], time.time()
     seen = set()
     for c in cands:

@@ -638,3 +638,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09k — Old stock rows cleared
 - Stock option rows saved earlier in the day by an older build are no longer brought back when the server starts, so only the autopilot-list trades show.
+
+## Build 2026-12-09l — Signals, Stock options start from the admin's list for the day
+- When the shared Signals feed has nothing yet for today, the Stock options tab starts from the stock trades already on the admin's autopilot manual list for the same day, so earlier trades show under Earlier today.
