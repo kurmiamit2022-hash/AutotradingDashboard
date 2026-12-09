@@ -622,3 +622,7 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09e — Portfolio and profit figures ignore impossible exit prices
 - A futures or commodity exit price more than 30% away from its entry is replaced by the stop level in Portfolio, the autopilot profit/loss and the closed-trade lists. This corrects records already saved with a wrong price.
+
+## Build 2026-12-09g — Probable swing status line
+- Signals, Swing: from 13:00 to 15:30 the tab shows a line with how the probable-signal check went: stocks checked, how many had live data, how many would form a signal today, how many of those were below the delta need, and how many are shown. It also says when the daily history is still loading or could not be read.
+- The daily history load is retried every two minutes (was ten) until it succeeds.

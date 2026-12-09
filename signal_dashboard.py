@@ -2457,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09e"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09g"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -14031,7 +14031,7 @@ def sg_swing(today, now_hm):
 
 SG_POT_FROM = os.getenv("SG_POT_FROM", "14:00")   # potential daily signals are worked out from this time until the close
 SG_DAILY = {"day": "", "df": {}, "busy": False}   # daily history of the F&O stocks, read once a day
-SG_POT = {"t": 0.0, "rows": []}
+SG_POT = {"t": 0.0, "rows": [], "info": ""}
 
 
 def sg_daily_load():
@@ -14049,6 +14049,7 @@ def sg_daily_load():
                 got.update(fr or {})
             except Exception as e:
                 print("signals daily history:", e, flush=True)
+        SG_DAILY["loaded"] = len(got)
         if got:
             SG_DAILY.update(day=day, df=got)
     finally:
@@ -14060,17 +14061,21 @@ def sg_potential(today, now_hm):
     They are the ones a person can still act on before the close. Same delta rule as Swing Daily."""
     out = []
     if SG_DAILY["day"] != today:
+        SG_POT["info"] = "Probable swing: the daily history is still loading" if SG_DAILY.get("busy") else f"Probable swing: the daily history could not be read yet (got {SG_DAILY.get('loaded', 0)} stocks), retrying"
         return out
+    st = dict(n=0, ready=0, sig=0, dl=0)
     scores = delta_scores().get("scores") or {}
     with LOCK:
         intra = {r["symbol"]: r for r in STATES["15m"]["rows"]}
     now = ist_now()
     for sym, hist in SG_DAILY["df"].items():
+        st["n"] += 1
         r15 = intra.get(sym)
         px = fresh_ltp(sym)
         x = scores.get(sym)
         if not r15 or not px or not x or r15.get("d_open") is None or r15.get("d_hi") is None or r15.get("d_lo") is None:
             continue
+        st["ready"] += 1
         o, h, l = float(r15["d_open"]), max(float(r15["d_hi"]), px), min(float(r15["d_lo"]), px)
         d = hist[[t.date() < now.date() for t in hist.index]]
         if len(d) < MIN_BARS:
@@ -14095,13 +14100,16 @@ def sg_potential(today, now_hm):
             continue
         side = r["side"]
         score = round(float(x[1]))
+        st["sig"] += 1
         if not (score >= SG_SWING_DELTA if side == "BUY" else score <= -SG_SWING_DELTA):
+            st["dl"] += 1
             continue
         mv = None if not r15.get("prev_close") else round((px / r15["prev_close"] - 1) * 100, 2)
         out.append({"cat": "swing", "id": f"swing|{today}|{sym}|{side}|pot", "symbol": sym, "side": side, "right": "LONG" if side == "BUY" else "SHORT", "time": "today", "ago": 0,
                     "entry": r["entry"], "px": round(px, 2), "sl": r["sl"], "t": [r["tp1"], r["tp2"], r["tp3"], r["tp4"]], "chg": mv, "sector": r.get("sector") or sector_of(sym), "grade": None,
                     "delta": {"ok": True, "score": score, "need": SG_SWING_DELTA, "text": f"today's delta {score:+d}"}, "option": {"lot": bt_lot_for(sym)}, "group": "potential",
                     "reason": "forms only if today closes near this price", "tf": "1d", "sdate": today, "cash": False})
+    SG_POT["info"] = f"Probable swing at {now:%H:%M}: {st['n']} stocks checked, {st['ready']} with live data, {st['sig']} would form a signal today, {st['dl']} of those below the delta need, {len(out)} shown"
     return out
 
 
@@ -14204,8 +14212,8 @@ def sg_loop():
     while True:
         try:
             n_ = ist_now()
-            if n_.weekday() < 5 and SG_DAILY["day"] != n_.strftime("%Y-%m-%d") and dtime(13, 0) <= n_.time() < dtime(15, 30) and not SG_DAILY["busy"] and time.time() - SG_DAILY.get("tried", 0) > 600:
-                SG_DAILY["tried"] = time.time()   # one try every ten minutes at most
+            if n_.weekday() < 5 and SG_DAILY["day"] != n_.strftime("%Y-%m-%d") and dtime(13, 0) <= n_.time() < dtime(15, 30) and not SG_DAILY["busy"] and time.time() - SG_DAILY.get("tried", 0) > 120:
+                SG_DAILY["tried"] = time.time()   # one try every two minutes at most
                 threading.Thread(target=sg_daily_load, daemon=True).start()
             sg_build()
         except Exception as e:
@@ -14224,7 +14232,8 @@ def api_signaltab(request: Request):
         except Exception as e:
             print("signals:", e, flush=True)
     d = SG["data"] or {"stock": [], "future": [], "nifty": [], "swing": []}
-    return {"now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
+    pi = SG_POT.get("info") if dtime(13, 0) <= ist_now().time() < dtime(15, 30) and ist_now().weekday() < 5 else ""
+    return {"pot_info": pi, "now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
             "rules": {"stock": f"5 minute signals on stocks up or down {SG_MOVE_MIN:g}% to {SG_MOVE_MAX:g}% today, with the delta rule", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups",
                       "swing": f"Daily signals from the last {SG_SWING_BARS} days with today's delta (the one in the SWING list) at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
             "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
@@ -17547,7 +17556,7 @@ function sgPaint(d){sgData=d;SGC.forEach(c=>(d[c]||[]).forEach(r=>{sgRows[r.id]=
  $("sgLive").classList.toggle("off",!d.market);$("sgLiveT").textContent=d.market?"LIVE":"MARKET CLOSED";$("sgUpd").textContent=d.updated?"Updated "+d.updated:"";
  const er=$("sgErr");er.hidden=!d.error;if(d.error)er.textContent="Some signals could not be refreshed ("+d.error+"). The last good list is shown.";
  const keep=[...document.querySelectorAll("#sgBody details[open]")].length;
- $("sgBody").innerHTML=sgSection(sgTab,d[sgTab]||[],(d.rules||{})[sgTab]);sgNav(d);sgFillCharts()}
+ $("sgBody").innerHTML=sgSection(sgTab,d[sgTab]||[],((d.rules||{})[sgTab]||"")+(sgTab==="swing"&&d.pot_info?" · "+d.pot_info:""));sgNav(d);sgFillCharts()}
 function sgNav(d){const b=$("navSig");if(!b)return;const n=SGC.reduce((a,c)=>a+(d[c]||[]).filter(r=>(r.group==="live"||r.group==="potential")&&r.new&&!sgAck.has(r.id)).length,0);b.textContent=n?`Signals · ${n} new`:"Signals";b.classList.toggle("sgnavhot",n>0)}
 function sgAlert(d){const all=SGC.flatMap(c=>(d[c]||[]).filter(r=>r.group==="live"||r.group==="potential"));const ids=new Set(all.map(r=>r.id));
  if(sgSeen){const add=all.filter(r=>r.new&&!sgSeen.has(r.id)&&!sgAck.has(r.id));
