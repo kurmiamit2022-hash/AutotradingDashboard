@@ -2462,7 +2462,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09i"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09j"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13943,39 +13943,32 @@ def sg_delta(sym, side, tf, need):
 
 
 def sg_stock_options(today, now_hm):
-    """5 minute signals on stocks that moved SG_MOVE_MIN to SG_MOVE_MAX percent the way of the signal (up for a CE, down for a PE)."""
+    """The same list the stock autopilot shows for trading by hand (manual_signals): its trades that are open now go to Live now, the ones that stopped qualifying or were passed go to Earlier today."""
     out = []
-    rows = auto_rows("scanner", "5m") or []
-    for r in rows:
-        sym, side, sig = r["symbol"], r.get("side"), r.get("signal") or "–"
-        if sig == "–" or side not in ("BUY", "SELL") or not r.get("entry") or not r.get("sl") or r.get("signal_date") != today or r.get("bars_ago") is None:
+    for r in manual_signals(SG_USER, "scanner") or []:
+        sym, side = r["symbol"], r["side"]
+        lv = {"sl": r.get("sl"), "tp1": r.get("t1"), "tp2": r.get("t2"), "tp3": r.get("t3"), "tp4": r.get("t4")}
+        if not all(lv.values()) or not r.get("px") or side not in ("BUY", "SELL"):
             continue
-        mv = r.get("ltp_chg", r.get("chg"))
-        if mv is None or not (SG_MOVE_MIN < mv < SG_MOVE_MAX if side == "BUY" else -SG_MOVE_MAX < mv < -SG_MOVE_MIN):
-            continue
-        px = float(r.get("ltp") or r["close"])
-        lv = {k: r.get(k) for k in ("sl", "tp1", "tp2", "tp3", "tp4")}
-        if not all(lv.values()):
-            continue
-        why, grp = None, "live"
-        if r.get("sl_hit"):
-            why, grp = "stop was hit", "done"
-        elif r.get("hits"):
-            why, grp = f"already reached T{r['hits']}", "done"
-        elif (side == "BUY" and not (lv["sl"] < px < lv["tp1"])) or (side == "SELL" and not (lv["tp1"] < px < lv["sl"])):
-            why, grp = "price is past T1 or the stop", "done"
-        elif r["bars_ago"] > SG_FRESH_BARS:
-            why, grp = "older signal", "done"
-        elif now_hm >= OPTBOT_LAST_ENTRY.strftime("%H:%M"):
-            why, grp = f"no new option entries after {OPTBOT_LAST_ENTRY.strftime('%H:%M')}", "done"
+        px = float(r["px"])
+        try:
+            live_px = fresh_ltp(sym)
+        except Exception:
+            live_px = None
+        cur = float(live_px) if live_px else px
+        st = r.get("status")
+        if st == "open":
+            grp, why = "live", None
+        elif st == "passed":
+            grp, why = "done", (r.get("reason") or "no longer qualifies").replace("the price is already past T1 or the stop", "price is past T1 or the stop")
+        else:
+            grp, why = "done", r.get("reason") or "closed earlier today"
         dl = sg_delta(sym, side, "5m", DELTA_NEED_OPT)
-        if grp == "live" and not dl["ok"]:
-            grp, why = "wait", "waiting for delta: " + dl["text"]
-        opt = sg_option(sym, side, px, lv) if grp in ("live", "wait") else {"right": "CE" if side == "BUY" else "PE"}
-        cf = r.get("conf") or {}
-        out.append({"cat": "stock", "id": f"stock|{today}|{sym}|{r.get('signal_time')}|{side}", "symbol": sym, "side": side, "right": opt["right"], "time": r.get("signal_time") or "", "ago": r["bars_ago"],
-                    "entry": r["entry"], "px": round(px, 2), "sl": lv["sl"], "t": [lv["tp1"], lv["tp2"], lv["tp3"], lv["tp4"]], "chg": round(float(mv), 2), "sector": r.get("sector") or sector_of(sym),
-                    "grade": cf.get("g"), "delta": dl, "option": opt, "group": grp, "reason": why, "tf": "5m"})
+        opt = sg_option(sym, side, cur, lv) if grp == "live" else {"right": "CE" if side == "BUY" else "PE"}
+        mv = r.get("chg")
+        out.append({"cat": "stock", "id": f"stock|{today}|{sym}|{r.get('time')}|{side}", "symbol": sym, "side": side, "right": opt["right"], "time": r.get("time") or "", "ago": 0,
+                    "entry": px, "px": round(cur, 2), "sl": lv["sl"], "t": [lv["tp1"], lv["tp2"], lv["tp3"], lv["tp4"]], "chg": None if mv is None else round(float(mv), 2),
+                    "sector": r.get("sector") or sector_of(sym), "grade": r.get("grade"), "delta": dl, "option": opt, "group": grp, "reason": why, "tf": "5m"})
     return out
 
 
@@ -14245,7 +14238,7 @@ def api_signaltab(request: Request):
     d = SG["data"] or {"stock": [], "future": [], "nifty": [], "swing": []}
     pi = SG_POT.get("info") if dtime(13, 0) <= ist_now().time() < dtime(15, 30) and ist_now().weekday() < 5 else ""
     return {"pot_info": pi, "now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
-            "rules": {"stock": f"5 minute signals on stocks up or down {SG_MOVE_MIN:g}% to {SG_MOVE_MAX:g}% today, with the delta rule", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups",
+            "rules": {"stock": "Stock option trades that qualify now", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups",
                       "swing": f"Daily signals from the last {SG_SWING_BARS} days with today's delta (the one in the SWING list) at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
             "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
 

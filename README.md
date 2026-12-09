@@ -632,3 +632,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 
 ## Build 2026-12-09i — Swing Daily lists only stocks that meet the delta
 - Signals, Swing Daily: a stock is listed only when its daily signal came in the last 5 daily candles (today included) and today's delta already meets the need (+20 for buys, -20 for sells). Stocks still short of the delta are no longer listed as waiting. Trades that were live and later stopped qualifying still move to Earlier today.
+
+## Build 2026-12-09j — Signals, Stock options use the stock autopilot's manual trade list
+- Signals → Stock options now shows exactly the stock autopilot's list of trades for trading by hand (same entries, stops, targets, sector and NIFTY checks, delta and market checks). Trades that are open now are under Live now; ones that stopped qualifying or were passed move to Earlier today with the reason.
