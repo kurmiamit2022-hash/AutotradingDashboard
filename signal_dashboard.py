@@ -2457,7 +2457,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-09e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -5481,9 +5481,16 @@ def fut_positions(uid, open_only=True, kind=None):
                 and (not open_only or o.get("fbot_state") in ("open", "closing", "unconfirmed"))]
 
 
+def sane_exit(px, fill, stop):
+    """An exit price that is not within 30% of the entry cannot be this contract's price (a mixed-up record): use the stop level instead, or nothing."""
+    if not px or not fill or abs(px / fill - 1) <= 0.3:
+        return px
+    return stop if stop and abs(stop / fill - 1) <= 0.3 else None
+
+
 def fut_exit_price(pos):
     rec = find_order(pos.get("fbot_exit_id"), pos["user"]) if pos.get("fbot_exit_id") else None
-    return (rec or {}).get("avg_price") or pos.get("fbot_exit_px")
+    return sane_exit((rec or {}).get("avg_price") or pos.get("fbot_exit_px"), pos.get("avg_price"), pos.get("sl"))
 
 
 def fut_pnl(pos):
@@ -11486,9 +11493,15 @@ def portfolio_data(u, mode=None):
         oprices, oerrs = paper_prices_cached(u, [o for o in recs if o["kind"] == "option" and held.get(o["label"])])
         errors.extend(oerrs)
         nopx = set()
+        ent_px = {}
+        for o in recs:
+            if not o.get("is_exit") and o.get("avg_price"):
+                ent_px.setdefault(o["label"], o["avg_price"])
         for o in recs:
             g = groups.setdefault(o["label"], {"o": o, "bq": 0, "bv": 0.0, "sq": 0, "sv": 0.0})
             px = o.get("avg_price") or o["price"] or o.get("ref") or 0
+            if o["kind"] != "option" and o.get("is_exit") and ent_px.get(o["label"]):
+                px = sane_exit(px, ent_px[o["label"]], o.get("sl")) or 0
             if px <= 0:
                 nopx.add(o["label"])
                 continue
@@ -14350,7 +14363,7 @@ def comb_positions(uid, open_only=True):
 
 def comb_exit_price(pos):
     rec = find_order(pos.get("cbot_exit_id"), pos["user"]) if pos.get("cbot_exit_id") else None
-    return (rec or {}).get("avg_price") or pos.get("cbot_exit_px")
+    return sane_exit((rec or {}).get("avg_price") or pos.get("cbot_exit_px"), pos.get("avg_price"), pos.get("sl"))
 
 
 def comb_pnl(pos):

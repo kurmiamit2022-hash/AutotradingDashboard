@@ -619,3 +619,6 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 - Paper order numbers are now never reused. They used to be counted from the orders held in memory, so after a restart the numbers could repeat and a stop-loss could pick up another order's price (futures exits at prices like 1.19).
 - A futures stop-loss exit more than 30% away from the entry is replaced by the stop level.
 - Stop-loss check: orders that were never filled are no longer listed; an exit price far from the entry is reported as a record error.
+
+## Build 2026-12-09e — Portfolio and profit figures ignore impossible exit prices
+- A futures or commodity exit price more than 30% away from its entry is replaced by the stop level in Portfolio, the autopilot profit/loss and the closed-trade lists. This corrects records already saved with a wrong price.
