@@ -674,3 +674,15 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-10t: "Invalid Token" now triggers a renewal
 Dhan sometimes refuses a data request with the plain message "Invalid Token" and an error code the dashboard did not know. That was not treated as a sign-in problem, so no renewal or retry happened and every chart stayed empty even though the token looked valid in Admin. Any Dhan reply that mentions the token, authentication or client ID (or HTTP 401/403) now counts as a sign-in problem: the server signs in again, retries the request, and shows Dhan's error code in the message.
 If it still says Invalid Token after pressing Renew now, the token Dhan holds for this client is a different one (for example a token generated on the Dhan website or by another copy of the app replaces the server's token). Use one place only to generate tokens.
+
+## Build 2026-12-10u: fewer, better signals, the same rules everywhere
+One set of rules now feeds the autopilot's manual list, the alerts and the Signals page, so they always agree.
+- **Stock options** (autopilot manual list, Signals page, alerts): 5 minute chart only, a signal made by 10:15, a stop within 1.5% of the entry, one signal per stock per day (the first that qualifies), and the delta rule (+15 / -15 on the 5 minute candle) while the trade is open. A trade the autopilot took always stays on the list.
+- **Futures** (autopilot manual list, Signals page, alerts) on the 5 and 15 minute charts: fresh signal from today, inside the entry window, price still between the stop and T1, the day's move band, and the delta rule (+10 / -10). The daily futures list is unchanged.
+- **NIFTY**: the delta rule is applied to the manual list and the Signals page, and the delta is shown on the row.
+- **Swing Daily**: unchanged (last 5 days, delta +20 / -20, F&O only for sells).
+- **Best 5**: the live stock option and futures trades are scored together (delta 40, day move in the band 25, stop 1 to 1.5% away 20, how new 10, grade 5) and the top 5 are starred on the Signals page; the rest sit under "More that qualify". Only the Best trades flash as NEW.
+- **Alerts** for stock options and 15 minute futures go out only for Best trades. A trade that moves into the Best list later is alerted then.
+- Settings (Render environment, all optional): QUAL_ON=0 switches all of this off; QUAL_TF (5m), QUAL_LAST (10:15), QUAL_MAX_STOP (1.5), QUAL_BEST_N (5), QUAL_ALERT_BEST=0 to alert for every trade that passes.
+- The autopilot's own trading rules are not changed. Only what is listed and alerted is.
+- Check on the 20 days of replay (13 Oct to 9 Nov): 48 signals a day became about 4; the 53 of those that had results averaged +0.49 R against +0.15 R for all 96. The sample is small and the weighting of the Best score is an estimate, not a fitted result.

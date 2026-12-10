@@ -2473,7 +2473,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-10t"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-10v"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -6113,7 +6113,7 @@ def fut_view(u):
     return {"mode": cfg["mode"], "choice": cfg["last_mode"], "state": state, "lots": cfg["lots"], "max_open": cfg["max_open"], "loss_limit": cfg["loss_limit"], "sells": cfg["sells"], "tf": cfg.get("tf", "1d"), "funds": cfg.get("funds"), "leverage": cfg.get("leverage"), "hedge": bool(cfg.get("hedge")) and not intra_v, "delta_on": bool(cfg.get("delta_on", True)) and not intra_v,
             "indices": cfg["indices"], "armed": cfg["mode"] == "live" and cfg["armed_day"] == today, "last_scan": cfg.get("last_scan"), "open": openp, "closed": closed[:40],
             "stats": {"trades": n, "win_rate": round(len(wins) / n * 100, 1) if n else None, "pnl": round(sum(c["pnl"] or 0 for c in closed), 2), "today": round(fut_day_pnl(uid), 2)},
-            "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "mv_on": cfg.get("mv_on", True), "mv_min": cfg.get("mv_min", 1.5), "mv_max": cfg.get("mv_max", 3.0), "signals": fut_signals(u, cfg),
+            "kind": cfg.get("kind", "swing"), "diag": cfg.get("diag"), "mv_on": cfg.get("mv_on", True), "mv_min": cfg.get("mv_min", 1.5), "mv_max": cfg.get("mv_max", 3.0), "signals": fut_signals_q(u, cfg),
             "log": [l for l in reversed(FUT_LOG) if l["uid"] == uid and l.get("bot", "swing") == cfg.get("kind", "swing")][:12]}
 
 
@@ -8070,6 +8070,8 @@ def manual_items(u, bot):
         for r in manual_signals(u, bot):
             if r.get("status") != "open" or r.get("taken"):
                 continue
+            if QUAL_ON and QUAL_ALERT_BEST and SG.get("best") is not None and bot == "scanner" and r["symbol"] not in SG["best"]:
+                continue   # alerts go out only for the Best trades; one that moves into the Best list later is alerted then
             key = f"{r['tf']}|{r['symbol']}|{r.get('time') or ''}|{r['side']}"
             out.append((key, f"{nm}: {r['side']} {r['symbol']}",
                         f"Buy an at-the-money {r['right']} option on {r['symbol']} ({TF_NAMES.get(r['tf'], r['tf'])} signal {r.get('time') or ''}).\n"
@@ -8079,11 +8081,13 @@ def manual_items(u, bot):
         tok = _FK.set(bot)
         try:
             cfg = fut_cfg(uid, bot)
-            sigs = fut_signals(u, cfg)
+            sigs = fut_signals_q(u, cfg)
         finally:
             _FK.reset(tok)
         for g in sigs:
             if not g["fresh"] or g["status"] != "Open":
+                continue
+            if QUAL_ON and QUAL_ALERT_BEST and SG.get("best") is not None and bot == "swing" and g["tf"] != "1d" and g["symbol"] not in SG["best"]:
                 continue
             key = f"{g['tf']}|{g['symbol']}|{g['date']}|{g['time']}|{g['side']}"
             out.append((key, f"{nm}: {g['side']} {g['symbol']}",
@@ -13979,7 +13983,101 @@ def manual_signals(u, kind, old=False):
         row["sector"] = (mvs[1] if mvs and mvs[1] else None) or row.get("sector") or sector_of(row["symbol"])
     show = [r for r in rows.values() if old or r.get("type") in ("momentum",) + MS_TYPES or r.get("taken") or kind in BOT_INDEX or AUTO_OLD_RULES or not AUTO_MOM]
     out = sorted(show, key=lambda r: (0 if r.get("pos") else 1 + MANUAL_ORDER.get(r["status"], 9), -r["ts"]))   # trades that are still open come first
+    if not old:
+        out = manual_quality(kind, out)
     MANUAL_SIG[k] = (time.time(), out)
+    return out
+
+
+# ── Signal quality: one set of rules for the autopilot's manual list, the alerts and the Signals page, so they always agree.
+#    Checked on the 20 days of replay (13 Oct to 9 Nov): the 5 minute chart, entries in the first 45 minutes and a stop close to the entry did best.
+QUAL_ON = os.getenv("QUAL_ON", "1").strip() != "0"
+QUAL_TF = os.getenv("QUAL_TF", "5m")                        # stock options: this chart only
+QUAL_LAST = os.getenv("QUAL_LAST", "10:15")                 # stock options: no new signal after this time
+QUAL_MAX_STOP = float(os.getenv("QUAL_MAX_STOP", "1.5"))    # stock options: the stop is at most this many percent from the entry
+QUAL_BEST_N = int(os.getenv("QUAL_BEST_N", "5"))            # the Signals page marks this many live trades as Best
+QUAL_ALERT_BEST = os.getenv("QUAL_ALERT_BEST", "1").strip() != "0"   # alerts go out only for the Best trades
+
+
+def _hm(t):
+    m = re.match(r"(\d\d:\d\d)", str(t or ""))
+    return m.group(1) if m else None
+
+
+def stop_pct(r):
+    try:
+        e, sl = float(r.get("entry") or r.get("px")), float(r.get("sl"))
+        return abs(e - sl) / e * 100
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+
+
+def manual_quality(kind, rows):
+    """Stock options: the 5 minute chart, a signal made by QUAL_LAST, a stop within QUAL_MAX_STOP percent, one signal per stock for the day, and the delta rule while it is open.
+    NIFTY: the delta rule. A trade the autopilot took always stays. Other lists are left as they are."""
+    if not QUAL_ON or kind not in ("scanner", "nifty"):
+        return rows
+    mine = lambda r: bool(r.get("taken") or r.get("pos") or r.get("status") == "taken")
+    if kind == "nifty":
+        out = []
+        for r in rows:
+            if not mine(r) and r.get("status") == "open" and r.get("side") in ("BUY", "SELL") and not sg_delta(r["symbol"], r["side"], "5m", DELTA_NEED_OPT)["ok"]:
+                continue
+            out.append(r)
+        return out
+    pick = {}
+    by = {}
+    for r in rows:
+        by.setdefault(r["symbol"], []).append(r)
+    for sym, lst in by.items():
+        taken = [r for r in lst if mine(r)]
+        for r in taken:
+            pick[id(r)] = r
+        if taken:
+            continue
+        good = []
+        for r in lst:
+            h, sp = _hm(r.get("time")), stop_pct(r)
+            if r.get("tf") != QUAL_TF or (h and h > QUAL_LAST) or (sp is not None and sp > QUAL_MAX_STOP):
+                continue
+            good.append(r)
+        if good:
+            first = min(good, key=lambda r: _hm(r.get("time")) or "99:99")   # one signal per stock: the first of the day
+            pick[id(first)] = first
+    out = []
+    for r in rows:
+        if id(r) not in pick:
+            continue
+        if not mine(r) and r.get("status") == "open" and r.get("side") in ("BUY", "SELL") and not sg_delta(r["symbol"], r["side"], "5m", DELTA_NEED_OPT)["ok"]:
+            continue
+        out.append(r)
+    return out
+
+
+def fut_signals_q(u, cfg, today=None, now_hm=None):
+    """fut_signals with the rules the Signals page uses: for the 5 and 15 minute charts a fresh Open signal from today, inside the entry window, price still between the stop and T1,
+    and the delta rule. The daily list is left as it is. A trade the autopilot holds stays."""
+    rows = fut_signals(u, cfg)
+    tf = cfg.get("tf", "1d")
+    if not QUAL_ON or tf == "1d":
+        return rows
+    now_hm = now_hm or ist_now().strftime("%H:%M")
+    inwin = FUT_FIRST_ENTRY.strftime("%H:%M") <= now_hm < FUT_LAST_ENTRY.strftime("%H:%M")
+    today = today or ist_now().strftime("%Y-%m-%d")
+    out = []
+    for f in rows:
+        if f.get("status") == "Taken by the autopilot":
+            out.append(f)
+            continue
+        side, px = f["side"], float(f["price"])
+        sl, t1 = f["sl"], f["t"][0]
+        if f["symbol"] in INDICES or f.get("status") != "Open" or not f.get("fresh") or f.get("date") != today or not inwin:
+            continue
+        if not ((sl < px < t1) if side == "BUY" else (t1 < px < sl)):
+            continue
+        if not sg_delta(f["symbol"], side, tf, DELTA_NEED_FUT)["ok"]:
+            continue
+        out.append(f)
     return out
 
 
@@ -14213,17 +14311,11 @@ def sg_futures(today, now_hm):
     if not (FUT_FIRST_ENTRY.strftime("%H:%M") <= now_hm < FUT_LAST_ENTRY.strftime("%H:%M")):
         return out
     cfg = dict(FUT_DEFAULTS, kind="swing", tf="15m")
-    for f in fut_signals(SG_USER, cfg):   # the move band is applied inside
+    for f in fut_signals_q(SG_USER, cfg, today, now_hm):   # the move band, the price check and the delta rule are applied inside, the same as the autopilot's list
         sym, side = f["symbol"], f["side"]
         if sym in INDICES or f.get("status") != "Open" or not f.get("fresh") or f.get("date") != today:
             continue
-        px = float(f["price"])
-        sl, t1 = f["sl"], f["t"][0]
-        if not ((sl < px < t1) if side == "BUY" else (t1 < px < sl)):
-            continue
         dl = sg_delta(sym, side, "15m", DELTA_NEED_FUT)
-        if not dl["ok"]:
-            continue
         out.append({"cat": "future", "id": f"future|{f['date']}|{sym}|{f['time']}|{side}", "symbol": sym, "side": side, "right": "LONG" if side == "BUY" else "SHORT", "time": f["time"], "ago": f["ago"],
                     "entry": f["entry"], "px": f["price"], "sl": f["sl"], "t": f["t"], "chg": f.get("chg"), "sector": f["sector"], "grade": None, "delta": dl, "option": {"lot": bt_lot_for(sym), "size": f.get("size")},
                     "group": "live", "reason": None, "tf": f["tf"], "sdate": f["date"]})
@@ -14243,9 +14335,46 @@ def sg_nifty(today, now_hm):
         lv = {"sl": m["sl"], "tp1": m["t1"], "tp2": m["t2"]}
         opt = sg_option(m["symbol"], side, px, lv) if grp == "live" and px and m.get("t2") else {"right": m.get("right") or ("CE" if side == "BUY" else "PE")}
         out.append({"cat": "nifty", "id": f"nifty|{today}|{m['symbol']}|{m.get('time')}|{side}|{m.get('type')}", "symbol": m["symbol"], "side": side, "right": opt["right"], "time": m.get("time") or "", "ago": None,
-                    "entry": px, "px": px, "sl": m["sl"], "t": [m["t1"], m.get("t2"), m.get("t3"), m.get("t4")], "chg": m.get("chg"), "sector": None, "grade": m.get("grade"), "delta": None,
+                    "entry": px, "px": px, "sl": m["sl"], "t": [m["t1"], m.get("t2"), m.get("t3"), m.get("t4")], "chg": m.get("chg"), "sector": None, "grade": m.get("grade"), "delta": sg_delta(m["symbol"], side, "5m", DELTA_NEED_OPT),
                     "option": opt, "group": grp, "reason": why, "tf": m.get("tf") or "5m", "note": m.get("note") or "", "kind": m.get("type")})
     return out
+
+
+def sg_best_score(r):
+    """How strong a live trade is, 0 to 100: the delta in its direction (40), the stock's day move in its direction inside the band (25), a stop 1 to 1.5 percent away (20),
+    how new the signal is (10) and its grade (5). Only used to order the live trades."""
+    side, sc = r.get("side"), 0.0
+    dl = r.get("delta") or {}
+    d = dl.get("score")
+    if d is not None:
+        sc += min(abs(d), 60) / 60 * 40 * (1 if (d >= 0) == (side == "BUY") else 0)
+    mv = r.get("chg")
+    if mv is not None:
+        m = mv if side == "BUY" else -mv
+        if SG_MOVE_MIN <= m <= SG_MOVE_MAX:
+            sc += 15 + 10 * min(1.0, (m - SG_MOVE_MIN) / max(SG_MOVE_MAX - SG_MOVE_MIN, 0.1))
+    sp = stop_pct(r)
+    if sp is not None:
+        sc += 20 if 1.0 <= sp <= 1.5 else 14 if 0.75 <= sp < 1.0 else 8 if sp < 0.75 else 0
+    ago = r.get("ago")
+    sc += 10 if ago is None or ago <= 1 else 5 if ago <= 3 else 0
+    g = str(r.get("grade") or "")
+    sc += 5 if g.startswith("A") else 2 if g.startswith("B") else 0
+    return round(sc, 1)
+
+
+def sg_rank(parts):
+    """Ranks the live stock option and futures trades together; the first QUAL_BEST_N are Best. Returns the symbols that are Best."""
+    live = [r for c in ("stock", "future") for r in parts.get(c, []) if r.get("group") == "live"]
+    for r in live:
+        r["score"] = sg_best_score(r)
+    live.sort(key=lambda r: (-r["score"], r.get("first_seen") or 0))
+    seen, best = set(), set()
+    for i, r in enumerate(live, 1):
+        r["rank"], r["best"] = i, i <= QUAL_BEST_N
+        if r["best"]:
+            best.add(r["symbol"])
+    return best
 
 
 def sg_build():
@@ -14293,6 +14422,13 @@ def sg_build():
             first = SG["seen"].setdefault(r["id"], now - 3600 if boot else now)
             r["first_seen"] = int(first)
             r["new"] = r["group"] in ("live", "potential") and now - first < SG_NEW_SECS
+    SG["best"] = sg_rank(parts) if QUAL_ON else None
+    for name in ("stock", "future"):
+        for r in parts.get(name, []):
+            if QUAL_ON and r.get("rank") and not r.get("best"):
+                r["new"] = False   # only the Best trades flash as new
+    for rows in parts.values():
+        for r in rows:
             if r.get("tf") in ("5m", "15m") and re.fullmatch(r"\d\d:\d\d", r.get("time") or ""):   # the candle the trade starts on, on the chart's own time axis (IST written as UTC)
                 try:
                     r["ts"] = int(datetime.strptime(f"{r.get('sdate') or r.get('date') or today} {r['time']}", "%Y-%m-%d %H:%M").replace(tzinfo=timezone.utc).timestamp())
@@ -14334,7 +14470,7 @@ def api_signaltab(request: Request):
     d = SG["data"] or {"stock": [], "future": [], "nifty": [], "swing": []}
     pi = SG_POT.get("info") if dtime(13, 0) <= ist_now().time() < dtime(15, 30) and ist_now().weekday() < 5 else ""
     return {"pot_info": pi, "now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
-            "rules": {"stock": "Stock option trades that qualify now", "future": "Futures signals with the delta rule", "nifty": "NIFTY setups",
+            "rules": {"stock": f"5 minute signals till {QUAL_LAST}, delta {DELTA_NEED_OPT:g}+, stop within {QUAL_MAX_STOP:g}%, one per stock", "future": "15 minute futures with the delta rule; the Best 5 of stocks and futures are starred", "nifty": "NIFTY setups with the delta rule",
                       "swing": f"Daily signals from the last {SG_SWING_BARS} days with today's delta (the one in the SWING list) at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
             "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
 
@@ -17600,7 +17736,7 @@ function sgOpt(r){const o=r.option||{};
  return `<div class="sgc-opt"><b>Buy ${esc(r.symbol)} ${sgN(o.strike)} ${esc(r.right)}</b> · ${esc(o.expiry)}${o.lot?" · lot "+o.lot:""}${o.ltp!=null?`<small>about ₹${sgN(o.ltp)} · stop ≈ ₹${sgN(o.p_sl)} · T1 ≈ ₹${sgN(o.p_t1)} · T2 ≈ ₹${sgN(o.p_t2)}</small>`:""}</div>`}
 function sgCard(r){const buy=r.side==="BUY",nw=r.new&&!sgAck.has(r.id),dim=r.group==="wait",pot=r.group==="potential",mv=r.chg;
  const lad=[["Entry",r.entry,"e"],["Now",r.px,"now e"],["Stop",r.sl,"sl e"]].concat((r.t||[]).slice(0,2).map((v,i)=>["T"+(i+1),v,"tp"]));
- return `<div class="sgc ${buy?"b":"s"}${nw?" new":""}${dim?" dim":""}${pot?" pot":""}" data-sgid="${esc(r.id)}"><div class="sgc-h"><span class="sgc-sym">${esc(r.symbol)}</span><span class="sgc-tag">${esc(r.right)} · ${buy?"BUY":"SELL"}</span>${pot?'<span class="sgc-pot">POTENTIAL</span>':""}${nw?'<span class="sgc-new"'+(pot?' style="margin-left:6px"':"")+'>NEW</span>':""}</div>
+ return `<div class="sgc ${buy?"b":"s"}${nw?" new":""}${dim?" dim":""}${pot?" pot":""}" data-sgid="${esc(r.id)}"><div class="sgc-h"><span class="sgc-sym">${esc(r.symbol)}</span><span class="sgc-tag">${esc(r.right)} · ${buy?"BUY":"SELL"}</span>${pot?'<span class="sgc-pot">POTENTIAL</span>':""}${nw?'<span class="sgc-new"'+(pot?' style="margin-left:6px"':"")+'>NEW</span>':""}${r.best?'<span class="sgc-new" style="background:#f59e0b;color:#111;margin-left:6px">★ '+r.rank+'</span>':""}</div>
  <div class="sgc-meta"><span class="sig">${r.cat==="future"?"":"Signal "}${esc(r.time||"")} · ${esc(r.tf||"")}</span>${mv!=null?`<span class="${mv>=0?"up":"dn"}">${mv>=0?"+":""}${mv}% today</span>`:""}${r.sector?`<span>${esc(r.sector)}</span>`:""}${r.cash?`<span>Cash</span>`:""}${r.grade?`<span>Grade ${esc(r.grade)}</span>`:""}${r.kind?`<span>${esc(r.kind)}</span>`:""}</div>
  <div class="sgc-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">Loading chart…</div></div>
  <div class="sgc-lad">${lad.map(x=>`<div class="${x[2]}">${x[0]}<b>${sgN(x[1])}</b></div>`).join("")}</div>${sgOpt(r)}${sgDelta(r)}${r.reason&&dim?`<div class="sgc-why">${esc(r.reason)}</div>`:""}${pot?`<div class="sgc-pnote">Forms only if today closes near this price. Check again near 3:15 pm.</div>`:""}<button class="sgc-btn" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Open full chart</button> <button class="sgc-btn sgc-desk" type="button" data-sgdesk="${esc(r.id)}">Open in Trade Desk ↗</button></div>`}
@@ -17624,11 +17760,14 @@ async function slRun(){const d=+$("slDays").value,r=await api(`/api/slaudit?all=
 document.addEventListener("click",e=>{if(e.target&&e.target.id==="slRun")slRun()});
 let sgSide="BUY";try{const v=localStorage.getItem("sgSide");if(v==="BUY"||v==="SELL")sgSide=v}catch(e){}
 function sgRowsT(title,list,why,tag){return `<div class="sg-done"><div class="sg-sub" style="margin-top:12px">${title} · ${list.length}</div><div class="wrap"><table><thead><tr><th>${tag}</th><th>Symbol</th><th>Chart</th><th>Trade</th><th>Entry</th><th>Stop</th><th>T1</th><th>Move</th><th>${why}</th><th></th></tr></thead><tbody>${list.map(r=>`<tr><td>${esc(r.time||"")}</td><td><b>${esc(r.symbol)}</b>${r.cash?" <small>Cash</small>":""}</td><td class="chc"><div class="sgc-ch sgr-ch" data-k="${esc(r.symbol)}|${esc((r.tf||"5m"))}" data-cid="${esc(r.id)}"><div class="ld">…</div></div></td><td><span class="tg ${r.side==="BUY"?"":"s"}">${esc(r.right)} · ${r.side}</span></td><td>${sgN(r.entry)}</td><td>${sgN(r.sl)}</td><td>${sgN((r.t||[])[0])}</td><td>${r.chg!=null?(r.chg>=0?"+":"")+r.chg+"%":"–"}</td><td class="rs">${esc(/no longer meets|moved away/.test(r.reason||"")?"Closed earlier today":(r.reason||""))}</td><td><button class="sgc-btn" style="margin:0" type="button" data-sgch="${esc(r.symbol)}|${esc((r.tf||"5m"))}">Chart</button> <button class="sgc-btn sgc-desk" style="margin:0" type="button" data-sgdesk="${esc(r.id)}">Trade Desk ↗</button></td></tr>`).join("")}</tbody></table></div></div>`}
+function sgLive(live){if(!live.some(r=>r.rank))return `<div class="sg-grid">${live.map(sgCard).join("")}</div>`;
+ const b=live.filter(r=>r.best).sort((a,c)=>a.rank-c.rank),o=live.filter(r=>!r.best).sort((a,c)=>(a.rank||99)-(c.rank||99));
+ return (b.length?`<div class="sg-sub" style="color:#fbbf24;margin-top:0">★ Best ${b.length} right now</div><div class="sg-grid">${b.map(sgCard).join("")}</div>`:"")+(o.length?`<details class="sg-more" style="margin-top:10px"><summary class="sg-sub" style="cursor:pointer">More that qualify · ${o.length}</summary><div class="sg-grid">${o.map(sgCard).join("")}</div></details>`:"")}
 function sgSection(cat,all,rule){let rows=all,side="";
  if(cat==="swing"){const nb=all.filter(r=>r.side==="BUY").length,ns=all.length-nb;rows=all.filter(r=>r.side===sgSide);side=`<div class="sg-side"><button type="button" class="bu" data-sgside="BUY" aria-pressed="${sgSide==="BUY"}">Buy<b>${nb}</b></button><button type="button" class="se" data-sgside="SELL" aria-pressed="${sgSide==="SELL"}">Sell<b>${ns}</b></button></div>`}
  const pot=rows.filter(r=>r.group==="potential"),live=rows.filter(r=>r.group==="live"),wait=rows.filter(r=>r.group==="wait"),done=rows.filter(r=>r.group==="done"),hot=all.filter(r=>r.group==="live"||r.group==="potential").some(r=>r.new&&!sgAck.has(r.id));
  return `<div class="sg-sec"><div class="sg-sech ${cat}"><span style="font-size:22px">${SGCAT[cat].i}</span><h3>${SGCAT[cat].t}</h3><span class="ru">${esc(rule||"")}</span><span class="sg-cnt${hot?" hot":""}">${all.filter(r=>r.group==="live"||r.group==="potential").length} live</span></div><div class="sg-body">${side}
- ${pot.length?`<div class="sg-sub" style="color:#38bdf8">Potential today · before the close · ${pot.length}</div><div class="sg-grid">${pot.map(sgCard).join("")}</div><div class="sg-sub">Closed signals</div>`:`<div class="sg-sub">Live now</div>`}${live.length?`<div class="sg-grid">${live.map(sgCard).join("")}</div>`:`<div class="sg-empty">No live ${cat==="swing"?(sgSide==="BUY"?"buy":"sell")+" ":""}trades right now. New ones show up here the moment they qualify.</div>`}
+ ${pot.length?`<div class="sg-sub" style="color:#38bdf8">Potential today · before the close · ${pot.length}</div><div class="sg-grid">${pot.map(sgCard).join("")}</div><div class="sg-sub">Closed signals</div>`:`<div class="sg-sub">Live now</div>`}${live.length?sgLive(live):`<div class="sg-empty">No live ${cat==="swing"?(sgSide==="BUY"?"buy":"sell")+" ":""}trades right now. New ones show up here the moment they qualify.</div>`}
  ${wait.length?sgRowsT(cat==="swing"?"Waiting for delta":"Waiting for confirmation",wait,cat==="swing"?"Delta now":"Waiting for","Signal"):""}
  ${done.length?sgRowsT("Earlier today",done,"What happened","Time"):""}</div></div>`}
 
