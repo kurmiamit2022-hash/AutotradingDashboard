@@ -1143,7 +1143,12 @@ def _dhan_reason(res, status):
         if c in DHAN_DATA_ERRORS:
             return f"{DHAN_DATA_ERRORS[c]} ({c})", c in DHAN_AUTH_CODES
     msg = (res.get("errorMessage") or res.get("internalErrorMessage")) if isinstance(res, dict) else None
-    return (str(msg)[:120] if msg else f"HTTP {status}"), False
+    low = (str(msg or "") + " " + str((res or {}).get("errorType", "") if isinstance(res, dict) else "")).lower()
+    authish = status in (401, 403) or "token" in low or "authenticat" in low or "client id" in low   # Dhan's own wording, whatever the code
+    shown = str(msg)[:120] if msg else f"HTTP {status}"
+    if authish and codes:
+        shown += f" ({codes[0]})"
+    return shown, authish
 
 
 # ── Dhan access token: the server renews it, so nobody has to paste a new one every day.
@@ -2468,7 +2473,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-09s"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-10t"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 

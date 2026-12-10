@@ -670,3 +670,7 @@ Two tick boxes at the top of Autopilot, both off until you switch them on, for e
 ## Build 2026-12-09s — Email check status and test email
 - Admin → Email check at sign-up: shows whether sending the 6 digit code is on, and if not, which setting is missing (SMTP_HOST or EMAIL_VERIFY). A "Send test email" button sends a message to an address you type and shows the mail server's error if it refuses.
 - The sign-up page, when the check is on, says that a 6 digit code will be emailed after Create account. The code box itself appears after that button is pressed.
+
+## Build 2026-12-10t: "Invalid Token" now triggers a renewal
+Dhan sometimes refuses a data request with the plain message "Invalid Token" and an error code the dashboard did not know. That was not treated as a sign-in problem, so no renewal or retry happened and every chart stayed empty even though the token looked valid in Admin. Any Dhan reply that mentions the token, authentication or client ID (or HTTP 401/403) now counts as a sign-in problem: the server signs in again, retries the request, and shows Dhan's error code in the message.
+If it still says Invalid Token after pressing Renew now, the token Dhan holds for this client is a different one (for example a token generated on the Dhan website or by another copy of the app replaces the server's token). Use one place only to generate tokens.
