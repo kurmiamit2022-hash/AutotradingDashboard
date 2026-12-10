@@ -2473,7 +2473,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-10w"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-10x"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -13996,12 +13996,21 @@ QUAL_TF = os.getenv("QUAL_TF", "5m")                        # stock options: thi
 QUAL_LAST = os.getenv("QUAL_LAST", "10:15")                 # stock options: no new signal after this time
 QUAL_MAX_STOP = float(os.getenv("QUAL_MAX_STOP", "1.5"))    # stock options: the stop is at most this many percent from the entry
 QUAL_BEST_N = int(os.getenv("QUAL_BEST_N", "5"))            # the Signals page marks this many live trades as Best
+QUAL_NIFTY = os.getenv("QUAL_NIFTY", "1").strip() != "0"   # stock options and futures follow NIFTY: only buys while it is up on the day, only sells while it is down (both while it is flat)
 QUAL_ALERT_BEST = os.getenv("QUAL_ALERT_BEST", "1").strip() != "0"   # alerts go out only for the Best trades
 
 
 def _hm(t):
     m = re.match(r"(\d\d:\d\d)", str(t or ""))
     return m.group(1) if m else None
+
+
+def nifty_allows(side):
+    """True when NIFTY's day change does not argue against this side. Unknown or flat NIFTY (inside AUTO_SENT_MIN) allows both."""
+    if not QUAL_NIFTY:
+        return True
+    ns, _ = nifty_sentiment()
+    return ns is None or ns == side
 
 
 def stop_pct(r):
@@ -14040,6 +14049,8 @@ def manual_quality(kind, rows):
             h, sp = _hm(r.get("time")), stop_pct(r)
             if r.get("tf") != QUAL_TF or (h and h > QUAL_LAST) or (sp is not None and sp > QUAL_MAX_STOP):
                 continue
+            if r.get("status") == "open" and r.get("side") in ("BUY", "SELL") and not nifty_allows(r["side"]):
+                continue   # against NIFTY's direction today
             good.append(r)
         if good:
             first = min(good, key=lambda r: _hm(r.get("time")) or "99:99")   # one signal per stock: the first of the day
@@ -14072,6 +14083,8 @@ def fut_signals_q(u, cfg, today=None, now_hm=None):
         side, px = f["side"], float(f["price"])
         sl, t1 = f["sl"], f["t"][0]
         if f["symbol"] in INDICES or f.get("status") != "Open" or not f.get("fresh") or f.get("date") != today or not inwin:
+            continue
+        if not nifty_allows(side):
             continue
         if not ((sl < px < t1) if side == "BUY" else (t1 < px < sl)):
             continue

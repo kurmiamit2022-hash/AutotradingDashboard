@@ -689,3 +689,6 @@ One set of rules now feeds the autopilot's manual list, the alerts and the Signa
 
 ## Build 2026-12-10w: older rows are cleaned up too
 The Signals page keeps the day's earlier trades so they survive a restart. Rows saved before the quality rules (15 minute ones, ones after the cutoff, ones with a stop wider than 1.5%, and a second signal for the same stock) are now dropped when the server starts, so "Earlier today" shrinks as well as the live list. The entry cutoff is 10:15 (QUAL_LAST).
+
+## Build 2026-12-10x: follow NIFTY's direction on manual signals
+Stock option and futures manual signals (the autopilot lists, the Signals page and the alerts) now only show buys while NIFTY is up on the day and only sells while it is down. While NIFTY is flat (inside AUTO_SENT_MIN, 0.1% by default) or its change is unknown, both sides are shown. Trades the autopilot already took stay. Set QUAL_NIFTY=0 to switch this off. The autopilot's own trading rules are unchanged (AUTO_SENT is still off).
