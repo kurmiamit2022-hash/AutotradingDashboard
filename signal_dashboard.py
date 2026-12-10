@@ -414,6 +414,10 @@ def btst_pack(df):
         return None, []
     O, H, L, C, V = (d[k].to_numpy(float) for k in ("Open", "High", "Low", "Close", "Volume"))
     stats = {"avg_vol": float(np.nanmean(V[-20:])), "hi20": float(np.nanmax(H[-20:])), "last": d.index[-1].strftime("%Y-%m-%d")}
+    try:   # for the runner score: the 20 day low, yesterday's range and the usual daily range, as a percent of the close
+        stats.update(lo20=float(np.nanmin(L[-20:])), pd_rng_pct=float((H[-1] - L[-1]) / C[-1] * 100), avg_rng_pct=float(np.nanmean((H[-20:] - L[-20:]) / C[-20:] * 100)))
+    except Exception:
+        pass
     trades = []
     for i in range(21, n - 1):
         rng = H[i] - L[i]
@@ -2473,7 +2477,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-10x"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-10ad"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2596,6 +2600,8 @@ ALERT_DDL = [
     "CREATE TABLE IF NOT EXISTS alerts(user_id INTEGER PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 0, telegram_chat TEXT, ntfy_topic TEXT, "
     "tfs TEXT NOT NULL DEFAULT '15m', sides TEXT NOT NULL DEFAULT 'BUY,SELL', sectors TEXT NOT NULL DEFAULT '', updated TEXT)",
     "CREATE TABLE IF NOT EXISTS alert_seen(k TEXT PRIMARY KEY, ts TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS runner_log(day TEXT NOT NULL, sym TEXT NOT NULL, hm TEXT NOT NULL, side TEXT, move DOUBLE PRECISION, score DOUBLE PRECISION, feats TEXT, "
+    "close_move DOUBLE PRECISION, mfe DOUBLE PRECISION, PRIMARY KEY(day, sym, hm))",
     "CREATE TABLE IF NOT EXISTS alert_ap(user_id INTEGER PRIMARY KEY, trades TEXT, manual TEXT)",
     "CREATE TABLE IF NOT EXISTS alert_log(user_id INTEGER NOT NULL, ts DOUBLE PRECISION NOT NULL, bot TEXT, kind TEXT, title TEXT, text TEXT, res TEXT)",
     "CREATE INDEX IF NOT EXISTS alert_log_u ON alert_log(user_id, ts)",
@@ -4441,7 +4447,7 @@ def mom_candidates(u, cfg, kind, rows, today, no, manual=False, day=False):
     for r, m in mv:
         sym = r["symbol"]
         sec = r.get("sector") or sector_of(sym)
-        if sec not in hot or not (AUTO_MOM_PCT <= abs(m) <= AUTO_MOM_MAX):   # both must hold: its sector is one of the best or worst, and the stock itself moved more than AUTO_MOM_PCT
+        if sec not in hot or not (AUTO_MOM_PCT <= abs(m) <= AUTO_MOM_MAX or (abs(m) > AUTO_MOM_MAX and runner_over_cap(sym, m))):   # both must hold: its sector is one of the best or worst, and the stock itself moved more than AUTO_MOM_PCT (a high runner score may pass the upper limit when RUNNER_LIFT is on)
             continue
         side = "BUY" if hot[sec] == "gainers" else "SELL"
         if (m > 0) != (side == "BUY"):   # a stock moving against its own sector is left out
@@ -5565,7 +5571,18 @@ def fut_restore():
                 pass
 
 
+ID_MOV = {"t": 0.0, "v": None}
+
+
 def id_movers():
+    if ID_MOV["v"] is not None and time.time() - ID_MOV["t"] < 20:
+        return ID_MOV["v"]
+    v = _id_movers()
+    ID_MOV.update(t=time.time(), v=v)
+    return v
+
+
+def _id_movers():
     """The stocks the F&O stock autopilot would trade: in one of the best or worst sectors by NIFTY's trend, and moved at least AUTO_MOM_PCT the same way as their sector.
     Returns ({symbol: {side, sector, chg}}, reason when empty)."""
     nside, nchg = nifty_sentiment()
@@ -5587,7 +5604,7 @@ def id_movers():
     out = {}
     for r, m in mv:
         sec = r.get("sector") or sector_of(r["symbol"])
-        if sec not in hot or not (AUTO_MOM_PCT <= abs(m) <= AUTO_MOM_MAX):
+        if sec not in hot or not (AUTO_MOM_PCT <= abs(m) <= AUTO_MOM_MAX or (abs(m) > AUTO_MOM_MAX and runner_over_cap(r["symbol"], m))):
             continue
         side = "BUY" if hot[sec] == "gainers" else "SELL"
         if (m > 0) != (side == "BUY"):
@@ -5617,7 +5634,9 @@ def fut_move_ok(cfg, r, side):
     if m is None:
         return False
     lo, hi = float(cfg.get("mv_min", 1.5)), float(cfg.get("mv_max", 3.0))
-    return lo <= m <= hi if side == "BUY" else -hi <= m <= -lo
+    if lo <= m <= hi if side == "BUY" else -hi <= m <= -lo:
+        return True
+    return abs(m) > hi and (m > 0) == (side == "BUY") and runner_over_cap(r.get("symbol"), m)   # a high runner score may pass the upper limit when RUNNER_LIFT is on
 
 
 def fut_candidates(u, cfg):
@@ -5633,6 +5652,12 @@ def fut_candidates(u, cfg):
             cfg["diag"] = why
             return []
         cfg["diag"] = None
+    elif FUT_SECTORS:
+        try:
+            movers, why = id_movers()
+        except Exception:
+            movers, why = {}, "the sector movers could not be read"
+        cfg["diag"] = None if movers else why   # no mover means no new entry; a roll of a held position is not held back
     taken = {o.get("fbot_sigkey") for o in mine}
     rolls = {o["symbol"]: o for o in mine if o.get("fbot_state") == "closed" and o.get("fbot_roll") and not o.get("fbot_rolled")}
     now = time.time()
@@ -5657,8 +5682,12 @@ def fut_candidates(u, cfg):
             continue
         if r["signal"] not in ("BUY", "SELL") or r["bars_ago"] is None or r["bars_ago"] > FUT_MAX_AGE[tf] or r.get("hits"):
             continue
+        if FUT_SECTORS and not intra and sym not in INDICES and (movers.get(sym) or {}).get("side") != side:
+            continue   # the stock options autopilot's rule: the best and worst sectors by NIFTY's trend, the stock moving with its sector
         if not fut_move_ok(cfg, r, side):
             continue   # today's move is outside the band (a buy needs the stock up, a sell down, by mv_min to mv_max percent)
+        if not fut_nifty_ok(side):
+            continue   # against NIFTY's direction today (a buy needs NIFTY up, a sell needs it down; both while it is flat)
         if tf != "1d" and r["signal_date"] != today:
             continue   # an intraday signal is only traded on the day it appears
         if f"{sym}|{r['signal_date']}|{r.get('signal_time') or ''}|{side}" in taken or (tf == "1d" and f"{sym}|{r['signal_date']}|{side}" in taken):
@@ -6058,8 +6087,11 @@ def fut_signals(u, cfg):
     tf, intra = cfg.get("tf", "1d"), cfg.get("kind") == "intraday"
     today = ist_now().strftime("%Y-%m-%d")
     movers = {}
-    if intra:
-        movers, _ = id_movers()
+    if intra or FUT_SECTORS:
+        try:
+            movers, _ = id_movers()
+        except Exception:
+            movers = {}
     held = {o["symbol"] for o in fut_positions(u["id"], open_only=True)}
     out = []
     for r in fut_rows(not intra, tf):
@@ -6070,6 +6102,8 @@ def fut_signals(u, cfg):
             continue
         if intra and (movers.get(sym) or {}).get("side") != side:
             continue
+        if FUT_SECTORS and not intra and sym not in held and sym not in INDICES and (movers.get(sym) or {}).get("side") != side:
+            continue   # not one of the leading or lagging sectors' movers, or against its sector
         if sym not in held and not fut_move_ok(cfg, r, side):
             continue
         px = float(live_price(r))
@@ -9233,6 +9267,16 @@ def signup_create(request, name, pw_hash, referrer_id, email=None, prof=None, re
     resp = JSONResponse({"ok": True, "recovery_key": set_recovery(uid)})
     session_cookie(resp, request, uid)
     return resp
+
+
+@app.get("/api/admin/runners")
+def api_admin_runners(request: Request):
+    denied = need_admin(request)
+    if denied:
+        return denied
+    top = sorted(runner_scores().items(), key=lambda kv: -kv[1]["score"])[:25]
+    return {"on": RUNNER_ON, "lift": RUNNER_LIFT, "min": RUNNER_MIN, "cap": RUNNER_CAP, "checks": list(RUNNER_CHECKS),
+            "today": [{"symbol": k, "side": v["side"], "score": v["score"], **v["feats"]} for k, v in top], "report": runner_report()}
 
 
 @app.get("/api/admin/mail")
@@ -13985,6 +14029,8 @@ def manual_signals(u, kind, old=False):
     out = sorted(show, key=lambda r: (0 if r.get("pos") else 1 + MANUAL_ORDER.get(r["status"], 9), -r["ts"]))   # trades that are still open come first
     if not old:
         out = manual_quality(kind, out)
+    elif kind == "scanner" and QUAL_ON:   # the older-rules view follows NIFTY's direction as well
+        out = [r for r in out if r.get("taken") or r.get("pos") or r.get("status") != "open" or r.get("side") not in ("BUY", "SELL") or nifty_allows(r["side"])]
     MANUAL_SIG[k] = (time.time(), out)
     return out
 
@@ -14003,6 +14049,17 @@ QUAL_ALERT_BEST = os.getenv("QUAL_ALERT_BEST", "1").strip() != "0"   # alerts go
 def _hm(t):
     m = re.match(r"(\d\d:\d\d)", str(t or ""))
     return m.group(1) if m else None
+
+
+FUT_NIFTY = os.getenv("FUT_NIFTY", "0").strip() == "1"   # 1 = futures follow NIFTY's direction strictly: buys while it is up, sells while it is down (off: the sector rule below decides)
+FUT_SECTORS = os.getenv("FUT_SECTORS", "1").strip() != "0"   # futures trade the same stocks as the stock options autopilot: with NIFTY up, the best 2 sectors (buys) and the worst 1 (sells); with NIFTY down, the worst 2 (sells) and the best 1 (buys)
+
+
+def fut_nifty_ok(side):
+    if not FUT_NIFTY:
+        return True
+    ns, _ = nifty_sentiment()
+    return ns is None or ns == side
 
 
 def nifty_allows(side):
@@ -14070,6 +14127,8 @@ def fut_signals_q(u, cfg, today=None, now_hm=None):
     and the delta rule. The daily list is left as it is. A trade the autopilot holds stays."""
     rows = fut_signals(u, cfg)
     tf = cfg.get("tf", "1d")
+    if FUT_NIFTY:   # against NIFTY's direction today: hidden, whatever the chart; a trade the autopilot holds stays
+        rows = [f for f in rows if f.get("status") == "Taken by the autopilot" or fut_nifty_ok(f["side"])]
     if not QUAL_ON or tf == "1d":
         return rows
     now_hm = now_hm or ist_now().strftime("%H:%M")
@@ -14084,14 +14143,190 @@ def fut_signals_q(u, cfg, today=None, now_hm=None):
         sl, t1 = f["sl"], f["t"][0]
         if f["symbol"] in INDICES or f.get("status") != "Open" or not f.get("fresh") or f.get("date") != today or not inwin:
             continue
-        if not nifty_allows(side):
-            continue
         if not ((sl < px < t1) if side == "BUY" else (t1 < px < sl)):
             continue
         if not sg_delta(f["symbol"], side, tf, DELTA_NEED_FUT)["ok"]:
             continue
         out.append(f)
     return out
+
+
+# ── Runner score: how likely a stock is to run a long way today (5 percent or more), from what it is doing so far. The weights are an estimate until the log (runner_log) has enough days to fit them.
+RUNNER_ON = os.getenv("RUNNER_ON", "1").strip() != "0"
+RUNNER_LIFT = os.getenv("RUNNER_LIFT", "0").strip() == "1"        # 1 = a stock with a high score may go past the usual day-move limits
+RUNNER_MIN = float(os.getenv("RUNNER_MIN", "70"))                  # the score a stock needs for that
+RUNNER_CAP = float(os.getenv("RUNNER_CAP", "8"))                   # and the most it may have moved, percent
+RUNNER_MIN_MOVE = float(os.getenv("RUNNER_MIN_MOVE", "1.0"))       # only stocks that moved at least this much are scored and logged
+RUNNER_CHECKS = ("09:25", "09:35", "09:45", "10:00", "10:15", "11:00", "12:00", "13:30")   # when the day's scores are written to the log
+RUNNER_PROFILE = [(555, 0.0), (565, 0.07), (570, 0.09), (585, 0.14), (600, 0.19), (630, 0.27), (660, 0.34), (720, 0.46), (780, 0.57), (840, 0.69), (900, 0.85), (930, 1.0)]   # minute of the day -> share of the day's volume normally traded by then (an estimate)
+RUN = {"t": 0.0, "v": {}, "done": set(), "fin": set()}
+
+
+def _vol_frac(mins):
+    p = RUNNER_PROFILE
+    if mins <= p[0][0]:
+        return p[0][1]
+    for (a, fa), (b, fb) in zip(p, p[1:]):
+        if mins <= b:
+            return fa + (fb - fa) * (mins - a) / (b - a)
+    return 1.0
+
+
+def runner_features(r, st, sec_avg):
+    """The figures behind the score for one stock, or None when something needed is missing."""
+    price = float(r.get("ltp") or r.get("close") or 0)
+    pc, m = r.get("prev_close"), r.get("ltp_chg", r.get("chg"))
+    if not (price and pc and m is not None and st):
+        return None
+    sg = 1 if m > 0 else -1
+    hi, lo, op = max(r.get("d_hi") or price, price), min(r.get("d_lo") or price, price), r.get("d_open")
+    n = ist_now()
+    frac = max(_vol_frac(n.hour * 60 + n.minute), 0.03)
+    vol = r.get("vol")
+    f = {"move": round(float(m), 2)}
+    f["rvol"] = round(vol / (st["avg_vol"] * frac), 2) if vol and st.get("avg_vol", 0) > 0 else None   # volume so far against what is normal by this time
+    gap = (op / pc - 1) * 100 if op else None
+    f["gap"] = None if gap is None else round(gap, 2)
+    f["gap_held"] = bool(gap is not None and abs(gap) >= 0.5 and gap * sg > 0 and ((lo > pc) if sg > 0 else (hi < pc)))   # opened away from yesterday's close and never went back
+    f["ext"] = round((price - lo) / (hi - lo) if sg > 0 else (hi - price) / (hi - lo), 2) if hi > lo else None   # 1 = at the day's extreme in the move's direction
+    f["brk"] = bool(st.get("hi20") and price >= st["hi20"]) if sg > 0 else bool(st.get("lo20") and price <= st["lo20"])   # past the 20 day high (low)
+    f["narrow"] = bool(st.get("pd_rng_pct") and st.get("avg_rng_pct") and st["pd_rng_pct"] < 0.7 * st["avg_rng_pct"])   # yesterday was a narrow day
+    f["range_x"] = round(abs(m) / st["avg_rng_pct"], 2) if st.get("avg_rng_pct") else None   # how many usual daily ranges it has covered
+    sa = sec_avg.get(r.get("sector"))
+    f["sector"] = None if sa is None else round(sa, 2)
+    pers = None
+    try:
+        with LIVE_LOCK:
+            cs = dict(DELTA5.get(r["symbol"]) or {})
+        ks = sorted(cs)[:-1][-6:]   # the last finished 5 minute candles
+        if len(ks) >= 3:
+            pers = sum(1 for k in ks if (cs[k][0] - cs[k][1]) * sg > 0) / len(ks)
+    except Exception:
+        pers = None
+    f["pers"] = None if pers is None else round(pers, 2)   # share of the last candles whose delta went the way of the move
+    return f
+
+
+def runner_score(f):
+    s = 30 * min((f.get("rvol") or 0) / 3, 1)
+    s += 10 if f.get("gap_held") else 0
+    if f.get("ext") is not None:
+        s += 15 * max(0.0, min((f["ext"] - 0.5) / 0.5, 1.0))
+    s += 15 * (f.get("pers") or 0)
+    s += 10 if f.get("brk") else 0
+    s += 5 if f.get("narrow") else 0
+    sa, mv = f.get("sector"), f.get("move") or 0
+    s += 10 if (sa is not None and sa * mv > 0 and abs(sa) >= 0.5) else 0
+    s += 5 * min(abs(mv) / 3, 1)
+    return round(s, 1)
+
+
+def runner_scores():
+    """{symbol: {score, side, feats}} for the stocks that have moved at least RUNNER_MIN_MOVE today. Cached for 20 seconds. Empty before 09:30 and when the data is not there."""
+    if time.time() - RUN["t"] < 20:
+        return RUN["v"]
+    out = {}
+    try:
+        n = ist_now()
+        if RUNNER_ON and n.weekday() < 5 and n.hour * 60 + n.minute >= 565:   # from 09:25, when the autopilots start taking entries
+            with LOCK:
+                rows = list(STATES["5m"]["rows"])
+                d1 = {r["symbol"]: (r.get("bt") or None) for r in STATES["1d"]["rows"]}
+            rows = [r for r in apply_live(rows) if r.get("type") != "index" and r["symbol"] not in INDICES and r["symbol"] not in SCANNER_EXCLUDE]
+            grp = {}
+            for r in rows:
+                c_ = r.get("ltp_chg", r.get("chg"))
+                if c_ is not None and r.get("sector") not in (None, "Others", "Indices"):
+                    grp.setdefault(r["sector"], []).append(c_)
+            sec_avg = {k: sum(v) / len(v) for k, v in grp.items() if len(v) >= 2}
+            for r in rows:
+                m = r.get("ltp_chg", r.get("chg"))
+                if m is None or abs(m) < RUNNER_MIN_MOVE:
+                    continue
+                f = runner_features(r, d1.get(r["symbol"]), sec_avg)
+                if f:
+                    out[r["symbol"]] = {"score": runner_score(f), "side": "BUY" if m > 0 else "SELL", "feats": f}
+    except Exception as e:
+        print("runner scores:", type(e).__name__, e, flush=True)
+    RUN.update(t=time.time(), v=out)
+    return out
+
+
+def runner_over_cap(sym, m):
+    """True when the day-move limits may be passed for this stock: the lift is on, the score is high enough and it has not moved more than RUNNER_CAP."""
+    if not (RUNNER_LIFT and RUNNER_ON) or abs(m) > RUNNER_CAP:
+        return False
+    return ((runner_scores().get(sym) or {}).get("score") or 0) >= RUNNER_MIN
+
+
+def runner_tick():
+    """Called by the Signals loop: writes the day's scores to the log at the check times, and the closing move once the market is shut."""
+    if not RUNNER_ON:
+        return
+    n = ist_now()
+    if n.weekday() >= 5:
+        return
+    today, mins = n.strftime("%Y-%m-%d"), n.hour * 60 + n.minute
+    for chk in RUNNER_CHECKS:
+        cm = int(chk[:2]) * 60 + int(chk[3:])
+        if cm <= mins < cm + 20 and (today, chk) not in RUN["done"]:
+            RUN["done"].add((today, chk))
+            if q("SELECT 1 FROM runner_log WHERE day=? AND hm=? LIMIT 1", (today, chk)):
+                continue
+            for sym, v in runner_scores().items():
+                x("INSERT INTO runner_log(day, sym, hm, side, move, score, feats) VALUES(?,?,?,?,?,?,?) ON CONFLICT(day, sym, hm) DO NOTHING",
+                  (today, sym, chk, v["side"], v["feats"]["move"], v["score"], json.dumps(v["feats"])))
+    if 935 <= mins < 990 and today not in RUN["fin"]:
+        RUN["fin"].add(today)
+        runner_finalize(today)
+
+
+def runner_finalize(today):
+    """The closing move and the furthest the stock went (from the previous close) for every row the log holds for today."""
+    rows = q("SELECT sym, hm, side FROM runner_log WHERE day=? AND close_move IS NULL", (today,))
+    if not rows:
+        return 0
+    with LOCK:
+        cur = {r["symbol"]: r for r in apply_live(list(STATES["5m"]["rows"]))}
+    k = 0
+    for r in rows:
+        c = cur.get(r["sym"])
+        if not c or not c.get("prev_close"):
+            continue
+        m = c.get("ltp_chg", c.get("chg"))
+        ext = c.get("d_hi") if r["side"] == "BUY" else c.get("d_lo")
+        if m is None:
+            continue
+        mfe = None if not ext else round((float(ext) / float(c["prev_close"]) - 1) * 100, 2)
+        x("UPDATE runner_log SET close_move=?, mfe=? WHERE day=? AND sym=? AND hm=?", (round(float(m), 2), mfe, today, r["sym"], r["hm"]))
+        k += 1
+    return k
+
+
+def runner_report():
+    """What the log says so far: how often stocks at each score ended the day 5% or more in their direction, and the same for each feature."""
+    rows = q("SELECT day, sym, hm, side, move, score, feats, close_move, mfe FROM runner_log WHERE close_move IS NOT NULL")
+    def stat(sel):
+        n = len(sel)
+        if not n:
+            return {"n": 0}
+        sg = lambda r: 1 if r["side"] == "BUY" else -1
+        h5 = sum(1 for r in sel if r["close_move"] * sg(r) >= 5)
+        h3 = sum(1 for r in sel if r["close_move"] * sg(r) >= 3)
+        mf = [r["mfe"] * sg(r) for r in sel if r["mfe"] is not None]
+        return {"n": n, "h5": round(h5 / n * 100), "h3": round(h3 / n * 100), "mfe": round(sum(mf) / len(mf), 1) if mf else None}
+    fe = []
+    for r in rows:
+        try:
+            fe.append((r, json.loads(r["feats"] or "{}")))
+        except ValueError:
+            pass
+    feat = {"volume pace 2x or more": lambda f: (f.get("rvol") or 0) >= 2, "gap held": lambda f: bool(f.get("gap_held")), "at the day's extreme": lambda f: (f.get("ext") or 0) >= 0.8,
+            "past the 20 day high or low": lambda f: bool(f.get("brk")), "delta persistent": lambda f: (f.get("pers") or 0) >= 0.67, "yesterday narrow": lambda f: bool(f.get("narrow")),
+            "sector agrees": lambda f: f.get("sector") is not None and f["sector"] * (f.get("move") or 0) > 0 and abs(f["sector"]) >= 0.5}
+    return {"days": len({r["day"] for r in rows}), "all": stat(rows),
+            "bands": [{"band": b, **stat([r for r in rows if lo <= r["score"] < hi])} for b, lo, hi in (("70 and above", 70, 1000), ("50 to 70", 50, 70), ("below 50", -1, 50))],
+            "features": [{"feature": k, **stat([r for r, f in fe if fn(f)])} for k, fn in feat.items()]}
 
 
 # ── Signals tab: one shared feed of manual trades for every Swing member (Autopilot and Commodity only add their own tab).
@@ -14406,6 +14641,14 @@ def sg_build():
                 one = {min(l_)[1] for l_ in firsts.values()}
                 SG["keep"] = {k_: v_ for k_, v_ in SG["keep"].items() if v_.get("cat") != "stock" or (
                     k_ in one and v_.get("tf") == QUAL_TF and (_hm(v_.get("time")) or "00:00") <= QUAL_LAST and (stop_pct(v_) or 0) <= QUAL_MAX_STOP)}
+                SG["keep"] = {k_: v_ for k_, v_ in SG["keep"].items() if v_.get("cat") != "stock" or v_.get("side") not in ("BUY", "SELL") or nifty_allows(v_["side"])}   # against NIFTY's direction
+            if FUT_SECTORS:   # futures rows saved before the sector rule: only the ones the rule would list now stay (skipped when no mover can be read, so a data gap does not wipe the list)
+                try:
+                    mov_ = id_movers()[0]
+                except Exception:
+                    mov_ = {}
+                if mov_:
+                    SG["keep"] = {k_: v_ for k_, v_ in SG["keep"].items() if v_.get("cat") != "future" or (mov_.get(v_.get("symbol")) or {}).get("side") == v_.get("side")}
         except Exception:
             SG["keep"] = {}
     parts, errs = {}, []
@@ -14473,6 +14716,7 @@ def sg_loop():
                 SG_DAILY["tried"] = time.time()   # one try every two minutes at most
                 threading.Thread(target=sg_daily_load, daemon=True).start()
             sg_build()
+            runner_tick()
         except Exception as e:
             print("signals loop:", e, flush=True)
         time.sleep(15 if market_open_now() else 120)
@@ -17131,6 +17375,10 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
   <div class="sub" id="mailNote">Checking…</div>
   <div class="botrow" style="gap:8px;align-items:center"><input id="mailTo" type="email" placeholder="Send a test email to" aria-label="Test email address" style="max-width:260px"><button class="btn go" id="mailGo">Send test email</button></div>
   <div class="sub" id="mailMsg"></div></div>
+ <div class="card"><h3>Runner watch</h3>
+  <div class="sub" id="runNote">Checking…</div>
+  <div class="wrap"><table><thead><tr><th>Stock</th><th>Score</th><th>Move</th><th>Volume pace</th><th>Gap held</th><th>At extreme</th><th>20d break</th><th>Delta</th><th>Sector</th></tr></thead><tbody id="runBody"></tbody></table></div>
+  <div class="sub" id="runRep"></div></div>
  <div class="card"><h3>Order IP</h3>
   <div class="sub">Dhan accepts order calls only from the addresses saved in its Static IP Setting. With ORDER_PROXY (or QUOTAGUARDSTATIC_URL) set, orders go out through the proxy; everything else goes out directly.</div>
   <div class="botrow"><button class="btn go" id="oipGo">Check order IP</button></div>
@@ -18784,6 +19032,11 @@ async function loadOverview(){const d=await (await api("/api/admin/overview")).j
  const t=$("admOrd");if(!d.orders.length){t.innerHTML=`<tbody><tr><td class="empty" style="text-align:left">No orders have been placed today.</td></tr></tbody>`;return}
  t.innerHTML=`<thead><tr><th>Time</th><th>User</th><th>Instrument</th><th>Side</th><th>Qty</th><th>Price</th><th>Status</th><th>Broker</th></tr></thead><tbody>`+d.orders.map(o=>`<tr><td>${esc(o.time)}</td><td>${esc(o.username)}</td><td>${esc(o.label)}${o.is_exit?" (stop-loss)":""}</td><td>${esc(o.side)}</td><td>${o.qty}</td><td>${o.order_type==="LIMIT"?f2(o.price):o.avg_price?f2(o.avg_price):"Market"}</td><td>${esc(o.status)}</td><td>${esc(o.broker||"paper")}</td></tr>`).join("")+"</tbody>"}
 async function loadSession(){try{const d=await (await api("/api/admin/session")).json();if(d.error)return;$("ssNote").textContent=(d.override?`Special session open today ${d.override.start} to ${d.override.end}. `:"")+(d.env.length?`From settings: ${d.env.join(", ")}. `:"")+(d.open_now?"The market counts as open right now.":"The market counts as closed right now.")}catch(e){}}
+async function loadRunners(){try{const d=await (await api("/api/admin/runners")).json();if(d.error){$("runNote").textContent=d.error;return}
+ $("runNote").textContent=(d.on?"Scores stocks that moved at least 1% by how likely they are to run 5% or more today. Written to a log at "+d.checks.join(", ")+" and closed out after the market. ":"Switched off (RUNNER_ON=0). ")+(d.lift?"A score of "+d.min+" or more may pass the day-move limits, up to "+d.cap+"%.":"It does not change any trading rule (RUNNER_LIFT is off).");
+ $("runBody").innerHTML=(d.today||[]).map(r=>`<tr><td><b>${esc(r.symbol)}</b> <small>${r.side}</small></td><td>${r.score}</td><td>${r.move>0?"+":""}${r.move}%</td><td>${r.rvol==null?"–":r.rvol+"x"}</td><td>${r.gap_held?"yes":"–"}</td><td>${r.ext==null?"–":r.ext}</td><td>${r.brk?"yes":"–"}</td><td>${r.pers==null?"–":Math.round(r.pers*100)+"%"}</td><td>${r.sector==null?"–":(r.sector>0?"+":"")+r.sector+"%"}</td></tr>`).join("")||'<tr><td colspan="9" class="sub">Nothing scored yet today.</td></tr>';
+ const p=d.report||{},ln=x=>x.n?`${x.n} rows, ${x.h5}% ended 5%+ their way, ${x.h3}% 3%+`:"no rows yet";
+ $("runRep").innerHTML=p.days?`<b>Log: ${p.days} day${p.days>1?"s":""}.</b> All: ${ln(p.all)}.<br>`+(p.bands||[]).map(b=>`Score ${b.band}: ${ln(b)}`).join("<br>")+"<br>"+(p.features||[]).map(f=>`${esc(f.feature)}: ${ln(f)}`).join("<br>"):"The log fills from the next market day. After about 10 days it shows which conditions really pick the 5% runners."}catch(e){$("runNote").textContent="Could not load."}}
 async function loadMail(){try{const d=await (await api("/api/admin/mail")).json();if(d.error){$("mailNote").textContent=d.error;return}
  $("mailNote").innerHTML=d.on?`<b style="color:var(--buy)">On.</b> New people must enter a 6 digit code sent to their email before the account is made. Mail server port ${esc(d.port)}${d.user?"":", no SMTP_USER set"}${d.pass?"":", no SMTP_PASS set"}.`:`<b style="color:var(--sell)">Off.</b> ${!d.host?"SMTP_HOST is not set on the server, so sign-up cannot send a code. Add the SMTP settings in Render, save, and wait for the restart.":!d.verify_flag?"EMAIL_VERIFY is set to 0.":"Sign-up cannot send a code."} Until then, new addresses are saved as not verified.`}catch(e){}}
 document.addEventListener("click",async e=>{if(e.target&&e.target.id==="mailGo"){const b=e.target;b.disabled=true;$("mailMsg").textContent="Sending…";const d=await post("/api/admin/mail/test",{to:$("mailTo").value});$("mailMsg").textContent=d.error||"Sent. Check the inbox and the spam folder.";b.disabled=false}});
@@ -18890,7 +19143,7 @@ async function memCheck(){const n=$("memNote");n.textContent="Checking…";try{c
  memPlot(d);n.innerHTML=`Memory <b>${d.rss} MB</b>`+(d.limit?` of ${d.limit} MB (<b>${d.pct}%</b>)`:" (the limit is not visible here)")+`, peak ${d.peak} MB. Threads ${d.threads}. Caches dropped ${d.purges} times`+(d.last_purge?` (last at ${d.last_purge})`:"")+`.<br>`+Object.entries(d.caches).map(([k,v])=>`${esc(k)} <b>${v}</b>`).join(" · ")}catch(e){n.textContent="Could not read it."}}
 async function srcSet(w){const d=await post("/api/admin/source",{source:w});if(d.error)$("srcNote").textContent=d.error;else loadSource()}
 async function ssSet(b){const d=await post("/api/admin/session",b);if(d.error)$("ssNote").textContent=d.error;else loadSession()}
-async function loadUsers(){admCopyLoad();loadSession();loadSource();loadMail();loadOverview();const d=await (await api("/api/admin/users")).json();if(d.error){$("admNote").textContent=d.error;return}users=d.users;renderUsers()}
+async function loadUsers(){admCopyLoad();loadSession();loadSource();loadMail();loadRunners();loadOverview();const d=await (await api("/api/admin/users")).json();if(d.error){$("admNote").textContent=d.error;return}users=d.users;renderUsers()}
 function renderUsers(){const bn=(me&&me.broker_names)||{};
  $("usrTable").innerHTML=`<thead><tr><th>User</th><th>Name</th><th>Email</th><th>Mobile</th><th>Referral</th><th>Joined</th><th>Role</th><th>Active</th><th>Live trading</th><th>Brokers</th><th>Order PIN</th><th></th></tr></thead><tbody>`+users.map(u=>`<tr><td><b>${esc(u.username)}</b></td><td>${u.profile?esc(u.profile.name):'<span class="sub">–</span>'}</td><td>${u.email?esc(u.email)+(u.profile&&!u.profile.email_ok?' <span class="sub" title="No verification was possible">(not verified)</span>':' <span title="Verified">✓</span>'):'<span class="sub">–</span>'}</td><td>${u.profile&&u.profile.mobile?esc(u.profile.mobile):'<span class="sub">–</span>'}</td><td>${u.profile&&u.profile.ref_code?esc(u.profile.ref_code)+(u.profile.referrer?' <span class="sub">('+esc(u.profile.referrer)+')</span>':''):'<span class="sub">–</span>'}</td><td>${esc((u.created||"").slice(0,10))}</td><td>${u.role}</td><td><input type="checkbox" data-act="active" data-id="${u.id}" ${u.active?"checked":""} aria-label="Active"></td><td><input type="checkbox" data-act="live" data-id="${u.id}" ${u.live_allowed?"checked":""} aria-label="Live trading"></td><td>${u.brokers.map(b=>esc(bn[b]||b)).join(", ")||"–"}</td><td>${u.pin_set?"Set":"Not set"}</td><td><button class="mini" data-act="limits" data-id="${u.id}">Limits</button> <button class="mini" data-act="role" data-id="${u.id}">Make ${u.role==="admin"?"user":"admin"}</button> <button class="mini" data-act="reset" data-id="${u.id}">Reset password</button> <button class="mini" data-act="del" data-id="${u.id}">Delete</button></td></tr>`).join("")+"</tbody>"}
 $("usrTable").onchange=async e=>{const c=e.target.closest("input[data-act]");if(!c)return;

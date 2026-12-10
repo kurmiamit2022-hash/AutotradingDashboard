@@ -692,3 +692,29 @@ The Signals page keeps the day's earlier trades so they survive a restart. Rows 
 
 ## Build 2026-12-10x: follow NIFTY's direction on manual signals
 Stock option and futures manual signals (the autopilot lists, the Signals page and the alerts) now only show buys while NIFTY is up on the day and only sells while it is down. While NIFTY is flat (inside AUTO_SENT_MIN, 0.1% by default) or its change is unknown, both sides are shown. Trades the autopilot already took stay. Set QUAL_NIFTY=0 to switch this off. The autopilot's own trading rules are unchanged (AUTO_SENT is still off).
+
+## Build 2026-12-10y: futures follow NIFTY's direction too
+The Swing and Intraday futures autopilots now enter a buy only while NIFTY is up on the day and a sell only while it is down, the same as the manual lists. While NIFTY is flat (inside AUTO_SENT_MIN, 0.1%) or its change is unknown, both sides are allowed. This applies on every chart, including the daily one, and to the futures lists, the Signals page and the alerts. Positions already held, and rolls of them, are not affected. Set FUT_NIFTY=0 to switch it off for futures. QUAL_NIFTY still controls stock options only.
+
+## Build 2026-12-10z: the older-rules stock list follows NIFTY too
+The stock options "older rules" view of the manual list now follows NIFTY's direction as well. Every place that shows manual stock option or futures signals now applies the same direction rule: the autopilot lists (both views), the Signals page and the alerts. The NIFTY, SENSEX, commodity and spread lists have their own strategies and are not gated by NIFTY's direction.
+
+## Build 2026-12-10aa: futures use the stock options autopilot's sector rule
+The Swing futures autopilot, its manual list, the Signals page and the alerts now trade the same stocks as the stock options autopilot (the Intraday autopilot already did):
+- NIFTY up (at least +0.1%): the best 2 sectors give buys and the worst 1 gives sells.
+- NIFTY down (at least -0.1%): the worst 2 sectors give sells and the best 1 gives buys.
+- NIFTY flat: the best 1 sector gives buys and the worst 1 gives sells.
+- The stock must have moved 1.8% to 3.6% the same way as its sector (AUTO_MOM_PCT, AUTO_MOM_MAX), on top of the futures day-move band (1.5% to 3.0%).
+- This applies on every chart, including the daily one. Index futures, open positions and rolls are not held back. When no stock qualifies, no new entry is taken and the reason shows in the panel.
+- The sector rule replaces the strict "buys only while NIFTY is up" rule added in build y. That rule is now off by default (FUT_NIFTY=1 brings it back). FUT_SECTORS=0 switches the sector rule off.
+
+## Build 2026-12-10ab: today's saved rows follow the new rules after a restart
+When the server starts, the Signals page now also clears the day's saved rows that the newer rules would not list: stock option rows against NIFTY's direction, and futures rows that are not movers of the leading or lagging sectors (skipped if no mover can be read, so a data gap does not wipe the list). The autopilot manual lists were already filtered each time they are shown. Trades the autopilot actually took are never removed. NIFTY's direction and the sector movers are judged by their values at the time of the restart, not when each signal fired.
+
+## Build 2026-12-10ac: runner score and day-close log
+- Stocks that moved 1% or more are scored 0 to 100 on how likely they are to run 5%+ today: volume pace against normal for the time (30), gap held (10), at the day's extreme (15), delta persistence over the last 6 five-minute candles (15), past the 20-day high/low (10), narrow prior day (5), sector agrees (10), move speed (5). The weights are estimates until the log can fit them.
+- The scores start at 09:25 and are written to table `runner_log` at 09:25, 09:35, 09:45, 10:00, 10:15, 11:00, 12:00 and 13:30 (build 2026-12-10ad). After the close (15:35 on) each row gets the closing move and the furthest move (from the previous close).
+- Admin page: new "Runner watch" card (today's top scores, and once there is data, the share that ended 5%+ and 3%+ by score band and by condition). Endpoint `/api/admin/runners`.
+- No trading rule changes. `RUNNER_LIFT=1` (off by default) lets a stock with score >= `RUNNER_MIN` (70) go past the stock autopilot's move cap and the futures band, up to `RUNNER_CAP` (8%).
+- Settings: `RUNNER_ON` (1), `RUNNER_LIFT` (0), `RUNNER_MIN`, `RUNNER_CAP`, `RUNNER_MIN_MOVE` (1.0).
+- Daily stats now also carry the 20-day low and the prior-day / average range.
