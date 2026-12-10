@@ -2473,7 +2473,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-10v"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-10w"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -14385,6 +14385,14 @@ def sg_build():
         SG["day"], SG["seen"], SG["saved"] = today, {}, {}
         try:
             SG["keep"] = {k: v for k, v in manual_load(0, "sg", today).items() if (v.get("cat") != "stock" or v.get("v") == 2) and not (v.get("cat") == "swing" and v.get("cash") and v.get("side") == "SELL")}   # the day's trades survive a restart (stock rows saved by an older build are dropped)
+            if QUAL_ON:   # stock rows saved before the quality rules (15 minute, late, wide stop, a second one for the same stock) are dropped too
+                firsts = {}
+                for k_, v_ in SG["keep"].items():
+                    if v_.get("cat") == "stock":
+                        firsts.setdefault(v_.get("symbol"), []).append((v_.get("time") or "99:99", k_))
+                one = {min(l_)[1] for l_ in firsts.values()}
+                SG["keep"] = {k_: v_ for k_, v_ in SG["keep"].items() if v_.get("cat") != "stock" or (
+                    k_ in one and v_.get("tf") == QUAL_TF and (_hm(v_.get("time")) or "00:00") <= QUAL_LAST and (stop_pct(v_) or 0) <= QUAL_MAX_STOP)}
         except Exception:
             SG["keep"] = {}
     parts, errs = {}, []

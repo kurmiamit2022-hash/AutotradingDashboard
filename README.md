@@ -686,3 +686,6 @@ One set of rules now feeds the autopilot's manual list, the alerts and the Signa
 - Settings (Render environment, all optional): QUAL_ON=0 switches all of this off; QUAL_TF (5m), QUAL_LAST (10:15), QUAL_MAX_STOP (1.5), QUAL_BEST_N (5), QUAL_ALERT_BEST=0 to alert for every trade that passes.
 - The autopilot's own trading rules are not changed. Only what is listed and alerted is.
 - Check on the 20 days of replay (13 Oct to 9 Nov): 48 signals a day became about 4; the 53 of those that had results averaged +0.49 R against +0.15 R for all 96. The sample is small and the weighting of the Best score is an estimate, not a fitted result.
+
+## Build 2026-12-10w: older rows are cleaned up too
+The Signals page keeps the day's earlier trades so they survive a restart. Rows saved before the quality rules (15 minute ones, ones after the cutoff, ones with a stop wider than 1.5%, and a second signal for the same stock) are now dropped when the server starts, so "Earlier today" shrinks as well as the live list. The entry cutoff is 10:15 (QUAL_LAST).
