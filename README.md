@@ -732,3 +732,7 @@ When the server starts, the Signals page now also clears the day's saved rows th
 
 ## Build 2026-12-11c
 - Tab rail: the tab under the mouse lifts a little, gets a soft brass tint and a brass line that grows underneath, while the other tabs fade back. The tabs also slide in once when the page opens. Reduced-motion users get none of it.
+
+## Build 2026-12-11d: Monthly chart option
+- A "Monthly" button now sits beside 5 min / 15 min / Daily on the chart window and the chart popup (the Left/Right arrow keys include it). Monthly candles are joined from 10 years of daily candles, dated by each month's first trading day, and the month still running is drawn. The chandelier, EMA and signal markers are drawn on them as on the other timeframes.
+- Monthly is for charts only. No list is scanned on it, so signals, alerts and autopilots are unchanged. It needs 36 months of history (about 3 years). Sector charts and the commodity list do not offer it.

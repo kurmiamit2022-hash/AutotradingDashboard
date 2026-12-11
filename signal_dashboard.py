@@ -51,7 +51,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 # ── Settings: keep these equal to the indicator's inputs ──
 BASE_TFS = ["5m", "15m", "1d"]       # the timeframes every part of the app works with
 INTERVALS = BASE_TFS + ["1w"]         # plus Weekly, which only the SWING view uses; it is scanned on demand and built from the daily candles
-DAYLIKE = ("1d", "1w")                # timeframes made of whole days
+DAYLIKE = ("1d", "1w", "1M")          # timeframes made of whole days
+CHART_TFS = ("1M",)                   # Monthly: only charts show it (built from 10 years of daily candles); no list is scanned on it
 YF_IV = {"1w": "1wk"}                 # Yahoo's name for Weekly
 DEFAULT_INTERVAL = os.getenv("INTERVAL", "15m")
 if DEFAULT_INTERVAL not in INTERVALS:
@@ -74,11 +75,12 @@ HOST = os.getenv("HOST", "127.0.0.1")
 OPTION_TTL = int(os.getenv("OPTION_TTL", "120"))                 # seconds an option chain stays cached
 STRIKES_EACH_SIDE = int(os.getenv("STRIKES_EACH_SIDE", "25"))       # strikes shown above and below the money (set STRIKES_EACH_SIDE in Render to change)
 
-PERIODS = {"5m": "30d", "15m": "60d", "1d": "2y", "1w": "6y"}
+PERIODS = {"5m": "30d", "15m": "60d", "1d": "2y", "1w": "6y", "1M": "10y"}
 STEP = {"5m": pd.Timedelta(minutes=5), "15m": pd.Timedelta(minutes=15), "1h": pd.Timedelta(hours=1)}
 IST = "Asia/Kolkata"
 MIN_BARS = 150
 MIN_BARS_WEEKLY = 100   # Weekly has far fewer candles to go on
+MIN_BARS_MONTHLY = 36   # and Monthly even fewer (three years)
 
 DEFAULT_SYMBOLS = [
     "360ONE", "ABB", "ABCAPITAL", "ADANIENSOL", "ADANIENT",
@@ -341,7 +343,9 @@ def drop_forming(df, interval):
         return df
     now = pd.Timestamp.now(tz=IST)
     last = df.index[-1]
-    if interval == "1w":   # the week is still running until Friday's close (`last` is the week's first trading day)
+    if interval == "1M":   # the month is still running until its last trading day closes
+        forming = now.to_period("M") <= last.to_period("M") and now < (last + pd.offsets.MonthEnd(0)).normalize() + pd.Timedelta(hours=15, minutes=30)
+    elif interval == "1w":   # the week is still running until Friday's close (`last` is the week's first trading day)
         fri = (last + pd.Timedelta(days=4 - last.weekday())).normalize() + pd.Timedelta(hours=15, minutes=30)
         forming = now < fri
     elif interval == "1d":
@@ -531,7 +535,7 @@ def _analyse(symbol, df, interval):
     if CONFIRMED_ONLY and not getattr(POT_MODE, "on", False):
         df = drop_forming(df, interval)
     n = len(df)
-    if n < (MIN_BARS_WEEKLY if interval == "1w" else MIN_BARS):
+    if n < _min_bars(interval):
         return None
 
     close = df["Close"]
@@ -1589,6 +1593,22 @@ def add_today_candle(sym, sid, seg, kind, df, now):
         return df
 
 
+def _min_bars(tf):
+    return MIN_BARS_MONTHLY if tf == "1M" else MIN_BARS_WEEKLY if tf == "1w" else MIN_BARS
+
+
+def monthly_candles(dd):
+    """Daily candles joined into calendar months, dated by the month's first trading day. The month still running is included."""
+    if dd is None or dd.empty:
+        return dd
+    idx = pd.DatetimeIndex(dd.index)
+    g = dd.groupby(idx.to_period("M"))
+    out = pd.DataFrame({"Open": g["Open"].first(), "High": g["High"].max(), "Low": g["Low"].min(), "Close": g["Close"].last(),
+                        "Volume": g["Volume"].sum() if "Volume" in dd else 0.0})
+    out.index = pd.DatetimeIndex([idx[idx.to_period("M") == p][0] for p in out.index])
+    return out.dropna(subset=["Open", "High", "Low", "Close"])
+
+
 def weekly_candles(sym, dd):
     """Daily candles joined into weekly ones, dated by the week's first trading day. The week still running is included (it is dropped as unfinished until Friday's close)."""
     if dd is None or dd.empty:
@@ -2477,7 +2497,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-11c"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-11d"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -10350,7 +10370,7 @@ def lw_js(request: Request):
 # ── Chart popup: candles, EMA, Chandelier line, signal markers and the latest signal's levels ──
 CHART_CACHE = {}
 FRAME_CACHE = {}   # (symbol, tf, futures) -> (time, candles as fetched): a symbol's history is asked from the broker once, not for every click
-FRAME_TTL = {"5m": 40, "15m": 60, "1d": 600, "1w": 900}
+FRAME_TTL = {"5m": 40, "15m": 60, "1d": 600, "1w": 900, "1M": 1800}
 
 
 def chart_frame(symbol, tf, fut):
@@ -10360,11 +10380,12 @@ def chart_frame(symbol, tf, fut):
     if hit and time.time() - hit[0] < FRAME_TTL.get(tf, 60) * (4 if bg else 1):
         return hit[1].copy()
     t0 = time.time()
+    ftf = "1d" if tf == "1M" else tf   # Monthly is joined from daily candles
     if fut:
         if not bg:   # a list's short charts wait their turn; a chart someone opened goes first
             _PRIO.on = True; _PRIO_N[0] += 1
         try:
-            df = dhan_candles(symbol, tf, _days(PERIODS[tf]), fut=True)
+            df = dhan_candles(symbol, ftf, _days(PERIODS[tf]), fut=True)
         finally:
             if not bg:
                 _PRIO.on = False; _PRIO_N[0] -= 1
@@ -10372,7 +10393,7 @@ def chart_frame(symbol, tf, fut):
         if not bg:
             _PRIO.on = True; _PRIO_N[0] += 1
         try:
-            got, errs = dhan_frames([symbol], tf, _days(PERIODS[tf]))
+            got, errs = dhan_frames([symbol], ftf, _days(PERIODS[tf]))
         finally:
             if not bg:
                 _PRIO.on = False; _PRIO_N[0] -= 1
@@ -10381,14 +10402,18 @@ def chart_frame(symbol, tf, fut):
             raise DhanDataError(errs[0])
     else:
         import yfinance as yf
-        df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(tf, tf), auto_adjust=False, progress=False)
+        df = yf.download(yf_ticker(symbol), period=PERIODS[tf], interval=YF_IV.get(ftf, ftf), auto_adjust=False, progress=False)
     DHAN_STAT["chart_s"] = round(time.time() - t0, 1)
+    if tf == "1M" and df is not None and not df.empty:
+        if getattr(df.columns, "nlevels", 1) > 1:
+            df.columns = df.columns.get_level_values(0)
+        df = monthly_candles(df)
     if df is not None and not df.empty:
         if len(FRAME_CACHE) > 120:
             FRAME_CACHE.clear()
         FRAME_CACHE[k] = (time.time(), df.copy())
     return df
-CHART_BARS = {"5m": 400, "15m": 400, "1d": 500, "1w": 400}
+CHART_BARS = {"5m": 400, "15m": 400, "1d": 500, "1w": 400, "1M": 240}
 CHART_BARS_N = 500
 
 
@@ -10474,12 +10499,12 @@ def chart_data(symbol, tf, at=0, fut=False):
     df = df.dropna(subset=["Close", "High", "Low", "Open"]).copy()
     row = analyse(symbol, df.copy(), tf)  # same rules as the main signal list, so the chart always agrees with it
     df.index = df.index.tz_localize("UTC").tz_convert(IST) if df.index.tz is None else df.index.tz_convert(IST)
-    if CONFIRMED_ONLY:
+    if CONFIRMED_ONLY and tf != "1M":   # the running month stays on the Monthly chart
         df = drop_forming(df, tf)
     if tf == "1d":
         df = live_daily_candle(symbol, df, fut)   # today's candle, still forming, so the Daily chart is live during the session
     n = len(df)
-    if n < (MIN_BARS_WEEKLY if tf == "1w" else MIN_BARS) or not row:
+    if n < _min_bars(tf) or not row:
         return None
     c = df["Close"].to_numpy(float)
     ls, ss, d, atr = chandelier(df)
@@ -10766,7 +10791,7 @@ def api_ltp(symbol: str):
 @app.get("/api/chart")
 def api_chart(symbol: str, tf: str = DEFAULT_INTERVAL, at: int = 0, inst: str = "stock", bg: int = 0):
     symbol = symbol.upper().strip()
-    if tf not in INTERVALS:
+    if tf not in INTERVALS and tf not in CHART_TFS:
         tf = DEFAULT_INTERVAL
     if not re.fullmatch(r"[A-Z0-9&\-]{1,20}", symbol) or (symbol not in UNIVERSE and symbol not in INDEX_YF and symbol not in COMMODITIES and symbol not in CASH_SET):
         return JSONResponse({"error": "Unknown symbol."}, status_code=400)
@@ -17664,7 +17689,7 @@ const colsStocks=[["symbol","Symbol"],["signal","Signal"],["status","Status"],["
 const colsFut=[["symbol","Symbol"],["signal","Signal"],["status","Status"],["signal_time","Signal candle"],["_t",""],["close","Spot"],["chg","Day %"],["entry","Entry"],["sl","SL"],["tp1","T1"],["tp2","T2"],["tp3","T3"],["tp4","T4"],["lot","Lot"],["fexp","Expiry"]];
 let secDir={},secDirKey="",data=null,sector="ALL",filter="ALL",q="",timer=null,tf=null,futInfo={},futLoaded=false;
 try{tf=localStorage.getItem("tf")}catch(e){}
-const tfName={"5m":"5 min","15m":"15 min","1d":"Daily","1w":"Weekly"};
+const tfName={"5m":"5 min","15m":"15 min","1d":"Daily","1w":"Weekly","1M":"Monthly"};
 const rank={BUY:0,SELL:1,"Open BUY":2,"Open SELL":2,"–":3};
 const fmt=n=>n==null?"–":n.toLocaleString("en-IN",{minimumFractionDigits:2,maximumFractionDigits:2});
 const curCols=()=>mode==="futures"?colsFut:colsStocks;
@@ -17846,14 +17871,14 @@ function cwShow(){cwDirs();if(!cw.ready){cw.ready=true;
  cwBuild();if(cw.sym&&!cw.view.includes(cw.sym)&&cwRows().some(r=>r.symbol===cw.sym)){$("cwQ").value="";$("cwShow").value="all";$("cwSec").value="ALL";cwBuild()}   // a filter (search, sector, signals only) must not hide the script that was asked for
  if(!cw.sym||!cw.view.includes(cw.sym))cw.sym=cw.view.includes("NIFTY")?"NIFTY":cw.view[0];cwPaintCtl();cwMark();cwLoad()}
 function cwPaintCtl(){$("cwInst").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.i===cw.inst));
- $("cwTf").innerHTML=["5m","15m","1d"].map(x=>`<button data-t="${x}" aria-pressed="${x===cw.tf}">${tfName[x]||x}</button>`).join("");
+ $("cwTf").innerHTML=["5m","15m","1d","1M"].map(x=>`<button data-t="${x}" aria-pressed="${x===cw.tf}">${tfName[x]||x}</button>`).join("");
  $("cwOpt").hidden=cw.inst!=="opt";{const idx=["NIFTY","BANKNIFTY","FINNIFTY","MIDCPNIFTY","NIFTYNXT50","SENSEX","BANKEX"].includes(cw.sym),no=idx&&cw.inst!=="opt",w=cw.inst==="opt"?(cw.side==="CE"?"Call":"Put"):cw.inst==="fut"?"futures":"shares";
   $("cwBuy").textContent="Buy "+w;$("cwSell").textContent="Sell "+w;$("cwBuy").disabled=$("cwSell").disabled=no;$("cwTrN").textContent=no?"Indices can only be traded through Futures or Option.":"Opens the order ticket. Nothing is sent until you confirm."}$("cwSide").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",b.dataset.r===cw.side));$("cwDays").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",+b.dataset.d===cw.days))}
 function cwTf(t){if(!t||t===cw.tf)return;cw.tf=t;cwSave();cwPaintCtl();cwLoad()}
 function cwPick(sym){if(!sym)return;cw.sym=sym;cw.exp="";cw.strike=null;cwSave();cwMark();clearTimeout(cw.t);cw.t=setTimeout(cwLoad,140)}
 function cwKey(e){if(mode!=="charts"||e.ctrlKey||e.metaKey||e.altKey)return;const el=document.activeElement,tg=el&&el.tagName;if(tg==="INPUT"||tg==="TEXTAREA"||tg==="SELECT"||$("chartDlg").open||$("optDlg").open)return;
  if(e.key==="ArrowDown"||e.key==="ArrowUp"){e.preventDefault();const i=cw.view.indexOf(cw.sym),n=cw.view.length;if(!n)return;cwPick(cw.view[Math.max(0,Math.min(n-1,(i<0?0:i+(e.key==="ArrowDown"?1:-1))))])}
- else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();const T=["5m","15m","1d"],i=T.indexOf(cw.tf);cwTf(T[Math.max(0,Math.min(2,i+(e.key==="ArrowRight"?1:-1)))])}}
+ else if(e.key==="ArrowLeft"||e.key==="ArrowRight"){e.preventDefault();const T=["5m","15m","1d","1M"],i=T.indexOf(cw.tf);cwTf(T[Math.max(0,Math.min(3,i+(e.key==="ArrowRight"?1:-1)))])}}
 function cwChain(sym){return chainFetch(sym,cw.exp,cw.tf)}
 let cwRecSym="";
 async function cwRecLoad(sym,quiet){if(!sym)return;if(!quiet){cw.rec=null;cwRecoPaint()}
@@ -18883,7 +18908,7 @@ function loadLW(){if(window.LightweightCharts)return Promise.resolve();
 function paintSecDir(){document.querySelectorAll("#sectors button[data-sec]").forEach(b=>{const d=secDir[b.dataset.sec],sn=b.querySelector(".sn");if(!d||!sn||sn.querySelector(".dir"))return;const i=document.createElement("i");i.className="dir "+d.direction;i.textContent=d.direction==="Up"?"▲":d.direction==="Down"?"▼":"◆";i.title="Sector direction: "+d.direction+", "+d.above_pct+"% of stocks above their trend line";sn.append(" ",i)})}
 let chSec=false;
 let chForce=null;
-function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(chForce&&chForce.includes(sym))?chForce.slice():(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chForce=null;chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=(data?data.intervals:["5m","15m","1d"]).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
+function openChart(sym,t,at,isSec){chSec=!!isSec;chList=isSec?[]:(chForce&&chForce.includes(sym))?chForce.slice():(mode==="stocks"&&swView.includes(sym))?swView.slice():chDerive(sym);chForce=null;chSym=sym;chTf=t||tf||"15m";chAt=at||0;$("chTitle").textContent=chSec?sym+" sector (equal-weight index of its stocks)":sym;$("chTfs").innerHTML=((data?data.intervals:["5m","15m","1d"]).concat(chSec||(data&&data.intervals.includes("1M"))?[]:["1M"])).map(x=>`<button data-ct="${x}" aria-pressed="${x===chTf}">${tfName[x]||x}</button>`).join("");
  if(!$("chartDlg").open)$("chartDlg").showModal();chPaintNav();drawChart()}
 function chTradeBar(d){if(d.commodity){const last=d.candles[d.candles.length-1].close,sy=d.symbol;$("chTrade").innerHTML='<button class="b" data-ct2="BUY">Buy futures</button><button class="s" data-ct2="SELL">Sell futures</button><span class="sub">Opens the order ticket to review. Nothing is sent yet.</span>';
   $("chTrade").onclick=e=>{const b=e.target.closest("button[data-ct2]");if(b)openTicket({kind:"future",com:true,symbol:sy,label:sy+" MCX futures, nearest month",side:b.dataset.ct2,price:last,tf:chTf})};return}
