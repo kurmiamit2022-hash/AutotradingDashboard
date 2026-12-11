@@ -718,3 +718,11 @@ When the server starts, the Signals page now also clears the day's saved rows th
 - No trading rule changes. `RUNNER_LIFT=1` (off by default) lets a stock with score >= `RUNNER_MIN` (70) go past the stock autopilot's move cap and the futures band, up to `RUNNER_CAP` (8%).
 - Settings: `RUNNER_ON` (1), `RUNNER_LIFT` (0), `RUNNER_MIN`, `RUNNER_CAP`, `RUNNER_MIN_MOVE` (1.0).
 - Daily stats now also carry the 20-day low and the prior-day / average range.
+
+## Build 2026-12-11a: premium redesign
+- New look for the whole app, sign-in pages included. Colours, type, spacing and controls only. No logic, element IDs or settings changed.
+- Dark theme: graphite with a brass accent, emerald for buys and coral for sells. Light theme: pearl grey with a deeper brass. Both have the same layout.
+- Type: Instrument Sans for the interface and Instrument Serif for the wordmark and page titles (loaded from Google Fonts, with system fonts as fallback).
+- Navigation is now a tab rail with a brass underline (scrolls sideways on phones). Cards, tables, buttons, pills and banners are flat with hairline borders. The neon glows, grid background, gradient headings and per-tab colours are gone.
+- The Signals section headers and cards, Money Flow, admin tiles and the autopilot tabs were restyled to match. Animations are softer and switched off for people who ask for reduced motion.
+- All of it lives in two constants (`PREMIUM_CSS` for the app, `AUTH_PREM` for sign-in pages), added after the old styles, so the previous look can be restored by removing the `<style id="premium">` line in `index()` and `AUTH_PREM` in the auth page.
