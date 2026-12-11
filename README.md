@@ -726,3 +726,9 @@ When the server starts, the Signals page now also clears the day's saved rows th
 - Navigation is now a tab rail with a brass underline (scrolls sideways on phones). Cards, tables, buttons, pills and banners are flat with hairline borders. The neon glows, grid background, gradient headings and per-tab colours are gone.
 - The Signals section headers and cards, Money Flow, admin tiles and the autopilot tabs were restyled to match. Animations are softer and switched off for people who ask for reduced motion.
 - All of it lives in two constants (`PREMIUM_CSS` for the app, `AUTH_PREM` for sign-in pages), added after the old styles, so the previous look can be restored by removing the `<style id="premium">` line in `index()` and `AUTH_PREM` in the auth page.
+
+## Build 2026-12-11b
+- The tab rail stays solid when you scroll (it was see-through after the redesign, so page content showed behind it).
+
+## Build 2026-12-11c
+- Tab rail: the tab under the mouse lifts a little, gets a soft brass tint and a brass line that grows underneath, while the other tabs fade back. The tabs also slide in once when the page opens. Reduced-motion users get none of it.

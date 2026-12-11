@@ -2477,7 +2477,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-11a"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-11c"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -16304,11 +16304,30 @@ PREMIUM_CSS = r''':root[data-theme=dark]{--bg:#0b0e13;--panel:#12161d;--flat:#18
 :root[data-theme] body .wrap{border-radius:14px;overflow:auto}
 :root[data-theme] body dialog{border-radius:18px;box-shadow:0 30px 80px -20px rgba(0,0,0,.65)}
 :root[data-theme] body dialog::backdrop{background:rgba(6,8,12,.62);backdrop-filter:blur(4px)}
-:root[data-theme] body .mode{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;background:none!important;border:0!important;border-bottom:1px solid var(--line)!important;border-radius:0;box-shadow:none!important;backdrop-filter:none;padding:0;gap:2px;margin-bottom:22px}
+:root[data-theme] body .mode{top:0;z-index:40;box-shadow:0 12px 0 var(--bg)!important;flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none;background:var(--bg)!important;border:0!important;border-bottom:1px solid var(--line)!important;border-radius:0;backdrop-filter:none;padding:0;gap:2px;margin-bottom:22px}
 :root[data-theme] body .mode button,:root[data-theme] body .mode button[data-m]{background:none!important;color:var(--mute)!important;font-weight:500!important;letter-spacing:0!important;border-radius:0;box-shadow:none!important;padding:12px 15px;white-space:nowrap;border-bottom:2px solid transparent;margin-bottom:-1px;transition:color .15s,border-color .15s}
 :root[data-theme] body .mode button:hover{color:var(--ink)!important;background:none!important}
 :root[data-theme] body .mode button[aria-pressed=true],:root[data-theme] body .mode button[aria-pressed=true]:hover,:root[data-theme] body .mode button[data-m][aria-pressed=true]{background:none!important;color:var(--ink)!important;font-weight:600!important;border-bottom-color:var(--brass)}
 :root[data-theme] body #navSig.sgnavhot{border-color:transparent;border-bottom-color:var(--hot);animation:none;color:var(--hot)!important}
+:root[data-theme] body .mode{padding-top:6px!important}
+:root[data-theme] body .mode button{position:relative;transition:transform .2s cubic-bezier(.2,.8,.2,1),color .15s,background .2s,opacity .2s}
+:root[data-theme] body .mode button:after{content:"";position:absolute;left:14px;right:14px;bottom:-1px;height:2px;background:var(--brass);border-radius:2px;transform:scaleX(0);transition:transform .25s cubic-bezier(.2,.8,.2,1)}
+:root[data-theme] body .mode button:hover{transform:translateY(-3px);background:linear-gradient(to top,rgba(201,169,110,.13),transparent)!important;border-radius:10px 10px 0 0}
+:root[data-theme] body .mode button:hover:after{transform:scaleX(1)}
+:root[data-theme] body .mode:hover button:not(:hover):not([aria-pressed=true]){opacity:.55}
+:root[data-theme] body .mode button[aria-pressed=true]:after{transform:scaleX(0)}
+:root[data-theme] body .mode button[aria-pressed=true]:hover{transform:translateY(-3px)}
+@keyframes tabIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+:root[data-theme] body .mode button{animation:tabIn .45s cubic-bezier(.2,.8,.2,1) both}
+:root[data-theme] body .mode button:nth-child(1){animation-delay:.02s}
+:root[data-theme] body .mode button:nth-child(2){animation-delay:.06s}
+:root[data-theme] body .mode button:nth-child(3){animation-delay:.10s}
+:root[data-theme] body .mode button:nth-child(4){animation-delay:.14s}
+:root[data-theme] body .mode button:nth-child(5){animation-delay:.18s}
+:root[data-theme] body .mode button:nth-child(6){animation-delay:.22s}
+:root[data-theme] body .mode button:nth-child(7){animation-delay:.26s}
+:root[data-theme] body .mode button:nth-child(8){animation-delay:.30s}
+:root[data-theme] body .mode button:nth-child(n+9){animation-delay:.34s}
 :root[data-theme] body .btn,:root[data-theme] body button.btn{background:var(--brass)!important;color:var(--brass-ink)!important;border:1px solid transparent!important;border-radius:10px;font-weight:600;box-shadow:none!important;padding:8px 15px;transition:filter .15s,transform .05s}
 :root[data-theme] body .btn:hover{filter:brightness(1.08)}
 :root[data-theme] body .btn:active{transform:translateY(1px)}
