@@ -744,3 +744,8 @@ When the server starts, the Signals page now also clears the day's saved rows th
 ## Build 2026-12-12b: light theme readability
 - Money Flow (flash bar, sector tiles, mover rows, cards) used pale text and dark tiles made for the dark theme. In the light theme they now use dark text, flat light tiles and darker green and red.
 - Light theme in general: secondary text and borders are darker.
+
+## Build 2026-12-12c: logo (Market eye)
+- The new eye logo is in the header, on the sign-in pages, as the browser-tab icon (`/favicon.svg`, simplified for small sizes), as the phone home-screen icon (`/apple-touch-icon.png`) and in the install manifest (`/icon-192.png`, `/icon-512.png`, `/icon-maskable.png`).
+- New public paths: `/logo.svg`, `/favicon.svg`, `/favicon.ico`. The old green and red bar beside the name is gone.
+- Browsers and phones cache icons for a long time. Reload the page with Ctrl+F5 for the tab icon. People who installed the app need to remove it and add it again to get the new home-screen icon.
