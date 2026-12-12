@@ -800,3 +800,7 @@ When the server starts, the Signals page now also clears the day's saved rows th
 - The stocks added from Dhan are now chosen by this rule (large first, then mid, then small, up to `CASH_DYN_MAX`), replacing the margin-trading-list filter from build 12k. ASM/GSM shares and ETFs are still left out.
 - F&O stocks are not touched by this rule. `CASH_CAPS=0` switches the whole rule off.
 - The broker connection check shows whether the cap lists loaded.
+
+## Build 2026-12-12m: tab rail colour, "Swing" label
+- The main tab rail now has its own tinted surface (slightly lighter than the page in dark mode, a cool grey in light mode), warm sand-coloured tab text, and the open tab sits in a brass-tinted pill with the brass line. Colours are the `--rail`, `--tab`, `--tab-on`, `--tab-bg` values in the premium theme, for both themes.
+- "SWING" is now "Swing" on the tab and in the messages that mention it.

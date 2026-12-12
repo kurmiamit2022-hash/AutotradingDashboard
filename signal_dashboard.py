@@ -2503,7 +2503,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-12l"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-12m"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -15040,7 +15040,7 @@ def api_signaltab(request: Request):
     pi = SG_POT.get("info") if dtime(13, 0) <= ist_now().time() < dtime(15, 30) and ist_now().weekday() < 5 else ""
     return {"pot_info": pi, "now": int(time.time()), "new_secs": SG_NEW_SECS, "stock": d["stock"], "future": d["future"], "nifty": d["nifty"], "swing": d.get("swing", []), "error": SG["err"],
             "rules": {"stock": f"5 minute signals till {QUAL_LAST}, delta {DELTA_NEED_OPT:g}+, stop within {QUAL_MAX_STOP:g}%, one per stock", "future": "15 minute futures with the delta rule; the Best 5 of stocks and futures are starred", "nifty": "NIFTY setups with the delta rule",
-                      "swing": f"Daily signals from the last {SG_SWING_BARS} days with today's delta (the one in the SWING list) at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
+                      "swing": f"Daily signals from the last {SG_SWING_BARS} days with today's delta (the one in the Swing list) at +{SG_SWING_DELTA:g} or more (buy) or -{SG_SWING_DELTA:g} or less (sell)"},
             "market": market_open_now(), "updated": pd.Timestamp(SG["t"], unit="s", tz="UTC").tz_convert(IST).strftime("%H:%M:%S") if SG["t"] else ""}
 
 
@@ -16578,12 +16578,12 @@ def index():
 # <<PREMIUM
 PREMIUM_CSS = r''':root[data-theme=dark]{--bg:#0b0e13;--panel:#12161d;--flat:#181d26;--line:#252c37;--ink:#ecebe6;--mute:#8d96a4;
 --buy:#3ec59a;--buy-bg:#123228;--sell:#ee6a5f;--sell-bg:#3a1f1d;--acc:#c9a96e;--acc2:#e3cb9a;--hot:#d9a441;
---glowb:62,197,154;--glows:238,106,95;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 10px 30px -18px rgba(0,0,0,.8);
+--rail:#161c26;--tab:#cbc4b2;--tab-on:#f2e4c2;--tab-bg:rgba(201,169,110,.15);--glowb:62,197,154;--glows:238,106,95;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 10px 30px -18px rgba(0,0,0,.8);
 --g:linear-gradient(135deg,#dcc18a,#b8935a);--brass:#c9a96e;--brass-ink:#17120a;--hair:rgba(255,255,255,.07);
 --serif:"Instrument Serif","Iowan Old Style",Georgia,serif;color-scheme:dark}
 :root[data-theme=light]{--bg:#f1f2f4;--panel:#ffffff;--flat:#f6f7f9;--line:#d3d8df;--ink:#10141b;--mute:#4d586a;
 --buy:#0d7a5e;--buy-bg:#dcf1e9;--sell:#bf3a31;--sell-bg:#f9e0dd;--acc:#8a6a2f;--acc2:#a98443;--hot:#a8741a;
---glowb:13,122,94;--glows:191,58,49;--shadow:0 1px 2px rgba(16,24,40,.04),0 12px 28px -18px rgba(16,24,40,.18);
+--rail:#e7eaef;--tab:#4f4a3b;--tab-on:#5a3f10;--tab-bg:rgba(138,106,47,.16);--glowb:13,122,94;--glows:191,58,49;--shadow:0 1px 2px rgba(16,24,40,.04),0 12px 28px -18px rgba(16,24,40,.18);
 --g:linear-gradient(135deg,#b8935a,#8a6a2f);--brass:#8a6a2f;--brass-ink:#fff;--hair:rgba(16,24,40,.08);
 --serif:"Instrument Serif","Iowan Old Style",Georgia,serif;color-scheme:light}
 :root[data-theme] body{font-family:"Instrument Sans",system-ui,-apple-system,"Segoe UI",sans-serif;font-size:14.5px;line-height:1.5;letter-spacing:.005em;background:var(--bg);background-attachment:scroll;-webkit-font-smoothing:antialiased}
@@ -16762,7 +16762,11 @@ PREMIUM_CSS = r''':root[data-theme=dark]{--bg:#0b0e13;--panel:#12161d;--flat:#18
 :root[data-theme=light] .fl-breadth .bar{background:#dfe3e9}
 @media(prefers-reduced-motion:reduce){*,*:before,*:after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}}
 @media(max-width:640px){:root[data-theme] body h1{font-size:30px}:root[data-theme] body .mode button{padding:10px 12px}:root[data-theme] body main{padding:20px 14px 60px}}
-:root[data-theme] body .pgfoot .disc{margin:0 auto 8px;max-width:760px;line-height:1.5}'''
+:root[data-theme] body .pgfoot .disc{margin:0 auto 8px;max-width:760px;line-height:1.5}
+:root[data-theme] body .mode{background:var(--rail)!important;border:1px solid var(--line)!important;border-radius:14px!important;padding:6px 8px 0!important;box-shadow:0 12px 0 var(--bg),var(--shadow)!important}
+:root[data-theme] body .mode button,:root[data-theme] body .mode button[data-m]{color:var(--tab)!important}
+:root[data-theme] body .mode button:hover{color:var(--tab-on)!important}
+:root[data-theme] body .mode button[aria-pressed=true],:root[data-theme] body .mode button[aria-pressed=true]:hover,:root[data-theme] body .mode button[data-m][aria-pressed=true]{color:var(--tab-on)!important;background:var(--tab-bg)!important;border-radius:10px 10px 0 0}'''
 # PREMIUM>>
 
 
@@ -16804,12 +16808,12 @@ input:focus{outline:2px solid var(--acc)}
 # <<AUTHPREM
 AUTH_PREM = r''':root[data-theme=dark]{--bg:#0b0e13;--panel:#12161d;--flat:#181d26;--line:#252c37;--ink:#ecebe6;--mute:#8d96a4;
 --buy:#3ec59a;--buy-bg:#123228;--sell:#ee6a5f;--sell-bg:#3a1f1d;--acc:#c9a96e;--acc2:#e3cb9a;--hot:#d9a441;
---glowb:62,197,154;--glows:238,106,95;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 10px 30px -18px rgba(0,0,0,.8);
+--rail:#161c26;--tab:#cbc4b2;--tab-on:#f2e4c2;--tab-bg:rgba(201,169,110,.15);--glowb:62,197,154;--glows:238,106,95;--shadow:0 1px 0 rgba(255,255,255,.03) inset,0 10px 30px -18px rgba(0,0,0,.8);
 --g:linear-gradient(135deg,#dcc18a,#b8935a);--brass:#c9a96e;--brass-ink:#17120a;--hair:rgba(255,255,255,.07);
 --serif:"Instrument Serif","Iowan Old Style",Georgia,serif;color-scheme:dark}
 :root[data-theme=light]{--bg:#f1f2f4;--panel:#ffffff;--flat:#f6f7f9;--line:#d3d8df;--ink:#10141b;--mute:#4d586a;
 --buy:#0d7a5e;--buy-bg:#dcf1e9;--sell:#bf3a31;--sell-bg:#f9e0dd;--acc:#8a6a2f;--acc2:#a98443;--hot:#a8741a;
---glowb:13,122,94;--glows:191,58,49;--shadow:0 1px 2px rgba(16,24,40,.04),0 12px 28px -18px rgba(16,24,40,.18);
+--rail:#e7eaef;--tab:#4f4a3b;--tab-on:#5a3f10;--tab-bg:rgba(138,106,47,.16);--glowb:13,122,94;--glows:191,58,49;--shadow:0 1px 2px rgba(16,24,40,.04),0 12px 28px -18px rgba(16,24,40,.18);
 --g:linear-gradient(135deg,#b8935a,#8a6a2f);--brass:#8a6a2f;--brass-ink:#fff;--hair:rgba(16,24,40,.08);
 --serif:"Instrument Serif","Iowan Old Style",Georgia,serif;color-scheme:light}
 
@@ -17544,7 +17548,7 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
 <div class="banner paper" id="banner"></div>
 <div class="banner live" id="dpBanner" hidden>You are signed in with the default admin password. Change it under Account now. Anyone who knows it can sign in as admin.</div>
 <div class="note" id="killBar" hidden style="margin:0 0 10px;border-color:var(--sell);color:var(--sell)"></div>
-<nav class="mode" id="mode" aria-label="View"><button data-m="flow">Money Flow</button><button data-m="stocks">SWING</button><button data-m="charts">Trade Desk</button><button data-m="signals" id="navSig">Signals</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button><button data-m="aorders" id="navAOrd" hidden>All orders</button></nav>
+<nav class="mode" id="mode" aria-label="View"><button data-m="flow">Money Flow</button><button data-m="stocks">Swing</button><button data-m="charts">Trade Desk</button><button data-m="signals" id="navSig">Signals</button><button data-m="commodities">Commodities</button><button data-m="autopilot">Autopilot</button><button data-m="levels">Scanner</button><button data-m="perf">Performance</button><button data-m="orders">Portfolio</button><button data-m="billing">Billing</button><button data-m="account">Account</button><button data-m="admin" id="navAdmin" hidden>Admin</button><button data-m="aorders" id="navAOrd" hidden>All orders</button></nav>
 <section id="view-stocks">
 <div class="idx" id="idxTiles"></div>
 <div class="sechead"><b>Sectors</b><span class="sub" id="secnote"></span></div>
@@ -19676,7 +19680,7 @@ function lvPaint(){const bs=lvTab==="bs",bo=lvTab==="bo",pb=lvTab==="pb",d=lvDat
  const c1=x=>lvTab==="sl"?x.why.map(esc).join("<br>"):`${x.level.toFixed(2)}<br><span class="sub">${esc(x.when)}</span>`;
  const c2=x=>lvTab==="sl"?`<b class="${x.side==="BUY"?"up":"dn"}">${x.side}</b><br><span class="sub">${x.age===0?"this candle":x.age+" candle"+(x.age>1?"s":"")+" ago"} · ${esc(x.status)}</span>`:`<span class="${lvTab==="hi"||lvTab==="up"?"up":"dn"}">${x.dist.toFixed(2)}%${x.new?' <b>new</b>':""}</span>`;
  $("lvBody").innerHTML=rows.map(x=>`<tr><td><b>${esc(x.symbol)}</b>${x.cash?' <span class="sub">Cash</span>':""}${lvTab!=="sl"&&(x.signal==="BUY"||x.signal==="SELL")?` <span class="${x.signal==="BUY"?"up":"dn"}">${esc(x.signal)}</span>`:""}<br><span class="sub">${esc(x.sector||"")}</span></td><td>${x.price.toFixed(2)}</td><td class="${x.chg>=0?"up":"dn"}">${pct1(x.chg)}</td><td>${c1(x)}</td><td>${c2(x)}</td><td><button class="btn" data-lvc="${esc(x.symbol)}">Chart</button></td></tr>`).join("");
- $("lvEmpty").textContent=(rows.length?"":d.scanning?"Scanning…":"No stock matches right now. ")+LV_HELP[lvTab]+` Covers ${d.stocks} stocks`+(d.cash_loaded?" (F&O and cash).":" (F&O; open SWING once to add the cash stocks).")+(d.counts[lvTab]>rows.length?` Showing the closest ${rows.length} of ${d.counts[lvTab]}.`:"")}
+ $("lvEmpty").textContent=(rows.length?"":d.scanning?"Scanning…":"No stock matches right now. ")+LV_HELP[lvTab]+` Covers ${d.stocks} stocks`+(d.cash_loaded?" (F&O and cash).":" (F&O; open Swing once to add the cash stocks).")+(d.counts[lvTab]>rows.length?` Showing the closest ${rows.length} of ${d.counts[lvTab]}.`:"")}
 function bpPaint(p,d){const dir=$(p+"Dir").value,only=$(p+"Sig").checked,pend=p==="pb",on=[...document.querySelectorAll("#"+p+"Lvls [data-bl]")].filter(c=>c.checked).map(c=>c.dataset.bl),w=pend?0:+$("boWithin").value,okb=b=>on.some(k=>b.k.startsWith(k))&&(!w||b.by<=w);
  let rows=(d.lists[p]||[]).filter(x=>(dir==="all"||x.dir===dir)&&(!only||x.sig)&&x.broke.some(okb));
  const f2=v=>v==null?"–":(+v).toFixed(2);
