@@ -2503,7 +2503,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-12m"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-12n"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -3637,8 +3637,8 @@ def make_order(p, u, dry=False, force=None, closing=False):
         return fail("Unknown order type.")
     if symbol not in UNIVERSE and symbol not in CASH_SET and not com:
         return fail("This symbol is not on the dashboard list, so it cannot be traded here.")
-    if com and "commodity" not in plan_modules(u):
-        return fail("Commodity trading is not in your plan. Ask the admin to add the Commodity module.")
+    if not closing and "live" not in plan_modules(u):
+        return fail("Trading is not in your plan: Swing shows signals only. Ask the admin to add Live trading.")
     if symbol in CASH_SET and kind != "equity":
         return fail("This is a cash stock with no futures or options. Trade it as shares.")
     if kind == "equity" and symbol in INDEX_YF:
@@ -11934,13 +11934,25 @@ def portfolio_data(u, mode=None):
 
 
 # ── Plans and billing: the admin chooses which views each person has; prices are per month ──
-PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000), "live": ("Live trading", 2000)}   # "live" is an add-on: it opens no tab, it allows real orders
+PLAN_MODULES = {"swing": ("Swing", 2000), "live": ("Live trading", 2000), "autopilot": ("Autopilot (Algo)", 2000)}
+# Swing is the basic plan: every tab except Autopilot, and the Trade buttons are switched off everywhere. Live trading (optional) switches the Trade buttons on everywhere.
+# Autopilot needs Live trading (so it also needs Swing) and adds the Autopilot tab. Commodity is included with every plan.
 PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "flow": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
-PLAN_FREE_WITH_SWING = ("tradedesk", "scanner")      # included in Swing at no extra charge
+PLAN_FREE_WITH_SWING = ("tradedesk", "scanner", "commodity")      # included in Swing at no extra charge
 PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/combot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
               ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"), ("/api/flow", "scanner"))
 PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)", "live": "Live trading"}
 _PLAN_CACHE = {}
+
+
+def plan_close(mods):
+    """Autopilot needs Live trading, and both sit on top of Swing."""
+    m = set(mods)
+    if "autopilot" in m:
+        m.add("live")
+    if "live" in m:
+        m.add("swing")
+    return [k for k in PLAN_MODULES if k in m]
 
 
 def plan_prices():
@@ -11963,7 +11975,7 @@ def plan_saved(u):
     if c is None:
         rows = q("SELECT modules FROM user_plan WHERE user_id=?", (u["id"],))
         try:
-            mods = [m for m in json.loads(rows[0]["modules"] or "[]") if m in PLAN_MODULES] if rows else []
+            mods = plan_close([m for m in json.loads(rows[0]["modules"] or "[]") if m in PLAN_MODULES]) if rows else []
         except ValueError:
             mods = []
         t = q("SELECT ends FROM user_trial WHERE user_id=?", (u["id"],))
@@ -12019,7 +12031,7 @@ def plan_trial_migrate():
 
 
 def plan_set(uid, mods):
-    mods = [m for m in PLAN_MODULES if m in mods]
+    mods = plan_close([m for m in PLAN_MODULES if m in mods])
     x("INSERT INTO user_plan(user_id, modules, updated) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET modules=excluded.modules, updated=excluded.updated",
       (uid, json.dumps(mods), ist_now().isoformat()))
     _PLAN_CACHE.pop(uid, None)
@@ -15475,8 +15487,8 @@ def comb_apply(u, payload, mode):
     syms = payload.get("syms", cfg["syms"])
     if not isinstance(syms, list) or not syms or any(sy not in COMMODITIES for sy in syms):
         return "Tick at least one commodity."
-    if "commodity" not in plan_modules(u):
-        return "Commodity trading is not in your plan. Ask the admin to add the Commodity module."
+    if "autopilot" not in plan_modules(u):
+        return "Autopilot is not in your plan. Ask the admin to add it."
     if mode == "live" and (cfg["mode"] != "live" or cfg["armed_day"] != ist_now().strftime("%Y-%m-%d")):
         why = live_blocker(u) or (None if user_mode(u)[0] == "live" else "Switch your account to Live with the toggle at the top first.")
         if why:
@@ -17309,6 +17321,7 @@ tr.dok{background:rgba(0,200,120,.09)}tr.dok td:first-child{box-shadow:inset 3px
 .ssp>input{width:100%;margin-bottom:6px}.ssl{max-height:260px;overflow:auto}.ssr{display:flex!important;flex-direction:row!important;align-items:center;gap:8px;padding:5px 6px;margin:0!important;border-radius:6px;cursor:pointer;color:var(--ink)!important}
 .ssr:hover{background:rgba(124,92,255,.15)}.ssr.on{background:rgba(124,92,255,.22)}.ssr.dis{opacity:.4;cursor:not-allowed}.ssr span{margin-left:auto;font-size:11px;color:var(--mute)}.ssr input{width:auto}
 .ssf{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;color:var(--mute)}.ssf span{margin-right:auto}
+body.notrade #cwBuy,body.notrade #cwSell,body.notrade #chTrade button,body.notrade #ogTrade button,body.notrade [data-ftrade],body.notrade [data-cmtrade],body.notrade [data-rc],body.notrade [data-sc],body.notrade #osug,body.notrade [data-ct2]{opacity:.4;cursor:not-allowed}   /* a plan without Live trading: Trade buttons dimmed */
 .ai{font-weight:700;background:var(--g);-webkit-background-clip:text;background-clip:text;color:transparent;letter-spacing:.02em}
 #themeBtn{background:var(--panel);color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:6px 10px;cursor:pointer;font:inherit}
 .seg.tm button[data-tm=live][aria-pressed=true]{background:linear-gradient(135deg,#e0264b,#ff9f1a);color:#fff;box-shadow:0 0 14px rgba(var(--glows),.55)}
@@ -17857,7 +17870,7 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
  <div class="hkpi" id="abKpi"></div>
  <div class="card"><h3>Monthly prices <span class="sub">₹ per month</span></h3>
   <div class="botrow" style="flex-wrap:wrap;gap:10px;align-items:flex-end" id="abPrices"></div>
-  <div class="sub">Trade Desk and Scanner come free with Swing. A change in price applies to every plan from now on. Everyone has a free trial of every view (14 days from sign-up; people who were already here started the day this version first ran). Set a different length for one person in the Trial column.</div><div class="sub" id="abPMsg"></div></div>
+  <div class="sub"><b>Swing</b> is the basic plan: every tab except Autopilot, with the Trade buttons switched off. <b>Live trading</b> (optional) switches the Trade buttons on everywhere. <b>Autopilot</b> needs Live trading and adds the Autopilot tab. Trade Desk, Scanner and Commodity come free with Swing; ticking Autopilot also ticks Live trading and Swing. A change in price applies to every plan from now on. Everyone has a free trial of every view (14 days from sign-up; people who were already here started the day this version first ran). Set a different length for one person in the Trial column.</div><div class="sub" id="abPMsg"></div></div>
  <h3 style="margin:14px 0 6px">People and their plans <span class="sub" id="abMonth"></span></h3>
  <div class="sub" style="margin:10px 0 6px">Free trial: use Extend to add days to one person, Stop to end it today, or Set to start it again for a number of days. Everyone with a trial running can be extended at once:
   <input id="abAllDays" size="3" inputmode="numeric" value="7" aria-label="Days to add to every running trial" style="width:56px"> days <button class="mini" id="abAll">Extend all running trials</button> <span id="abAllMsg"></span></div>
@@ -18482,7 +18495,7 @@ function cwClear(){cwS=null;{const e=$("cwStat");if(e)e.innerHTML=""}cw.pl=[];cw
 // ── plans and billing ──
 const PLAN_MAP={stocks:"stocks",futures:"stocks",charts:"charts",index:"charts",options:"charts",scanner:"charts",levels:"levels",btst:"levels",flow:"levels",commodities:"commodities",autopilot:"autopilot",signals:"signals"};
 function planGate(m){if(!me||me.user.role==="admin"||!PLAN_MAP[m])return m;const v=me.user.views||[];if(v.includes(PLAN_MAP[m]))return m;return ["stocks","charts","commodities","autopilot","levels"].find(x=>v.includes(x))||"billing"}
-function planNav(){if(!me)return;const adm=me.user.role==="admin",v=me.user.views||[];document.querySelectorAll("#mode button").forEach(b=>{const k=PLAN_MAP[b.dataset.m];if(k&&!adm)b.hidden=!v.includes(k)});if(mode&&planGate(mode)!==mode)setMode(mode)}
+function planNav(){if(!me)return;document.body.classList.toggle("notrade",!canTrade());const adm=me.user.role==="admin",v=me.user.views||[];document.querySelectorAll("#mode button").forEach(b=>{const k=PLAN_MAP[b.dataset.m];if(k&&!adm)b.hidden=!v.includes(k)});if(mode&&planGate(mode)!==mode)setMode(mode)}
 const rs=v=>v==null?"–":"₹"+Number(v).toLocaleString("en-IN",{maximumFractionDigits:2});
 const stTxt={free:"No charge",paid:"Paid",part:"Part paid",due:"Due",trial:"Free trial"};
 async function billLoad(){try{if(me&&me.user.role==="admin")return abLoad();const d=await (await api("/api/billing")).json();if(d.error)return;
@@ -18536,8 +18549,13 @@ document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
  else if(b.id==="arStaff"){const r=await send("POST","/api/admin/referrals/staff",{user_id:$("arUser").value,on:true});$("arMsg").textContent=r.error||"Marked as employee.";arLoad()}
  else if(b.dataset.prm){if(confirm("Remove this payout record?")){await api("/api/admin/referrals/payout/"+encodeURIComponent(b.dataset.prm),{method:"DELETE"});arLoad()}}
  else if(b.id==="arLink"){const r=await send("POST","/api/admin/referrals/link",{user_id:$("arUser").value,referrer:$("arWho").value});$("arMsg").textContent=r.error||(r.referrer?"Linked to "+r.referrer+".":"Referrer cleared.");if(!r.error){$("arWho").value="";$("arUser").innerHTML="";abLoad()}}};
-document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(!b.dataset.bu)return;const mods=[...document.querySelectorAll(`#abTable [data-bu="${b.dataset.bu}"]`)].filter(i=>i.checked).map(i=>i.dataset.bm);
- if(!mods.includes("autopilot")&&b.dataset.bm==="autopilot"&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){b.checked=true;return}
+document.getElementById("view-abilling").onchange=async e=>{const b=e.target;if(!b.dataset.bu)return;
+ const box=k=>document.querySelector(`#abTable [data-bu="${b.dataset.bu}"][data-bm="${k}"]`),m=b.dataset.bm;
+ const wasAuto=m==="autopilot"?!b.checked:!!(box("autopilot")&&box("autopilot").checked);
+ if(b.checked){if(m==="autopilot"){box("live").checked=true;box("swing").checked=true}else if(m==="live")box("swing").checked=true}   // Autopilot needs Live, Live needs Swing
+ else{if(m==="swing"){box("live").checked=false;box("autopilot").checked=false}else if(m==="live")box("autopilot").checked=false}
+ const mods=[...document.querySelectorAll(`#abTable [data-bu="${b.dataset.bu}"]`)].filter(i=>i.checked).map(i=>i.dataset.bm);
+ if(wasAuto&&!mods.includes("autopilot")&&!confirm("Turning Autopilot off pauses this person's autopilots. Continue?")){abLoad();return}
  const r=await send("POST","/api/admin/billing/modules",{user_id:b.dataset.bu,modules:mods});if(r.error)alert(r.error);abLoad()};
 // ── money flow ──
 let flowTimer=null,flowFirst=true,flSector="";
@@ -19506,7 +19524,8 @@ function fundsPaint(){const b=$("tkFunds"),d=fundsInfo;if(!d||!d.live){b.hidden=
   `${q>d.max_qty&&need<=d.balance?`<p class="sub" style="color:var(--sell)">This is above your per-order limit.</p>`:""}<p class="sub">Estimated from ${esc(d.basis)}, ${inr0(d.per_qty)} per ${d.unit}. Your broker makes the final call.</p>`}
 const inr0=v=>"₹"+Number(v).toLocaleString("en-IN",{maximumFractionDigits:0});
 function resetReview(){tkToken=null;$("tkReview").hidden=true;$("tkConfirm").hidden=true;$("tkPlace").hidden=true;$("tkReviewBtn").hidden=false;$("tkMsg").textContent=""}
-function openTicket(s){tk=s;const opt=s.kind==="option",fut=s.kind==="future";
+function canTrade(){return !me||me.user.role==="admin"||(me.user.modules||[]).includes("live")}
+function openTicket(s){if(!canTrade()){alert("Trading is not in your plan. Swing shows signals only. Ask the admin to add Live trading.");return}tk=s;const opt=s.kind==="option",fut=s.kind==="future";
  $("tkTitle").textContent=opt?"Option order":fut?"Futures order":"Order ticket";$("tkInst").value=s.label;
  $("tkSide").innerHTML="<option>BUY</option><option>SELL</option>";$("tkSide").value=s.side;
  $("tkQtyT").textContent=opt||fut?"Lots":"Quantity (shares)";$("tkQty").value=1;

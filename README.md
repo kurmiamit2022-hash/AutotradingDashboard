@@ -804,3 +804,10 @@ When the server starts, the Signals page now also clears the day's saved rows th
 ## Build 2026-12-12m: tab rail colour, "Swing" label
 - The main tab rail now has its own tinted surface (slightly lighter than the page in dark mode, a cool grey in light mode), warm sand-coloured tab text, and the open tab sits in a brass-tinted pill with the brass line. Colours are the `--rail`, `--tab`, `--tab-on`, `--tab-bg` values in the premium theme, for both themes.
 - "SWING" is now "Swing" on the tab and in the messages that mention it.
+
+## Build 2026-12-12n: billing plans reworked
+- **Swing** (basic, ₹2,000): every tab except Autopilot; the Trade buttons are switched off everywhere (clicking one explains why, buttons are dimmed, and the server refuses the order, paper or live). Trade Desk, Scanner and **Commodity** are included free.
+- **Live trading** (optional, ₹2,000): everything in Swing, and the Trade buttons work everywhere. Real orders still need the admin's Live switch for the person, an order PIN and broker details.
+- **Autopilot** (₹2,000): needs Live trading (and Swing), and adds the Autopilot tab. Ticking it in the Billing table also ticks Live trading and Swing; unticking Live or Swing unticks Autopilot (with a confirmation, since it pauses their autopilots). A plan saved with Autopilot but without Live is read as Autopilot + Live + Swing, so those people's monthly total rises by the Live price.
+- **Commodity** is no longer a billing line: the Commodities tab is open with Swing, and the commodity autopilot needs Autopilot.
+- During the free trial every module is open, as before. Orders that close a copied follower position are not blocked by the plan check.
