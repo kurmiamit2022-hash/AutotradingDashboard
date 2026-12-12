@@ -38,6 +38,7 @@ import random
 import re
 import secrets
 import struct
+import tempfile
 import threading
 import time
 from datetime import datetime, timedelta, timezone, time as dtime
@@ -2214,7 +2215,11 @@ def cash_universe():
             fut |= set(m["fut"])
             if not have:
                 eq, have = set(m["eq"]), True
-    return [x for x in CASH_CAND if x not in fut and (not have or x in eq)]
+    base = [x for x in CASH_CAND if x not in fut and (not have or x in eq)]
+    if not cash_rule_on():
+        return base
+    today = ist_now().strftime("%Y-%m-%d")
+    return [x for x in base if CAPS["cls"].get(x) and not (CAPS["cls"][x] != "large" and CASH_LOW.get(x) == today)]
 
 
 def refresh_cash(tf):
@@ -2236,12 +2241,12 @@ def refresh_cash(tf):
             with LOCK:
                 st["progress"] = [done, len(uni)]
                 if not st["rows"] or not st["updated"]:
-                    st.update(rows=[{**r, "cash": True} for r in rows], errors=errors)
+                    st.update(rows=[{**r, "cash": True} for r in cash_price_rule(rows)], errors=errors)
 
         rows, errors, _hist = fetch_all(tf, partial, universe=uni)
         with LOCK:
             if rows:
-                st.update(rows=[{**r, "cash": True} for r in rows], errors=errors, updated=ist_now().strftime("%d %b %H:%M:%S"))
+                st.update(rows=[{**r, "cash": True} for r in cash_price_rule(rows)], errors=errors, updated=ist_now().strftime("%d %b %H:%M:%S"))
             else:
                 st["errors"] = errors or ["No data came back for the cash stocks."]
     except Exception as e:
@@ -2498,7 +2503,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-12i"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-12l"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -2848,6 +2853,8 @@ def live_blocker(u):
         return "Live trading is switched off on this server."
     if not u["live_allowed"]:
         return "Live trading is not enabled for your account. Ask the admin."
+    if "live" not in plan_modules(u):
+        return f"Live trading is an add-on to your plan (₹{plan_prices()['live']:,.0f} a month). Ask the admin to add it."
     if not u["pin_set"]:
         return "Set your order PIN under Account to enable live trading."
     if not u["brokers"]:
@@ -3276,12 +3283,209 @@ COMMODITIES = {"GOLD": "Gold", "GOLDM": "Gold Mini", "SILVER": "Silver", "SILVER
                "LEAD": "Lead", "NICKEL": "Nickel"}   # MCX futures shown on the Commodities tab (the nearest contract of each)
 
 
+# ── Cash list rule: only Nifty 100 (large), Nifty Midcap 150 (mid) and Nifty Smallcap 250 (small) shares; small and mid caps must also trade above CASH_MIN_PRICE ──
+# The three NSE index lists are downloaded once a day and the last good copy is kept in cap_cache.json (you can also drop that file in by hand).
+# If the lists cannot be loaded the rule is skipped, so the cash list is never emptied by a failed download. CASH_CAPS=0 switches the rule off.
+CASH_CAPS_ON = os.getenv("CASH_CAPS", "1") != "0"
+try:
+    CASH_MIN_PRICE = float(os.getenv("CASH_MIN_PRICE", "500"))
+except ValueError:
+    CASH_MIN_PRICE = 500.0
+CAP_URLS = {"large": ["https://www.niftyindices.com/IndexConstituent/ind_nifty100list.csv", "https://nsearchives.nseindia.com/content/indices/ind_nifty100list.csv"],
+            "mid": ["https://www.niftyindices.com/IndexConstituent/ind_niftymidcap150list.csv", "https://nsearchives.nseindia.com/content/indices/ind_niftymidcap150list.csv"],
+            "small": ["https://www.niftyindices.com/IndexConstituent/ind_niftysmallcap250list.csv", "https://nsearchives.nseindia.com/content/indices/ind_niftysmallcap250list.csv"]}
+CAP_CACHE_FILE = os.getenv("CAP_CACHE_FILE", "cap_cache.json")
+CAPS = {"day": "", "cls": {}, "tried": 0.0, "err": ""}   # cls: symbol -> "large" | "mid" | "small"
+CASH_LOW = {}   # symbol -> day it was last seen at or under the price floor (skipped for the rest of that day)
+_CAP_LOCK = threading.Lock()
+
+
+def load_caps():
+    """True when the large/mid/small lists are in memory. Downloaded once a day; a failed download falls back to the saved copy."""
+    today = ist_now().strftime("%Y-%m-%d")
+    if CAPS["day"] == today and CAPS["cls"]:
+        return True
+    with _CAP_LOCK:
+        if CAPS["day"] == today and CAPS["cls"]:
+            return True
+        if time.time() - CAPS["tried"] < 600:
+            return bool(CAPS["cls"])
+        CAPS["tried"] = time.time()
+        got, err = {}, ""
+        for cls, urls in CAP_URLS.items():
+            for u in urls:
+                try:
+                    r = requests.get(u, headers={"User-Agent": NSE_HEADERS["User-Agent"], "Accept": "text/csv,*/*"}, timeout=30)
+                    if r.status_code != 200:
+                        err = f"HTTP {r.status_code}"
+                        continue
+                    syms = [str(row.get("Symbol") or "").strip().upper() for row in csv.DictReader(r.text.splitlines())]
+                    syms = [x for x in syms if x]
+                    if len(syms) >= 20:
+                        got[cls] = syms
+                        break
+                    err = "list looked empty"
+                except Exception as e:
+                    err = type(e).__name__
+        if len(got) == 3:   # all three or nothing: a half-loaded set would misclassify
+            cls = {}
+            for c in ("small", "mid", "large"):   # large last, so it wins if a name is on two lists
+                for x in got[c]:
+                    cls[x] = c
+            CAPS.update(day=today, cls=cls, err="")
+            try:
+                with open(CAP_CACHE_FILE, "w") as f:
+                    json.dump({"day": today, "cls": cls}, f)
+            except OSError:
+                pass
+            return True
+        CAPS["err"] = err or "download failed"
+        if not CAPS["cls"]:
+            try:
+                with open(CAP_CACHE_FILE) as f:
+                    saved = json.load(f)
+                if isinstance(saved.get("cls"), dict) and len(saved["cls"]) >= 50:
+                    CAPS["cls"] = saved["cls"]
+            except (OSError, ValueError):
+                pass
+        return bool(CAPS["cls"])
+
+
+def cash_rule_on():
+    return CASH_CAPS_ON and load_caps()
+
+
+def cash_price_rule(rows):
+    """Drops cash rows that are not large/mid/small caps, and small or mid caps at or under the price floor. A dropped small or mid cap is not fetched again until tomorrow."""
+    if not CASH_CAPS_ON or not CAPS["cls"]:
+        return rows
+    today = ist_now().strftime("%Y-%m-%d")
+    keep = []
+    for r in rows:
+        sym = r.get("symbol")
+        c = CAPS["cls"].get(sym)
+        if not c:
+            continue
+        px = r.get("ltp") or r.get("close")
+        if c != "large" and px is not None and px <= CASH_MIN_PRICE:
+            CASH_LOW[sym] = today
+            continue
+        CASH_LOW.pop(sym, None)
+        keep.append(r)
+    return keep
+
+
+# ── Stocks added from Dhan's instrument list on top of the built-in lists ──
+# The F&O list and the cash list in this file stay as they are. Every day, when Dhan's instrument list is read, any stock that has futures there
+# and is not already in the F&O list is added to it, and up to CASH_DYN_MAX other NSE shares that are in Nifty 100, Midcap 150 or Smallcap 250
+# (shares under ASM/GSM and ETFs are left out) are added to the cash list. Nothing is ever removed, except that a cash
+# name that has gained futures moves to the F&O list. Switch off with FNO_DYNAMIC=0 or CASH_DYNAMIC=0. symbols.txt (your own F&O list) or CASH_MAX turns it off too.
+FNO_DYNAMIC = os.getenv("FNO_DYNAMIC", "1") != "0" and not os.path.exists("symbols.txt")
+CASH_DYNAMIC = os.getenv("CASH_DYNAMIC", "1") != "0" and not os.getenv("CASH_MAX", "").strip()
+try:
+    CASH_DYN_MAX = max(0, int(os.getenv("CASH_DYN_MAX", "250")))
+except ValueError:
+    CASH_DYN_MAX = 250
+DYN = {"fno": [], "cash": [], "day": ""}   # what was added today, for the admin
+_DYN_PENDING = {}
+_DYN_LOCK = threading.Lock()
+_NOT_SHARES = ("ETF", "MF", "MUTUAL", "DEB", "DBT", "PREF", "WARRANT", "BOND", "UNIT", "REIT", "INVIT", "INDEX", "IDX")
+_FUND_NAME = re.compile(r"\b(ETF|BEES|FUND|LIQUID|NIFTY|SENSEX|GILT)\b|BEES$|ETF$", re.I)
+
+
+def _dhan_dynamic_scan(rows, known, g, known_fno=None, caps=None):
+    """Reads Dhan's list once: stocks with futures that we do not have, and other NSE shares worth adding to the cash list."""
+    fno, eqs = set(), {}
+    known_fno = known if known_fno is None else known_fno   # a built-in cash name may be found here once it has futures
+    for row in rows:
+        if g(row, "EXCH_ID", "SEM_EXM_EXCH_ID").upper() != "NSE":
+            continue
+        inst = g(row, "INSTRUMENT", "SEM_INSTRUMENT_NAME").upper()
+        sym = g(row, "UNDERLYING_SYMBOL", "SEM_TRADING_SYMBOL").upper()
+        if not re.fullmatch(r"[A-Z0-9&\-]{1,20}", sym):
+            continue
+        if inst == "FUTSTK":
+            if sym not in known_fno:
+                fno.add(sym)
+        elif sym in known:
+            continue
+        elif inst == "EQUITY" and g(row, "SERIES", "SEM_SERIES").upper() in ("EQ", ""):
+            itype = g(row, "INSTRUMENT_TYPE", "SEM_EXCH_INSTRUMENT_TYPE").upper()
+            nm = g(row, "SYMBOL_NAME", "SM_SYMBOL_NAME", "DISPLAY_NAME")
+            if any(t in itype for t in _NOT_SHARES) or _FUND_NAME.search(sym) or _FUND_NAME.search(nm):
+                continue
+            if g(row, "ASM_GSM_FLAG").upper() in ("Y", "YES", "TRUE", "1"):
+                continue
+            if caps and sym in caps:   # only large, mid and small caps; with no cap lists nothing is added
+                eqs[sym] = caps[sym]
+            elif caps is None:   # cap rule switched off: any ordinary NSE share
+                eqs[sym] = "small"
+    rank = {"large": 0, "mid": 1, "small": 2}
+    cash = [k for k, _ in sorted(eqs.items(), key=lambda kv: (rank[kv[1]], kv[0])) if k not in fno][:CASH_DYN_MAX] if CASH_DYNAMIC else []
+    return (sorted(fno) if FNO_DYNAMIC else []), cash
+
+
+def apply_dynamic():
+    """Adds the stocks found in Dhan's list to the live lists, in place, so everything that reads them sees the new names."""
+    p = dict(_DYN_PENDING)
+    if not p:
+        return
+    with _DYN_LOCK:
+        have = set(SYMBOLS)
+        add_f = [x for x in p.get("fno", []) if x not in have]
+        for x in add_f:
+            SYMBOLS.append(x)
+            UNIVERSE.append(x)
+            if x in CASH_SET:   # a cash name that has gained futures
+                CASH_SET.discard(x)
+        if add_f:
+            CASH_CAND[:] = [x for x in CASH_CAND if x not in set(add_f)]
+        prev = set(DYN["cash"])
+        now_c = [x for x in p.get("cash", []) if x not in set(SYMBOLS) and (x in prev or x not in CASH_SET)]
+        stale = prev - set(now_c)
+        if stale:
+            CASH_CAND[:] = [x for x in CASH_CAND if x not in stale]
+            CASH_SET.difference_update(stale)
+        for x in now_c:
+            if x not in CASH_SET:
+                CASH_CAND.append(x)
+                CASH_SET.add(x)
+        DYN["fno"] = sorted(set(DYN["fno"]) | set(add_f))
+        DYN["cash"] = now_c
+        DYN["day"] = ist_now().strftime("%Y-%m-%d")
+    if add_f or now_c:
+        print(f"Dhan list: added {len(add_f)} F&O stocks and {len(now_c)} cash stocks", flush=True)
+
+
 def _dhan_master():
     names, eq, opt, fut = set(UNIVERSE) | set(COMMODITIES) | CASH_SET, {}, {}, {}
     g = lambda row, *keys: next((str(row[k]).strip() for k in keys if row.get(k) not in (None, "")), "")
-    with requests.get(DHAN_MASTER_URL, stream=True, timeout=120) as r:
-        r.raise_for_status()
-        for row in csv.DictReader(ln.decode("utf-8", "ignore") for ln in r.iter_lines()):
+    fd, path = tempfile.mkstemp(suffix=".csv")
+    os.close(fd)
+    try:
+        with requests.get(DHAN_MASTER_URL, stream=True, timeout=120) as r:
+            r.raise_for_status()
+            with open(path, "wb") as f:
+                for chunk in r.iter_content(1 << 16):
+                    if chunk:
+                        f.write(chunk)
+
+        def rows():
+            with open(path, encoding="utf-8", errors="ignore", newline="") as f:
+                yield from csv.DictReader(f)
+
+        new_f, new_c = [], []
+        if FNO_DYNAMIC or CASH_DYNAMIC:
+            try:
+                if CASH_CAPS_ON:
+                    load_caps()
+                new_f, new_c = _dhan_dynamic_scan(rows(), names, g, names - CASH_SET, CAPS["cls"] if CASH_CAPS_ON else None)
+            except Exception as e:
+                print("Dhan list: could not find extra stocks:", e, flush=True)
+        # a cash name that now has futures must be read with its option contracts too
+        names = names | set(new_f) | set(new_c)
+        cash_block = CASH_SET - set(new_f)
+        for row in rows():
             sym = g(row, "UNDERLYING_SYMBOL", "SEM_TRADING_SYMBOL").upper()
             if sym not in names:
                 continue
@@ -3306,7 +3510,7 @@ def _dhan_master():
                 exp = _parse_date(g(row, "SM_EXPIRY_DATE", "SEM_EXPIRY_DATE"))
                 if exp:
                     fut.setdefault(sym, []).append((exp, sid, label, lot, seg))
-            elif inst in ("OPTSTK", "OPTIDX") and seg and sym not in CASH_SET:
+            elif inst in ("OPTSTK", "OPTIDX") and seg and sym not in cash_block:
                 right = g(row, "OPTION_TYPE", "SEM_OPTION_TYPE").upper()[:2]
                 exp = _parse_date(g(row, "SM_EXPIRY_DATE", "SEM_EXPIRY_DATE"))
                 try:
@@ -3315,6 +3519,13 @@ def _dhan_master():
                     continue
                 if right in ("CE", "PE") and exp:
                     opt[(sym, exp.strftime("%d%b%Y").upper(), strike, right)] = (sid, label, lot, seg)
+        _DYN_PENDING.clear()
+        _DYN_PENDING.update({"fno": [x for x in new_f if x in eq and x in fut], "cash": [x for x in new_c if x in eq]})
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
     return eq, opt, fut
 
 
@@ -3368,6 +3579,11 @@ def load_master(name="angel"):
         for lst in fut.values():
             lst.sort()
         m.update(day=today, eq=eq, opt=opt, fut=fut)
+        if name == "dhan":
+            try:
+                apply_dynamic()
+            except Exception as e:
+                print("Dhan list: could not add extra stocks:", e, flush=True)
     return True
 
 
@@ -11404,6 +11620,11 @@ def api_trading_check(request: Request, which: str = ""):
         msg += " The instrument list did not load or did not match, so orders will be refused until it does."
     elif miss:
         msg += " Not found: " + ", ".join(miss[:5]) + ("..." if len(miss) > 5 else "") + "."
+    if CASH_CAPS_ON:
+        msg += (f" Cash list rule: {len(CAPS['cls'])} large/mid/small-cap names loaded; small and mid caps need a price above \u20b9{CASH_MIN_PRICE:,.0f}." if CAPS["cls"]
+                else f" Cash list rule is not active: the large/mid/small-cap lists could not be loaded ({CAPS['err'] or 'not tried yet'}).")
+    if b == "dhan" and (DYN["fno"] or DYN["cash"]):
+        msg += f" Added from Dhan's list: {len(DYN['fno'])} F&O stocks and {len(DYN['cash'])} cash stocks."
     return {"ok": bool(loaded and m["eq"]), "broker": name, "message": msg}
 
 
@@ -11713,12 +11934,12 @@ def portfolio_data(u, mode=None):
 
 
 # ── Plans and billing: the admin chooses which views each person has; prices are per month ──
-PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000)}
+PLAN_MODULES = {"swing": ("Swing", 2000), "commodity": ("Commodity", 1000), "autopilot": ("Autopilot (Algo)", 2000), "live": ("Live trading", 2000)}   # "live" is an add-on: it opens no tab, it allows real orders
 PLAN_VIEWS = {"stocks": "swing", "futures": "swing", "charts": "tradedesk", "levels": "scanner", "flow": "scanner", "commodities": "commodity", "autopilot": "autopilot"}
 PLAN_FREE_WITH_SWING = ("tradedesk", "scanner")      # included in Swing at no extra charge
 PLAN_GATES = (("/api/optbot", "autopilot"), ("/api/futbot", "autopilot"), ("/api/sprbot", "autopilot"), ("/api/combot", "autopilot"), ("/api/mktguard", "autopilot"), ("/api/eventguard", "autopilot"),
               ("/api/commodities", "commodity"), ("/api/levels", "scanner"), ("/api/btst", "scanner"), ("/api/flow", "scanner"))
-PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)"}
+PLAN_LABELS = {"swing": "Swing", "tradedesk": "Trade Desk", "scanner": "Scanner", "commodity": "Commodity", "autopilot": "Autopilot (Algo)", "live": "Live trading"}
 _PLAN_CACHE = {}
 
 
@@ -12011,6 +12232,8 @@ def api_admin_bill_modules(request: Request, payload: dict = Body(...)):
         return {"error": "Choose a person."}
     old = plan_modules({"id": uid, "role": "user"})
     mods = plan_set(uid, [str(m) for m in (payload.get("modules") or [])])
+    if "live" in old and "live" not in mods:
+        MODE_PREF.pop(uid, None)   # back to paper at once; live_blocker keeps real orders off
     if "autopilot" in old and "autopilot" not in mods:
         try:
             kill_pause_bots(uid, "the Autopilot plan was turned off by the administrator")

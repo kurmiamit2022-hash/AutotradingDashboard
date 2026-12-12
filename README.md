@@ -776,3 +776,27 @@ When the server starts, the Signals page now also clears the day's saved rows th
 
 ## Build 2026-12-12i: old name removed from the code
 - Every remaining "SignalDesk" in the code (built-in name, page titles, sign-in header, referral message, app title) is now "AiTradeRadar". Setting `APP_NAME` on the server still overrides the shown name. If Render has `APP_NAME` set to an old name, clear it.
+
+## Build 2026-12-12j: Live trading add-on in Billing
+- Billing has a fourth line, **Live trading**, default ₹2,000 a month (editable under "Save prices" like the others). It opens no tab; it allows real orders. It is charged on top of the other modules.
+- Admin ticks it per person in the Billing table. Real orders need all of: the admin's "Live" switch for the person, the Live trading add-on (free during the free trial, like every module), the order PIN and broker details. Without the add-on the person sees "Live trading is an add-on to your plan (₹2,000 a month). Ask the admin to add it."
+- Un-ticking it sends that person back to paper at once.
+- After a trial ends, people who already trade live need this box ticked or they fall back to paper.
+
+## Build 2026-12-12k: stocks added automatically from Dhan's instrument list
+- The built-in F&O list and cash list stay exactly as they are. Each day, when Dhan's instrument list is read:
+  - any stock that has futures there and is not in the F&O list is **added to the F&O list** (with its futures and option contracts);
+  - a built-in cash name that has gained futures **moves to the F&O list**;
+  - up to `CASH_DYN_MAX` (default 250) other NSE shares are **added to the cash list**: only shares on Dhan's margin-trading list (highest margin level first, a rough stand-in for liquid names), not under ASM/GSM, not ETFs or funds, EQ series only.
+- Nothing built in is ever removed. Added cash names that later drop off Dhan's list leave the cash list the next day. If the download fails, nothing changes. New names show sector "Others".
+- Switches: `FNO_DYNAMIC=0`, `CASH_DYNAMIC=0`, `CASH_DYN_MAX=n`. A `symbols.txt` file (your own F&O list) turns the F&O addition off, and `CASH_MAX` turns the cash addition off.
+- Admin: the broker "check connection" message now says how many stocks were added from Dhan's list.
+- The cash scan fetches more stocks, so a full cash refresh takes proportionally longer (250 extra on top of about 537).
+
+## Build 2026-12-12l: cash list limited to large, mid and small caps; price floor for small and mid caps
+- The cash list (built-in names and the ones added from Dhan) now keeps only shares that are in **Nifty 100 (large), Nifty Midcap 150 (mid) or Nifty Smallcap 250 (small)**. Micro caps and unlisted-in-those-indices names are dropped.
+- **Small and mid caps must trade above ₹500** (`CASH_MIN_PRICE`); large caps can be any price. It uses the latest price at each scan. A small or mid cap found at or under ₹500 is not fetched again until the next day, which also shortens the scan.
+- The three index lists are downloaded once a day (niftyindices.com, with nsearchives.nseindia.com as a second try) and the last good copy is saved in `cap_cache.json` (you can place that file by hand: `{"cls": {"SYMBOL": "large"|"mid"|"small", ...}}`). If the lists cannot be loaded and no saved copy exists, the rule is skipped and the cash list works as before; it is never half-applied.
+- The stocks added from Dhan are now chosen by this rule (large first, then mid, then small, up to `CASH_DYN_MAX`), replacing the margin-trading-list filter from build 12k. ASM/GSM shares and ETFs are still left out.
+- F&O stocks are not touched by this rule. `CASH_CAPS=0` switches the whole rule off.
+- The broker connection check shows whether the cap lists loaded.
