@@ -753,3 +753,8 @@ When the server starts, the Signals page now also clears the day's saved rows th
 ## Build 2026-12-12d: the name is AiTradeRadar everywhere
 - The default name is now "AiTradeRadar" (capital A, small i). It shows in the page header, tab title, sign-in pages, install name on phones, emails and monthly slips. Monthly slips previously still said SignalDesk and now use the app name.
 - If `APP_NAME` is set in the Render environment settings it overrides this default. Set it to `AiTradeRadar` or delete it.
+
+## Build 2026-12-12e: extend or stop a free trial
+- Admin, Billing table, Trial column: each person now shows "N days left" (or "no trial running") with three buttons: **Extend** adds the typed number of days (7 if empty) to a running trial, or restarts an ended one from today; **Set** starts it for that many days from today (as before); **Stop** ends it today, after a confirmation, so the person keeps only the modules saved for them.
+- Above the table, "Extend all running trials" adds days to every trial that is running now (people whose trial already ended are left alone).
+- Endpoints: `POST /api/admin/billing/trial` takes `action` = `extend`, `set` (the default) or `stop`; `POST /api/admin/billing/trial/all` takes `days`. The length of a new sign-up's trial is still `TRIAL_DAYS` (14).

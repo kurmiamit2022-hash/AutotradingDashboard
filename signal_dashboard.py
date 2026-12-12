@@ -2498,7 +2498,7 @@ def _parse_sessions(text):
 
 
 SPECIAL_SESSIONS = _parse_sessions(os.getenv("SPECIAL_SESSIONS", ""))   # e.g. Muhurat trading or a Saturday/Sunday special session
-BUILD_ID = "2026-12-12d"   # shown next to the user name so it is clear which version a server is running
+BUILD_ID = "2026-12-12e"   # shown next to the user name so it is clear which version a server is running
 SESSION_OVERRIDE = {}   # set by an admin from the Admin page for one day: {"date": ..., "start": time, "end": time}
 
 
@@ -11772,6 +11772,19 @@ def plan_trial_set(uid, days):
     return ends
 
 
+def plan_trial_extend(uid, days):
+    """Adds days to a trial that is still running; when it has ended (or never started) it restarts for that many days from today. Returns the new last day."""
+    days = int(days)
+    ends = plan_saved({"id": uid})[1]
+    today = ist_now().date()
+    if ends and datetime.strptime(ends, "%Y-%m-%d").date() >= today:
+        new = (datetime.strptime(ends, "%Y-%m-%d").date() + timedelta(days=days)).strftime("%Y-%m-%d")
+        x("UPDATE user_trial SET ends=? WHERE user_id=?", (new, uid))
+        _PLAN_CACHE.pop(uid, None)
+        return new
+    return plan_trial_set(uid, days)
+
+
 def plan_trial_migrate():
     """Everyone who had an account before trials existed starts a trial today. Runs at start-up and only touches people without one."""
     try:
@@ -12009,14 +12022,38 @@ def api_admin_bill_trial(request: Request, payload: dict = Body(...)):
     denied = need_admin(request)
     if denied:
         return denied
+    action = str(payload.get("action") or "set")
     try:
         uid = int(payload.get("user_id"))
-        days = int(payload.get("days"))
+        days = 0 if action == "stop" else int(payload.get("days"))
     except (TypeError, ValueError):
         return {"error": "Choose a person and a number of days."}
-    if not 0 <= days <= 365 or not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
-        return {"error": "Days should be between 0 and 365 (0 ends the trial today)."}
-    return {"ok": True, "ends": plan_trial_set(uid, days)}
+    if action not in ("set", "extend", "stop"):
+        return {"error": "Unknown action."}
+    if not 0 <= days <= 365 or (action == "extend" and days < 1) or not q("SELECT 1 FROM users WHERE id=? AND role='user'", (uid,)):
+        return {"error": "Days should be between 1 and 365 to extend, or 0 to 365 to set (0 ends the trial today)."}
+    ends = plan_trial_extend(uid, days) if action == "extend" else plan_trial_set(uid, days)
+    return {"ok": True, "ends": ends, "left": plan_trial({"id": uid, "role": "user"})}
+
+
+@app.post("/api/admin/billing/trial/all")
+def api_admin_bill_trial_all(request: Request, payload: dict = Body(...)):
+    """Adds days to every trial that is running now (people whose trial already ended are left alone)."""
+    denied = need_admin(request)
+    if denied:
+        return denied
+    try:
+        days = int(payload.get("days"))
+    except (TypeError, ValueError):
+        return {"error": "Enter the number of days to add."}
+    if not 1 <= days <= 365:
+        return {"error": "Days should be between 1 and 365."}
+    n = 0
+    for r in q("SELECT id FROM users WHERE role='user'"):
+        if plan_trial({"id": r["id"], "role": "user"}) is not None:
+            plan_trial_extend(r["id"], days)
+            n += 1
+    return {"ok": True, "extended": n}
 
 
 @app.post("/api/admin/billing/prices")
@@ -17549,6 +17586,8 @@ section[id^=view-]:not([hidden]){animation:viewIn .28s ease both}
   <div class="botrow" style="flex-wrap:wrap;gap:10px;align-items:flex-end" id="abPrices"></div>
   <div class="sub">Trade Desk and Scanner come free with Swing. A change in price applies to every plan from now on. Everyone has a free trial of every view (14 days from sign-up; people who were already here started the day this version first ran). Set a different length for one person in the Trial column.</div><div class="sub" id="abPMsg"></div></div>
  <h3 style="margin:14px 0 6px">People and their plans <span class="sub" id="abMonth"></span></h3>
+ <div class="sub" style="margin:10px 0 6px">Free trial: use Extend to add days to one person, Stop to end it today, or Set to start it again for a number of days. Everyone with a trial running can be extended at once:
+  <input id="abAllDays" size="3" inputmode="numeric" value="7" aria-label="Days to add to every running trial" style="width:56px"> days <button class="mini" id="abAll">Extend all running trials</button> <span id="abAllMsg"></span></div>
  <div class="wrap"><table id="abTable"></table></div>
  <div class="card" style="margin-top:12px"><h3>Record a payment</h3>
   <div class="botrow" style="flex-wrap:wrap;gap:8px;align-items:flex-end"><label>Person <select id="abUser"></select></label><label>Amount ₹ <input id="abAmt" size="8" inputmode="decimal"></label>
@@ -18205,13 +18244,16 @@ async function abLoad(){try{arLoad();const d=await (await api("/api/admin/billin
  if(!$("abPrices").contains(document.activeElement))$("abPrices").innerHTML=Object.keys(d.prices).map(k=>`<label>${esc(d.labels[k])}<input data-pk="${k}" size="7" inputmode="numeric" value="${d.prices[k]}"></label>`).join("")+`<button class="btn go" id="abPSave">Save prices</button>`;
  $("abMonth").textContent="for "+d.month;
  const mk=Object.keys(d.prices);
- $("abTable").innerHTML=d.users.length?`<thead><tr><th>Person</th>${mk.map(k=>`<th>${esc(d.labels[k])}</th>`).join("")}<th>Per month</th><th>Paid</th><th>Balance</th><th>Status</th><th>Trial</th></tr></thead><tbody>`+d.users.map(u=>`<tr><td><b>${esc(u.username)}</b>${u.email?`<div class="sub">${esc(u.email)}</div>`:""}${u.active?"":' <span class="sub">(off)</span>'}${u.trial_left!=null?` <span class="sub">trial to ${esc(u.trial_ends)}</span>`:""}</td>${mk.map(k=>`<td><input type="checkbox" style="width:auto" data-bu="${u.id}" data-bm="${k}" ${u.modules.includes(k)?"checked":""}></td>`).join("")}<td>${rs(u.monthly)}</td><td>${rs(u.paid)}</td><td class="${u.balance?"pnldn":""}">${rs(u.balance)}</td><td>${stTxt[u.status]}</td><td style="white-space:nowrap"><input data-td="${u.id}" size="3" inputmode="numeric" placeholder="days" title="Set the trial to this many days from today (0 ends it)"> <button class="mini" data-tset="${u.id}">Set</button></td></tr>`).join("")+"</tbody>":"";
+ $("abTable").innerHTML=d.users.length?`<thead><tr><th>Person</th>${mk.map(k=>`<th>${esc(d.labels[k])}</th>`).join("")}<th>Per month</th><th>Paid</th><th>Balance</th><th>Status</th><th>Trial</th></tr></thead><tbody>`+d.users.map(u=>`<tr><td><b>${esc(u.username)}</b>${u.email?`<div class="sub">${esc(u.email)}</div>`:""}${u.active?"":' <span class="sub">(off)</span>'}${u.trial_left!=null?` <span class="sub">trial to ${esc(u.trial_ends)}</span>`:""}</td>${mk.map(k=>`<td><input type="checkbox" style="width:auto" data-bu="${u.id}" data-bm="${k}" ${u.modules.includes(k)?"checked":""}></td>`).join("")}<td>${rs(u.monthly)}</td><td>${rs(u.paid)}</td><td class="${u.balance?"pnldn":""}">${rs(u.balance)}</td><td>${stTxt[u.status]}</td><td style="white-space:nowrap">${u.trial_left!=null?`<div class="sub">${u.trial_left+1} day${u.trial_left?"s":""} left</div>`:'<div class="sub">no trial running</div>'}<input data-td="${u.id}" size="3" inputmode="numeric" placeholder="days" aria-label="Days" title="Number of days"> <button class="mini" data-tx="${u.id}" title="Add these days (7 if empty) to the trial">Extend</button> <button class="mini" data-tset="${u.id}" title="Start the trial for this many days from today">Set</button>${u.trial_left!=null?` <button class="mini" data-tstop="${u.id}" title="End the trial today">Stop</button>`:""}</td></tr>`).join("")+"</tbody>":"";
  const sel=$("abUser"),cur=sel.value;sel.innerHTML=d.users.map(u=>`<option value="${u.id}">${esc(u.username)}</option>`).join("");if(cur)sel.value=cur;if(!$("abMon").value)$("abMon").value=d.month;
  $("abPays").innerHTML=d.recent.length?`<thead><tr><th>Date</th><th>Person</th><th>For month</th><th>Amount</th><th>Note</th><th></th></tr></thead><tbody>`+d.recent.map(p=>`<tr><td>${esc(p.ts.slice(0,10))}</td><td>${esc(p.username||"")}</td><td>${esc(p.month)}</td><td>${rs(p.amount)}</td><td>${esc(p.note||"")}</td><td><button class="mini" data-pd="${esc(p.id)}">Remove</button></td></tr>`).join("")+"</tbody>":"";
  }catch(e){}}
 document.getElementById("view-abilling").onclick=async e=>{const b=e.target;
  if(b.id==="abPSave"){const o={};document.querySelectorAll("#abPrices [data-pk]").forEach(i=>o[i.dataset.pk]=i.value);const r=await send("POST","/api/admin/billing/prices",o);$("abPMsg").textContent=r.error||"Saved.";abLoad()}
  else if(b.id==="abPay"){const r=await send("POST","/api/admin/billing/pay",{user_id:$("abUser").value,amount:$("abAmt").value,month:$("abMon").value,note:$("abNote").value});$("abMsg").textContent=r.error||"Recorded.";if(!r.error){$("abAmt").value="";$("abNote").value="";abLoad()}}
+ else if(b.dataset.tx){const i=document.querySelector(`#abTable [data-td="${b.dataset.tx}"]`);const r=await send("POST","/api/admin/billing/trial",{user_id:b.dataset.tx,action:"extend",days:i.value||7});if(r.error)alert(r.error);abLoad()}
+ else if(b.dataset.tstop){if(confirm("End this person's free trial today? They will only keep the modules saved for them."))await send("POST","/api/admin/billing/trial",{user_id:b.dataset.tstop,action:"stop"});abLoad()}
+ else if(b.id==="abAll"){const r=await send("POST","/api/admin/billing/trial/all",{days:$("abAllDays").value});$("abAllMsg").textContent=r.error||`Extended ${r.extended} trial${r.extended===1?"":"s"}.`;if(!r.error)abLoad()}
  else if(b.dataset.tset){const i=document.querySelector(`#abTable [data-td="${b.dataset.tset}"]`);const r=await send("POST","/api/admin/billing/trial",{user_id:b.dataset.tset,days:i.value});if(r.error)alert(r.error);abLoad()}
  else if(b.dataset.pd){if(confirm("Remove this payment? Any referral commission on it is removed too.")){await api("/api/admin/billing/pay/"+encodeURIComponent(b.dataset.pd),{method:"DELETE"});abLoad()}}
  else if(b.dataset.pset){const i=document.querySelector(`#arTable [data-po="${b.dataset.pset}"]`);const r=await send("POST","/api/admin/referrals/payout",{user_id:b.dataset.pset,amount:i.value});$("arMsg").textContent=r.error||"Payout recorded.";arLoad()}
