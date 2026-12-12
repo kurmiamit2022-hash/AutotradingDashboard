@@ -1,4 +1,4 @@
-# SignalDesk (TradeRadar)
+# AiTradeRadar (formerly SignalDesk)
 
 A multi-user web dashboard that scans about 225 NSE stocks and indices on 5-minute, 15-minute and daily candles, shows buy and sell signals with a stop-loss and four targets, and can place paper or live orders through Dhan or Angel One.
 
@@ -749,3 +749,7 @@ When the server starts, the Signals page now also clears the day's saved rows th
 - The new eye logo is in the header, on the sign-in pages, as the browser-tab icon (`/favicon.svg`, simplified for small sizes), as the phone home-screen icon (`/apple-touch-icon.png`) and in the install manifest (`/icon-192.png`, `/icon-512.png`, `/icon-maskable.png`).
 - New public paths: `/logo.svg`, `/favicon.svg`, `/favicon.ico`. The old green and red bar beside the name is gone.
 - Browsers and phones cache icons for a long time. Reload the page with Ctrl+F5 for the tab icon. People who installed the app need to remove it and add it again to get the new home-screen icon.
+
+## Build 2026-12-12d: the name is AiTradeRadar everywhere
+- The default name is now "AiTradeRadar" (capital A, small i). It shows in the page header, tab title, sign-in pages, install name on phones, emails and monthly slips. Monthly slips previously still said SignalDesk and now use the app name.
+- If `APP_NAME` is set in the Render environment settings it overrides this default. Set it to `AiTradeRadar` or delete it.
