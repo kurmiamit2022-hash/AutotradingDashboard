@@ -758,3 +758,21 @@ When the server starts, the Signals page now also clears the day's saved rows th
 - Admin, Billing table, Trial column: each person now shows "N days left" (or "no trial running") with three buttons: **Extend** adds the typed number of days (7 if empty) to a running trial, or restarts an ended one from today; **Set** starts it for that many days from today (as before); **Stop** ends it today, after a confirmation, so the person keeps only the modules saved for them.
 - Above the table, "Extend all running trials" adds days to every trial that is running now (people whose trial already ended are left alone).
 - Endpoints: `POST /api/admin/billing/trial` takes `action` = `extend`, `set` (the default) or `stop`; `POST /api/admin/billing/trial/all` takes `days`. The length of a new sign-up's trial is still `TRIAL_DAYS` (14).
+
+## Build 2026-12-12f: "not SEBI registered" disclaimers
+- New public page `/disclaimer` (full risk warning: not SEBI registered, information only, own decision and risk, no promise of returns, orders go through your own broker, data may be delayed, no liability). Text lives in `DISCLAIMER_SHORT` / `DISCLAIMER_ITEMS` in the code, so wording can be edited in one place.
+- A short notice with a link sits under the sign-in, sign-up, forgot-password and admin forms, and in the footer of the app.
+- Sign-up now has a required tick box ("I have read the disclaimer…"); the server refuses sign-up without it. People who already have accounts are not asked again.
+- Remove or reword this once SEBI registration is in place.
+
+## Build 2026-12-12g: disclaimer wording made plain and confident
+- The disclaimer now opens with what the product is (a rule-based scanner whose signals come from fixed rules, with no analyst review and no AI price-prediction model), then registration status, "information, not advice", "you make the decisions", risk, no promised results, broker and data, responsibility, agreement. Same protection, firmer tone.
+- Removed the "AI-Powered Trade Scanner" header text and the "AI powered" app description; both now say "Live ... scanner".
+- Sign-up tick box reworded to match.
+- Keep these statements true: if an AI model is ever added to the signals, update the "What it is" paragraph and say so plainly.
+
+## Build 2026-12-12h: AI disclosure
+- The disclaimer now says the strategies and rules were developed with the help of AI (the origin of the name), that they run as fixed rules, and that no AI model makes live price predictions. Header shows "Live Trade Scanner · AI-developed strategies"; app description updated the same way.
+
+## Build 2026-12-12i: old name removed from the code
+- Every remaining "SignalDesk" in the code (built-in name, page titles, sign-in header, referral message, app title) is now "AiTradeRadar". Setting `APP_NAME` on the server still overrides the shown name. If Render has `APP_NAME` set to an old name, clear it.
