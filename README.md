@@ -736,3 +736,11 @@ When the server starts, the Signals page now also clears the day's saved rows th
 ## Build 2026-12-11d: Monthly chart option
 - A "Monthly" button now sits beside 5 min / 15 min / Daily on the chart window and the chart popup (the Left/Right arrow keys include it). Monthly candles are joined from 10 years of daily candles, dated by each month's first trading day, and the month still running is drawn. The chandelier, EMA and signal markers are drawn on them as on the other timeframes.
 - Monthly is for charts only. No list is scanned on it, so signals, alerts and autopilots are unchanged. It needs 36 months of history (about 3 years). Sector charts and the commodity list do not offer it.
+
+## Build 2026-12-12a: support email on the site
+- "Need help? support@aitraderadar.in" (a mail link) is on the sign-in, admin sign-in, create-account and reset-password pages and in a footer at the bottom of the app.
+- Set `SUPPORT_EMAIL` on Render to change the address; set it empty to hide it. Default: support@aitraderadar.in.
+
+## Build 2026-12-12b: light theme readability
+- Money Flow (flash bar, sector tiles, mover rows, cards) used pale text and dark tiles made for the dark theme. In the light theme they now use dark text, flat light tiles and darker green and red.
+- Light theme in general: secondary text and borders are darker.
